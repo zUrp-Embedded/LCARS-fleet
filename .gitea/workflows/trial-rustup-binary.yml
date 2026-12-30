@@ -1,0 +1,62 @@
+name: trial rustup binary
+
+# Essai joué par `ci_trial` (workflow: trial-rustup-binary.yml) : le rail `run: binary` du convergeur
+# d'outillage avec le VRAI rustup-init 1.29.3 (#352). Ce n'est pas une CI : son nom ne commence pas
+# par CI, aucun statut `CI / *` n'en sort, il ne se déclenche qu'à la main. Il a besoin du réseau
+# (static.rust-lang.org), que le job de ce runner a.
+#
+# Il joue, sur un magasin temporaire et une forge d'ops simulée (.gitea/probes/rustup-binary/probe.sh) :
+#   - le convergeur de la tête : la pose réussit, puis, sous un compte non root, `env -i`, un HOME
+#     vierge et l'`env.d` seul, `rustc --version` rend 1.100.0 et `cargo build` réussit ;
+#   - le convergeur d'avant #352 (BASE) : la pose échoue en « unknown proxy name » ;
+#   - les témoins bats du convergeur sur la tête (verts), puis sur BASE (les nouveaux rougissent).
+
+on:
+  workflow_dispatch:
+
+env:
+  # Le convergeur d'avant le correctif : la tête de main quand #352 a été écrit.
+  BASE: f88ef291a
+
+jobs:
+  probe:
+    runs-on: lcars-ci
+    container:
+      image: ubuntu:26.04
+    timeout-minutes: 45
+    steps:
+      - name: outils
+        run: |
+          # un miroir en cours de synchro rend un index de la mauvaise taille : on rejoue
+          for i in 1 2 3 4; do apt-get update -q && break; sleep 30; done
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            nodejs git ca-certificates curl jq gcc libc6-dev bats python3 >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: convergeur de BASE
+        run: |
+          git config --global --add safe.directory "$PWD"
+          mkdir -p /opt/base
+          git show "$BASE:runtime/bin/lcars-toolchain-converge" > /opt/base/lcars-toolchain-converge
+          chmod 0755 /opt/base/lcars-toolchain-converge
+          useradd --create-home --shell /bin/bash temoin
+          chmod -R a+rX "$PWD"
+      - name: témoins bats du convergeur — tête
+        run: |
+          setpriv --reuid=temoin --regid="$(id -g temoin)" --clear-groups \
+            env HOME=/home/temoin bats deploy/tests/transverse/toolchain_converger.bats
+      - name: vrai rustup-init — convergeur de la tête
+        run: bash .gitea/probes/rustup-binary/probe.sh runtime/bin/lcars-toolchain-converge ok
+      - name: vrai rustup-init — convergeur de BASE
+        run: bash .gitea/probes/rustup-binary/probe.sh /opt/base/lcars-toolchain-converge unknown-proxy
+      - name: témoins bats du convergeur — BASE (les témoins de #352 doivent rougir)
+        run: |
+          cp /opt/base/lcars-toolchain-converge runtime/bin/lcars-toolchain-converge
+          rc=0
+          setpriv --reuid=temoin --regid="$(id -g temoin)" --clear-groups \
+            env HOME=/home/temoin bats -f 'argv\[0\]|RUSTUP_HOME|écrivable par un autre compte|naît en 0700' \
+            deploy/tests/transverse/toolchain_converger.bats || rc=$?
+          git checkout -- runtime/bin/lcars-toolchain-converge
+          echo "bats sur BASE : rc=$rc"
+          [ "$rc" -ne 0 ]

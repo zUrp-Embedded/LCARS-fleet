@@ -16,10 +16,12 @@ defmodule Fleet.MCP.PodTools.Delegation do
     * Portfolio: project lifecycle and cards; Deposits: imports and external publication.
     * Escalations, Scratchpad and Toolchain: arbitration inbox, notes and tooling requests.
     * Gate, Render and Workshop: authorization/seam checks, result rendering and workshop paths.
+    * ReadyRoom: a published workshop file sent to another project's ready room, by the door.
+    * Probes: the architects' reading and ordering of the fleet's probes (Fleet.Probe).
 
   Fleet.Forge and Fleet.Project are compile dependencies; runtime seams enable injection.
   Gate.conforming checks callback exports, not implementation semantics or return values.
-  Four behaviours (ForgeClient, EscalationForge, DependencyForge, ForgeWriter) share
+  Five behaviours (ForgeClient, EscalationForge, DependencyForge, ForgeWriter, ReadyRoomForge) share
   :mcp_forge_client, default Fleet.Forge.Client, resolved through ForgeClient.resolved/0.
   :mcp_project_onboard defaults to Fleet.Project.Onboard and uses ProjectOnboard's contract.
   PodResolver owns :mcp_pod_resolver and its Spawner default. :mcp_pod_reaper is an

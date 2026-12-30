@@ -54,6 +54,23 @@ const LCARS = {
                    maintenir Maj pendant la sélection copie vers le presse-papier du système. Il
                    faut le même UID que le daemon — chacun attache ses propres pods, sans privilège
                    et sans cas particulier.`,
+  'lcars probe list': `Les machines du LAN qui appellent le deck et y prennent leurs ordres. Chaque
+                       ordre dit qui l'a donné — le pod d'un architecte, ou vous : un « restart »
+                       en attente ne laisse pas deviner son auteur. La liste vit en mémoire du
+                       runtime : une probe muette depuis 150 s en sort, ses ordres avec elle, et
+                       revient à son appel suivant.`,
+  'lcars probe enroll': `Le code d'enregistrement d'une probe neuve : quatre chiffres, à usage unique,
+                         valables 15 minutes, tenus en mémoire par votre runtime. La probe qui le
+                         présente au deck reçoit son jeton et rejoint votre fleet ; c'est votre
+                         runtime qui forge le jeton, jamais le deck. Un runtime relancé a perdu ses
+                         codes, et un code que deux fleets tiennent au même moment est annulé : dans
+                         les deux cas, on en redemande un.`,
+  'lcars probe': `Le même dépôt que celui des architectes, par le même point d'entrée du runtime,
+                  mais par votre socket de contrôle — jamais par le deck, qui reste en lecture, ni
+                  par la porte des probes, qui ne prend aucun ordre. La commande n'attend pas le
+                  résultat : la probe le rend à son appel suivant, et il se lit dans la liste.
+                  Cinq verbes et pas un de plus ; parler à l'agent d'une machine passe par la
+                  messagerie.`,
   'lcars catalogue list': `L'état vient de la FORGE, pas des dossiers présents : « installé » veut
                            dire que la forge porte l'organisation du catalogue et sa source. Sans
                            release joignable, la liste dit qu'elle ne sait pas — un conteneur a déjà
@@ -68,10 +85,30 @@ const LCARS = {
   'lcars project migrate': `Les deux moitiés, ou rien. Un transfert seul laisserait un projet qui
                             marche par accident, par la redirection que la forge laisse derrière
                             elle — jusqu'au jour où elle disparaît.`,
+  'lcars project adopt-system': `LCARS est un projet de la flotte qu'il installe : l'arbre dont
+                                 cette machine est sortie devient un dépôt de la forge, avec ses
+                                 trois faces, ses étiquettes et sa protection — comme n'importe
+                                 quel autre projet. L'installeur et le démarrage du conteneur le
+                                 jouent déjà ; ce verbe est là pour le rejouer et pour le MESURER
+                                 (« --check » n'écrit rien). Une machine qui le porte déjà n'a rien
+                                 à faire, et ce n'est pas une panne : cette porte se rejoue. Le
+                                 projet vit dans l'org du catalogue embarqué, jamais dans l'org
+                                 système, qui ne porte aucun projet.`,
   'lcars project reconcile': `La forge dit quels projets existent, le disque suit. Sur un /home neuf
                               — conteneur réinstallé, second humain sur une fleet déjà peuplée — les
                               faces locales n'existent pas alors que les projets, eux, sont
                               intacts. Un projet en échec n'arrête pas les autres.`,
+  'lcars project upstream': `Un projet se souvient d'où il vient : son dépôt public, écrit dans sa
+                             déclaration. L'import l'écrit ; un projet importé avant qu'il ne
+                             l'écrive le réapprend ici, depuis sa liaison de publication, sans
+                             qu'on le retape. C'est aussi ce qui dit de quelle org GitHub il est
+                             membre. Un amont déjà écrit n'est remplacé que sur demande.`,
+  'lcars project org': `Une org GitHub se lit sur GitHub : ses membres sont les projets qui en
+                        viennent, nul ne les liste. Ce qui ne s'y lit pas, c'est qui la mène — et
+                        ça, c'est ton geste, jamais celui d'un agent : ce verbe fait du site de
+                        l'org (« <org>.github.io ») son méta-projet, et dit ce qu'elle détient
+                        chez ses membres. Starfleet la mène ; rien ne bouge tant que LCARS_ORG
+                        n'est pas posé.`,
   'lcars admiral': `Le seul pod qui vit hors du bac à sable, et il ne s'obtient que par ce geste :
                     la porte générique refuse tout profil non sandboxé, et c'est cette commande qui
                     pose l'acquittement nommé qui l'ouvre. Une séance, pas un dispatch — aucun
@@ -84,21 +121,153 @@ const LCARS = {
   'lcars forge status': `Le doctor du pool : chaque forge déclarée, et si son CLI est authentifié.
                          Une forge listée dont personne n'est connecté est exactement ce qu'on
                          découvre au moment de publier, sinon.`,
-  'lcars approve': `Le gate manuel DUR de la publication, et il est manuel par décision : rien ne
-                    sort de chez vous sans qu'une personne l'ait tapé. L'attribution est réécrite
-                    (l'auteur est l'humain) avant tout push. Sans « --forge », c'est un envoi direct
-                    sur la base déjà liée, refusé si elle n'est pas un ancêtre de ce qu'on pousse.`,
+  'lcars publish link': `Lier un projet à sa destination, et rien d'autre : aucun push. Lier et
+                         publier sont deux gestes, parce qu'on doit pouvoir déclarer
+                         où un projet ira sans rien envoyer. Sans « --forge », un projet déjà lié
+                         garde sa destination ; sinon, un projet importé de GitHub ou GitLab se lie
+                         à son amont, résolu dans votre pool. Le CLI de la forge doit être connecté ; l'identité publique est celle
+                         de ce compte, selon les réglages que vous y avez faits : sur GitHub votre
+                         adresse principale si elle est publique, l'adresse noreply si vous la gardez
+                         privée ; sur GitLab votre adresse de commit. LCARS ne choisit pas à votre
+                         place. Une fois liée, elle ne change qu'avec « --remplacer », et seules
+                         les publications suivantes partent sous la nouvelle : rien de publié ne
+                         bouge. Un dépôt absent n'est créé que sur « --creer » ; la base est lue
+                         sur la destination, jamais devinée. « --signe » exige que chaque
+                         publication soit signée par votre clé git.`,
+  'lcars publish list': `Vos projets liés : la destination de chacun, sa base et son identité
+                         publique. Une liaison illisible est nommée, jamais sautée.`,
+  'lcars gh': `La CLI GitHub sous ton compte, telle quelle : ce qu'un dépôt publié montre de lui
+               (description, site, topics), ses releases, ses issues, l'API. Ta session
+               « gh auth login » ; aucun jeton ne passe par LCARS. Starfleet l'atteint par sa
+               console pour lire, et pour ce qu'un dépôt montre de lui : rien d'autre.`,
+  'lcars glab': `La CLI GitLab sous ton compte, telle quelle. Ta session « glab auth login » ; aucun
+                 jeton ne passe par LCARS. Hors d'un dépôt git, « glab » vise gitlab.com : un autre
+                 hôte se nomme (« --hostname », « --repo »). Starfleet l'atteint par sa console, pour
+                 lire seulement.`,
+  'lcars publish unlink': `Retire la liaison d'un projet, sans toucher à sa destination — pour corriger
+                           une liaison sans éditer le JSON sous « ~/.lcars/publish ». Le relier se
+                           refait par « lcars publish link ».`,
   'lcars publish status': `Le doctor du pool de publication : chaque forge déclarée, et si son CLI
                            officiel est authentifié. L'auth n'est jamais stockée ici — c'est « gh
                            auth login » ou « glab auth login », déjà credential helper de git.`,
-  'lcars publish run': `La publication qui se RÉPÈTE, une fois le projet lié : la branche roulante
-                        « lcars/publish » est poussée et une seule PR reste ouverte contre la base —
-                        c'est un humain qui la merge. Sans CLI authentifié, la branche part quand
-                        même et l'URL de la PR à ouvrir est imprimée : le rail ne s'arrête pas sur
-                        ce qui ne lui appartient pas. Même rail que le tool « project_publish » du
-                        côté pod, exposé ici pour pouvoir le rejouer et diagnostiquer. Une sortie 6
-                        dit que la réécriture a cessé d'être déterministe : le clone est CONSERVÉ et
-                        son chemin imprimé, parce qu'à ce moment-là c'est la seule pièce à charge.`,
+  'lcars publish run': `LE geste de publication d'un projet lié : un commit sur la destination, fait de
+                        l'arbre de la face code, quel que soit le nombre de commits internes depuis
+                        la publication précédente — cent commits chez vous, un seul en public —,
+                        sous votre identité publique (signé si la liaison l'exige), avec pour notes
+                        les titres des PR fusionnées depuis, références internes retirées. Rien
+                        n'est réécrit : il s'ajoute au précédent, en avance rapide ; un dépôt vide
+                        reçoit le premier. Une destination publiée autrement se franchit quand sa
+                        tête est un état du projet ; si elle porte un contenu que le projet n'a pas,
+                        que la publication effacerait, c'est un refus. L'arbre et le message passent
+                        la garde des secrets avant de partir. « --tag » en fait une VERSION : le tag
+                        part avec le commit, la release suit, ses notes couvrent tout depuis la
+                        release précédente. Le tool « project_publish » du côté pod — l'architecte,
+                        pour son projet — lance ce même geste, version comprise : c'est lui qui
+                        publie. « --essai » montre tout sans rien pousser.`,
+  'lcars contribute link': `Lier un projet à un correspondant — une cible sur une forge de votre pool
+                            à laquelle il pourra contribuer —, et rien d'autre : aucun push, rien
+                            d'écrit chez le tiers. Un projet en a zéro, un ou plusieurs, chacun sous un
+                            nom court, indépendants de sa source : la cible est « --cible », sinon
+                            celle du correspondant déjà lié, sinon l'amont de sa déclaration. Starfleet
+                            le fait par sa console, c'est le même geste qu'au terminal ; le
+                            correspondant note qui l'a lié et quand. L'identité publique est celle du
+                            compte connecté au CLI de la forge, jamais un argument ; elle se fige, et ne
+                            change qu'avec « --remplacer », comme une autre cible ou un autre fork. Le
+                            geste mesure les droits de ce compte sur la cible et enregistre les
+                            capacités qu'on en déduit — inconnues quand la forge ne les dit pas ; une
+                            mesure qui échoue ne lie rien. La base est la branche par défaut de la
+                            cible, sauf « --base ». « --fork » pousse dans un fork qui doit déjà
+                            exister. Un correspondant visé par un sas pas encore envoyé ne se relie
+                            pas.`,
+  'lcars contribute unlink': `Retirer un correspondant d'un projet : son fichier, et rien d'autre — rien
+                              n'est touché chez le tiers, la trace de ses envois reste. Refusé tant
+                              qu'un sas pas encore envoyé le vise, et le refus nomme ce sas.`,
+  'lcars contribute list': `Les correspondants d'un projet, ou de tous : la cible, sa base, la place
+                            de poussée, l'identité publique, les capacités mesurées et la date de la
+                            mesure, qui l'a lié et quand.`,
+  'lcars contribute run': `Proposer à un correspondant du projet ce que la fleet y a changé — celui que
+                           « --correspondant » nomme, facultatif quand il n'y en a qu'un : un commit
+                           neuf au-dessus de sa base, sous votre identité publique, après avoir
+                           remesuré les droits du compte sur la place de poussée. Rien ne part chez
+                           le tiers à ce moment : le commit est déposé dans un sas, un dépôt
+                           temporaire de notre forge tenu par le compte de l'architecte, où une PR
+                           montre exactement ce qui changerait chez lui. Le capitaine la lit, peut en
+                           corriger le titre et la description, puis l'approuve ou la fusionne : le
+                           commit part alors, seul, en avance rapide sur une branche, et la PR ou la
+                           MR s'ouvre vers la base avec le texte du sas, ou se retrouve. Fermer la PR
+                           du sas est un refus : rien ne part, et le sas disparaît. Ce qui part est un
+                           delta, jamais l'arbre entier : le travail du tiers ne s'efface pas, et un
+                           conflit est un refus, sans résolution tentée. Rien d'interne dans son
+                           histoire : ni trailer, ni « .lcars.json », ni « .gitea/ », ni aucun
+                           « CLAUDE.md » ou « .claude », listés comme écartés ; une fusion qui en
+                           changerait un est un refus. La garde des secrets juge le changement et le
+                           texte. Relancer sur la même branche n'envoie que le neuf et retrouve la
+                           PR ; un projet qui a réintégré l'amont depuis repart sur une autre branche.
+                           Un sas par correspondant et par branche : relancer remplace un sas pas
+                           encore approuvé, et est
+                           refusé tant qu'un oui attend son envoi ; « rien de neuf » n'est pas une
+                           contribution. Le geste ne crée pas de fork et ne pousse jamais sur la
+                           branche d'autrui. « --essai » montre tout sans rien pousser ni créer.`,
+  'lcars contribute envoyer': `Le second temps d'une contribution, que le runtime joue seul sur le oui
+                               du capitaine : le commit est relu dans le sas, tel quel, jamais
+                               rebâti, puis poussé chez le tiers, et la PR ou la MR s'ouvre avec le
+                               texte du sas, ou se retrouve. Un envoi en échec garde le sas et se
+                               relance sans nouveau oui. Ce n'est pas un geste à taper.`,
+  'lcars contribute commenter': `Commenter une issue ou une PR/MR de la cible d'un correspondant, avec en
+                                option des pièces jointes : un dossier plat de l'atelier du projet, lu
+                                tel que la forge le porte (des fichiers texte UTF-8 non vides). Les
+                                droits du compte sur la cible sont remesurés : un « no » refuse,
+                                un « unknown » ne refuse pas et se lit dans le sas. Rien ne part à ce
+                                moment : le texte et les pièces deviennent les fichiers d'un sas, que
+                                le capitaine lit, corrige par un commit et approuve ; son oui envoie
+                                la tête approuvée, rejugée — les pièces d'abord (un snippet public du
+                                projet sur GitLab, un gist public sur GitHub), puis le commentaire,
+                                leur lien à la place de « {{pieces}} » ou en dernier paragraphe. Rien
+                                d'autre n'est ajouté, aucune marque. « --essai » montre tout sans rien
+                                créer.`,
+  'lcars contribute envoyer-commentaire': `Le second temps d'un commentaire, que le runtime joue seul sur
+                                          le oui du capitaine, une étape à la fois : la tête approuvée
+                                          relue dans le sas et rejugée, les pièces retrouvées ou
+                                          publiées, puis le commentaire retrouvé ou posté — une
+                                          relance ne publie ni ne poste deux fois. Ce n'est pas un
+                                          geste à taper.`,
+  'lcars contribute serie': `Proposer une série de commits à la cible d'un correspondant : un lot de
+                            l'atelier du projet, un bundle git lu tel que la forge le porte, dont les
+                            commits descendent linéairement d'une base B que la cible a. La place de
+                            poussée est une branche qu'un mainteneur a ouverte chez la cible, une
+                            branche neuve chez elle, ou une branche neuve dans le fork du
+                            correspondant ; jamais la base, la branche par défaut ni une branche
+                            protégée. Chaque commit est jugé (chemins écartés, références internes,
+                            garde des secrets), un conflit avec la base refuse, puis la série est
+                            re-signée une fois : même arbre, même ordre, même message, l'identité
+                            figée pour auteur et committer, les trailers internes retirés, le
+                            co-auteur Claude posé. Rien ne part à ce moment : B et ces commits vont
+                            dans un sas, où le capitaine lit chaque commit et approuve ; son oui
+                            envoie exactement ces commits. « --essai » montre tout sans rien créer.`,
+  'lcars contribute envoyer-serie': `Le second temps d'une série, que le runtime joue seul sur le oui du
+                                    capitaine, une étape à la fois : la tête approuvée relue dans le
+                                    sas et jugée de nouveau, la place et les droits vérifiés de
+                                    nouveau, la série poussée d'un bloc en avance rapide sur une
+                                    seule branche, sans force ; puis la PR/MR ouverte vers la base ou
+                                    retrouvée, et relue. Une relance ne repousse rien et ne recrée
+                                    pas la PR/MR. Ce n'est pas un geste à taper.`,
+  'lcars contribute fork': `Le fork de la cible d'un correspondant, comme un envoi : le créer (GitHub,
+                           GitLab), par défaut dans l'espace personnel du compte et sous le nom de la
+                           cible, ou relier une copie existante comme fork (GitLab, le rôle Owner sur
+                           la copie). Un correspondant qui pousse déjà ailleurs que dans sa cible est
+                           refusé : changer de fork est une reliaison, le geste de starfleet. Un fork
+                           ne s'ouvre pas pendant un autre envoi vers ce correspondant, ni un autre
+                           envoi pendant un fork. Rien ne part à ce moment : le geste devient le
+                           fichier « fork.json » d'un sas, que le capitaine lit, corrige et approuve ;
+                           sur son oui, le système le fait, attend le fork, le vérifie dans le réseau
+                           de la cible, puis en fait — sous le nom que la forge rend — la place de
+                           poussée du correspondant. « --essai » montre tout sans rien créer.`,
+  'lcars contribute envoyer-fork': `Le second temps d'un fork, que le runtime joue seul sur le oui du
+                                   capitaine, une étape à la fois : le geste de la tête approuvée,
+                                   rejugé, fait ou retrouvé déjà fait ; l'attente bornée du fork et sa
+                                   place dans le réseau de la cible ; enfin le correspondant, qui
+                                   pousse désormais dans le fork, ses droits remesurés. Une relance ne
+                                   crée jamais un second fork. Ce n'est pas un geste à taper.`,
   'lcars tool': `Les portes outil du release, en un seul endroit : ce qu'un service du conteneur, un
                  module de l'installeur ou l'image elle-même (« docker run IMAGE roles-tfvars »)
                  demande au release sans monter de fleet. Elles vivaient dans l'entrypoint du

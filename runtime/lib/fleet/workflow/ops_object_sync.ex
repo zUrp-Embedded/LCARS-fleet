@@ -42,6 +42,14 @@ defmodule Fleet.Workflow.OpsObjectSync do
   end
 
   @doc """
+  The `:author_role` of a role of project `repo`, for a caller outside this boundary: see
+  `Fleet.Workflow.OpsObject.author_role/2`. Opts pass to the engine unchanged, so the author is
+  resolved there — the committer stays the system.
+  """
+  @spec author_role(String.t() | nil, term()) :: Fleet.CapProfile.role_ref() | nil
+  defdelegate author_role(repo, role), to: OpsObject
+
+  @doc """
   Calls the singleton, or writes directly when its name is unregistered.
   Returns the engine result, with :unknown push state for recovered history hits.
   """

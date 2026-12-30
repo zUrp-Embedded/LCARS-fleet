@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# SOURCE: bin/fleet_mcp_stdio_bridge.py
-# AUTHOR: starfleet (consolidation salvage cow-boy)
-# STARDATE: 2026.247
-# STATUS: functional
 # fleet_mcp_stdio_bridge.py — MCP bridge, stdio→AF_UNIX socket (pod ↔ central transport).
 #
 # WHY IT EXISTS (measured, not assumed): a one-shot claude pod CANNOT connect straight to a networked
@@ -20,18 +16,31 @@
 #                           mounted in the sandbox). REQUIRED.
 # Protocol: newline-framed JSON-RPC on stdin/stdout (claude side); the same newline-framed JSON-RPC on
 # the AF_UNIX socket (central side) — one request = one line, one response = one line.
+#
+# CONCURRENCY: each `tools/call` is forwarded from its own thread, over its own connection, so a call
+# that waits long (`ci_trial` waiting for its run, up to 25 min) does not hold back the other calls
+# of the same pod. Every response carries the JSON-RPC `id` of its request; claude matches them by
+# `id`, not by order. Central serves several connections of one pod at once, up to a per-pod cap: a
+# call beyond it gets an error frame naming that cap — no queue on this side, nothing blocks.
 import json
 import os
 import socket
 import sys
+import threading
 import time
 
 SOCKET_PATH = os.environ.get("LCARS_FLEET_MCP_SOCKET", "")
 PROTO = "2024-11-05"
 _req_id = [1000]
+_req_id_lock = threading.Lock()
+# One whole line per write: concurrent responses must never interleave on stdout.
+_stdout_lock = threading.Lock()
 # connect/send borne le cas « central MORT », readline le cas « central OCCUPE » — cf. central_call.
 CONNECT_TIMEOUT = float(os.environ.get("LCARS_MCP_CONNECT_TIMEOUT", "30"))
-READ_TIMEOUT = float(os.environ.get("LCARS_MCP_READ_TIMEOUT", "600"))
+# Au-dessus de la plus longue attente d'un appel d'outil (`ci_trial`, `run_probe` : 25 min, puis
+# `pending`), marge comprise ; un temoin ExUnit compare cette valeur a leurs `default_max_wait_ms/0`.
+# A 600 s, un essai ou une sonde longue rendait une erreur a l'agent pendant que le run continuait.
+READ_TIMEOUT = float(os.environ.get("LCARS_MCP_READ_TIMEOUT", "2100"))
 
 
 def log(msg):
@@ -40,8 +49,15 @@ def log(msg):
 
 def send(o):
     line = json.dumps(o) + "\n"
-    sys.stdout.write(line)
-    sys.stdout.flush()
+    with _stdout_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _next_id():
+    with _req_id_lock:
+        _req_id[0] += 1
+        return _req_id[0]
 
 
 def central_call(method, params):
@@ -56,8 +72,7 @@ def central_call(method, params):
     # reelle, une mutation lente rend une ERREUR a l'agent pendant que son effet s'acheve, et le
     # re-envoi de l'agent cree un DOUBLON. Le chemin publish seul est mesure a 165 s : une borne
     # unique de 30 s serait dessous.
-    _req_id[0] += 1
-    rpc = {"jsonrpc": "2.0", "id": _req_id[0], "method": method, "params": params}
+    rpc = {"jsonrpc": "2.0", "id": _next_id(), "method": method, "params": params}
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(CONNECT_TIMEOUT)
     t0 = time.monotonic()
@@ -66,7 +81,12 @@ def central_call(method, params):
         s.connect(SOCKET_PATH)
         t_conn = time.monotonic()
         stage = "send"
-        s.sendall((json.dumps(rpc) + "\n").encode())
+        try:
+            s.sendall((json.dumps(rpc) + "\n").encode())
+        except (BrokenPipeError, ConnectionResetError) as e:
+            # Central may refuse the connection (per-pod cap) by writing one error frame and closing
+            # without reading the request: the send then fails, but the frame is still there to read.
+            log(f"central_call {method} send failed ({e!r}) — reading central's frame anyway")
         s.settimeout(READ_TIMEOUT)
         t_send = time.monotonic()
         stage = "readline"
@@ -98,6 +118,7 @@ def main():
         sys.exit(1)
     log(f"start → central socket {SOCKET_PATH}")
 
+    inflight = []
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -114,23 +135,35 @@ def main():
         elif method == "notifications/initialized":
             pass
         elif method == "tools/list":
-            try:
-                result = central_call("tools/list", msg.get("params", {}))
-                send({"jsonrpc": "2.0", "id": mid, "result": result})
-            except Exception as e:
-                log(f"tools/list forward fail: {e}")
-                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": str(e)}})
+            # Answered inline, as before: no tool waits behind it, and inline keeps it ahead of the
+            # calls read after it.
+            forward("tools/list", mid, msg.get("params", {}), "tools/list forward fail")
         elif method == "tools/call":
-            p = msg.get("params", {})
-            try:
-                # AS-IS : aucune identite injectee dans les arguments, central la derive de la socket.
-                result = central_call("tools/call", p)
-                send({"jsonrpc": "2.0", "id": mid, "result": result})
-            except Exception as e:
-                log(f"forward fail: {e}")
-                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": str(e)}})
+            # AS-IS : aucune identite injectee dans les arguments, central la derive de la socket.
+            t = threading.Thread(target=forward, args=("tools/call", mid, msg.get("params", {}),
+                                                       "forward fail"))
+            t.start()
+            inflight = [x for x in inflight if x.is_alive()] + [t]
         elif mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method {method}"}})
+
+    # stdin closed: the calls still in flight are answered before the bridge exits (the threads are
+    # not daemons either — the join says it here).
+    for t in inflight:
+        t.join()
+
+
+def forward(method, mid, params, fail_label):
+    try:
+        result = central_call(method, params)
+        resp = {"jsonrpc": "2.0", "id": mid, "result": result}
+    except Exception as e:
+        log(f"{fail_label}: {e}")
+        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": str(e)}}
+    try:
+        send(resp)
+    except Exception as e:
+        log(f"stdout write failed for id={mid}: {e!r}")
 
 
 if __name__ == "__main__":

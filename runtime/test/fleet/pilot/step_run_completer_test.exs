@@ -51,8 +51,8 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     def publish(_opts), do: {:error, :base_not_ancestor}
   end
 
-  # Returns a real workspace commit so provenance's local commit check can pass.
-  # No push happens in this stub despite its pushed? return field.
+  # Returns the pod commit, which the fixture forge already holds, so the provenance subject
+  # check passes. No push happens in this stub despite its pushed? return field.
   defmodule HeadDeliverable do
     def publish(opts) do
       send(self(), {:published, opts})
@@ -94,6 +94,28 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
 
     def set_stage(_repo, _n, _stage, _opts), do: {:ok, :posted}
     def close_issue(_repo, _n, _opts), do: {:ok, :closed}
+  end
+
+  # PrForge with the publish brake's counter (`_fails` in the forge opts) and an injectable
+  # comment outcome (`_post`).
+  defmodule BrakeForge do
+    def count_publish_failures(_repo, _n, opts), do: Keyword.fetch!(opts, :_fails)
+
+    def post_comment(repo, n, body, opts) do
+      case Keyword.fetch(opts, :_post) do
+        {:ok, outcome} -> outcome
+        :error -> PrForge.post_comment(repo, n, body, opts)
+      end
+    end
+
+    defdelegate open_pr(repo, head, base, title, opts), to: PrForge
+    defdelegate pr_review_state(repo, n, opts), to: PrForge
+    defdelegate count_comments_marked(repo, n, prefix, opts), to: PrForge
+    defdelegate get_route(repo, n, opts), to: PrForge
+    defdelegate set_stage(repo, n, stage, opts), to: PrForge
+    defdelegate post_review(repo, pr, event, body, opts), to: PrForge
+    defdelegate merge_pr(repo, pr, opts), to: PrForge
+    defdelegate close_issue(repo, n, opts), to: PrForge
   end
 
   # Fixture error separates the actionable message from the swagger URL metadata.
@@ -234,10 +256,12 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     [deliverable: StubDeliverable, forge_client: OrderForge, forge_opts: []]
   end
 
-  # Local commit fixture for provenance subject resolution.
+  # A pod commit and the forge that holds it: the provenance subject is checked on the forge.
   defp init_workspace_repo!(tmp) do
     ws = Path.join(tmp, "ws-real")
+    forge = Path.join(tmp, "forge.git")
     File.mkdir_p!(ws)
+    {_, 0} = System.cmd("git", ["init", "-q", "--bare", forge])
     {_, 0} = System.cmd("git", ["init", "-q"], cd: ws)
     File.write!(Path.join(ws, "doc.md"), "contenu")
     {_, 0} = System.cmd("git", ["add", "."], cd: ws)
@@ -249,8 +273,9 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
         cd: ws
       )
 
+    {_, 0} = System.cmd("git", ["push", "-q", forge, "HEAD:refs/heads/feature/issue-42"], cd: ws)
     {sha, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: ws)
-    {ws, String.trim(sha)}
+    {ws, String.trim(sha), forge}
   end
 
   defp pr_step_run(extra \\ %{}) do
@@ -400,6 +425,70 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       assert_received {:comment, 42, body, _}
       assert body =~ Fleet.Forge.Protocol.publish_fail_marker(42, "cafe")
       assert body =~ ":base_not_ancestor"
+      # a bare reason the gate does not name carries no instruction
+      refute body =~ "Quoi corriger"
+    end
+
+    # E3: a refusal of the gate tells the producer, in the thread it reads, what to change.
+    test "a refusal of the gate says on the issue what to change, before the marker" do
+      defmodule HarnessRefusedDeliverable do
+        def publish(_opts), do: {:error, {:forbidden_path_in_diff, "lib/CLAUDE.md"}}
+      end
+
+      opts = [deliverable: HarnessRefusedDeliverable, forge_client: PrForge, forge_opts: []]
+
+      assert {:error, {:publish, {:forbidden_path_in_diff, "lib/CLAUDE.md"}}} =
+               StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+
+      assert_received {:comment, 42, body, _}
+      assert body =~ "**Quoi corriger** : `lib/CLAUDE.md` est un fichier de consignes"
+      assert body =~ "`lib/CLAUDE.md.safety`"
+      assert body =~ Fleet.Forge.Protocol.publish_fail_marker(42, "cafe")
+    end
+
+    test "an engine-side delivery failure posts no marker: it says nothing of the pod work" do
+      defmodule UnavailableDeliverable do
+        def publish(_opts), do: {:error, {:delivery_unavailable, {:forge, {:timeout, 1}}}}
+      end
+
+      opts = [deliverable: UnavailableDeliverable, forge_client: PrForge, forge_opts: []]
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:publish, {:delivery_unavailable, {:forge, {:timeout, 1}}}}} =
+                   StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+        end)
+
+      refute_received {:open_pr, _, _, _}
+      refute_received {:comment, _, _, _}
+      assert log =~ "not counted against the pod"
+    end
+
+    # The consumer freezes the issue to the architect with the notice (StepRunConsumerViewTest):
+    # the completer logs, posts nothing, marks nothing the brake would count.
+    test "an engine-side failure that cannot clear is logged, credentials masked, nothing posted" do
+      defmodule BrokenMachineDeliverable do
+        def publish(_opts),
+          do:
+            {:error,
+             {:delivery_unavailable,
+              {:forge, {:unsafe_forge_url, "http://bot:s3cr3t-tok@x@forge/r.git"}}}}
+      end
+
+      opts = [deliverable: BrokenMachineDeliverable, forge_client: PrForge, forge_opts: []]
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:publish, {:delivery_unavailable, _}}} =
+                   StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+        end)
+
+      refute_received {:comment, _, _, _}
+      assert log =~ "will not clear on its own"
+      # The log keeps the reason, credentials masked.
+      refute log =~ "s3cr3t-tok"
+      refute log =~ "@x@"
+      assert log =~ "://<redacted>@forge/r.git"
     end
 
     test "frein-publish P2: a marker post that FAILS degrades to the error untouched (never a second failure mode)" do
@@ -418,6 +507,78 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       assert log =~ "publish-fail marker NOT recorded"
     end
 
+    # #514: a publication that reaches the forge closes the refusals before it (the brake's
+    # publish-ok marker), posted only when the brake reads an open series.
+    test "a publication after refusals posts the publish-ok marker, then opens the PR" do
+      opts = [
+        deliverable: StubDeliverable,
+        forge_client: BrakeForge,
+        forge_opts: [_fails: {:ok, 6}]
+      ]
+
+      assert {:ok, %{pr_number: 7}} = StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+
+      assert_received {:comment, 42, body, _}
+      assert body =~ Fleet.Forge.Protocol.publish_ok_marker(42, "deadbeef")
+      assert_received {:open_pr, "feature/issue-42", "main", _}
+    end
+
+    test "no open series, no publish-ok comment: the thread stays as it was" do
+      opts = [
+        deliverable: StubDeliverable,
+        forge_client: BrakeForge,
+        forge_opts: [_fails: {:ok, 0}]
+      ]
+
+      assert {:ok, %{pr_number: 7}} = StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+      refute_received {:comment, _, _, _}
+    end
+
+    test "an unreadable series is closed anyway: the publication did succeed" do
+      opts = [
+        deliverable: StubDeliverable,
+        forge_client: BrakeForge,
+        forge_opts: [_fails: {:error, {:http, 500, "boom"}}]
+      ]
+
+      assert {:ok, %{pr_number: 7}} = StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+      assert_received {:comment, 42, body, _}
+      assert body =~ "[publish-ok:issue-42:sha-deadbeef]"
+    end
+
+    test "a publish-ok marker that does not post leaves the delivery delivered" do
+      opts = [
+        deliverable: StubDeliverable,
+        forge_client: BrakeForge,
+        forge_opts: [_fails: {:ok, 3}, _post: {:error, {:http, 500, "boom"}}]
+      ]
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, %{pr_number: 7}} =
+                   StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+        end)
+
+      assert log =~ "publish-ok marker NOT recorded"
+      assert_received {:open_pr, "feature/issue-42", "main", _}
+    end
+
+    test "a failed publication posts no publish-ok marker" do
+      opts = [
+        deliverable: FailDeliverable,
+        forge_client: BrakeForge,
+        forge_opts: [_fails: {:ok, 6}]
+      ]
+
+      assert {:error, {:publish, :base_not_ancestor}} =
+               StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+
+      assert_received {:comment, 42, body, _}
+      assert body =~ "[publish-fail:issue-42:"
+      refute body =~ "[publish-ok:"
+      refute_received {:comment, _, _, _}
+    end
+
     test "open_pr fails → {:error, {:open_pr, _}}" do
       opts = [deliverable: StubDeliverable, forge_client: PrFailForge, forge_opts: []]
 
@@ -428,14 +589,15 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     # Exercise provenance through producer PR publication, not only its pure statement builder.
     # complete/2 can also publish but does not emit this attestation.
     @tag :tmp_dir
+    @tag :requires_prlimit
     test "emits the provenance triplet (brief_sha, input_sha, livrable_sha) under ops `provenance/`",
          %{tmp_dir: tmp} do
       work_dir = Path.join(tmp, "lcars-test")
       File.mkdir_p!(work_dir)
       {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
 
-      # Use a resolvable local subject, not a fabricated SHA.
-      {ws, sha} = init_workspace_repo!(tmp)
+      # Use a subject the forge holds, not a fabricated SHA.
+      {ws, sha, forge} = init_workspace_repo!(tmp)
       sha7 = String.slice(sha, 0, 7)
 
       brief_sha = String.duplicate("b", 40)
@@ -448,6 +610,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
             mode: :git_native,
             workspace: ws,
             base_sha: "cafe",
+            remote: forge,
             target_branch: "feature/issue-42"
           }
         })
@@ -475,6 +638,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     end
 
     @tag :tmp_dir
+    @tag :requires_prlimit
     test "a deliverable produced in DEBUG mode carries the mark", %{tmp_dir: tmp} do
       # Changes the global mode at completion time; no pod launch or REPL access is observed.
       Fleet.TestEnv.put_env_restoring(:lcars_fleet, :spawner_debug_visibility, true)
@@ -482,7 +646,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       work_dir = Path.join(tmp, "lcars-test")
       File.mkdir_p!(work_dir)
       {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
-      {ws, sha} = init_workspace_repo!(tmp)
+      {ws, sha, forge} = init_workspace_repo!(tmp)
       sha7 = String.slice(sha, 0, 7)
 
       step_run =
@@ -493,6 +657,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
             mode: :git_native,
             workspace: ws,
             base_sha: "cafe",
+            remote: forge,
             target_branch: "feature/issue-42"
           }
         })
@@ -507,8 +672,6 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     end
 
     # Failed PR creation must leave no attestation and emit a failure marker.
-    # The stub's fake subject also prevents provenance emission, so absence alone is not
-    # a discriminating assertion of publication order.
     @tag :tmp_dir
     test "open_pr fails → NO provenance engraved + pr-open-fail marker on the issue (BL-6-34)",
          %{tmp_dir: tmp} do
@@ -560,15 +723,37 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       refute body =~ "api/swagger"
     end
 
-    # An unresolvable local subject refuses the archive; the stub publication result survives.
+    # No forge branch to check the subject against: nothing is attested, the publication stands.
     @tag :tmp_dir
-    test "subject not a commit of the publish workspace → engrave REFUSED loud, completion unharmed",
+    test "no remote on the publication → provenance NOT engraved, said, completion unharmed",
          %{tmp_dir: tmp} do
       work_dir = Path.join(tmp, "lcars-test")
       File.mkdir_p!(work_dir)
       {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
 
-      {ws, _sha} = init_workspace_repo!(tmp)
+      opts = [deliverable: StubDeliverable, forge_client: PrForge, forge_opts: [], ops_root: tmp]
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, %{commit_sha: "deadbeef", pr_number: 7}} =
+                   StepRunCompleter.open_deliverable_pr(pr_step_run(), opts)
+        end)
+
+      assert log =~ "no forge branch to check the subject"
+      refute File.exists?(Path.join(work_dir, "provenance"))
+    end
+
+    # A subject the forge does not hold refuses the archive, even when the pod has it; the stub
+    # publication result survives.
+    @tag :tmp_dir
+    @tag :requires_prlimit
+    test "subject not a commit of the forge → engrave REFUSED loud, completion unharmed",
+         %{tmp_dir: tmp} do
+      work_dir = Path.join(tmp, "lcars-test")
+      File.mkdir_p!(work_dir)
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
+
+      {ws, _sha, forge} = init_workspace_repo!(tmp)
 
       step_run =
         pr_step_run(%{
@@ -576,6 +761,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
             mode: :git_native,
             workspace: ws,
             base_sha: "cafe",
+            remote: forge,
             target_branch: "feature/issue-42"
           }
         })
@@ -757,10 +943,52 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       assert log =~ "verdict: verdicts/issue-42-qualifier.json"
     end
 
+    # The judge wrote both archives, the pinned prose and the machine verdict: its account
+    # authors them, the system commits them.
+    @tag :tmp_dir
+    test "the verdict's archives are authored by the judge's account, committed by the system",
+         %{tmp_dir: tmp} do
+      work_dir = Path.join(tmp, "proj")
+      File.mkdir_p!(work_dir)
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
+
+      step_run = %{
+        repo: "fleet/proj",
+        issue_number: 42,
+        pr_number: 7,
+        role: "qualifier",
+        review_event: :approve,
+        # Above the pinning threshold, so the prose is archived too.
+        review_body: Enum.map_join(1..20, "\n", &"critère #{&1} tenu"),
+        review_findings: %{"findings" => []}
+      }
+
+      assert {:ok, :reviewed} =
+               StepRunCompleter.record_review(step_run,
+                 forge_client: PrForge,
+                 forge_opts: [],
+                 ops_root: tmp
+               )
+
+      {:ok, login} = Fleet.CapProfile.forge_login({"fleet", "qualifier"})
+      sys = Fleet.Credentials.ForgeIdentity.system_identity()
+      expected = "#{login} <#{login}@lcars.local>|#{sys.name} <#{sys.email}>"
+
+      format = "--format=%an <%ae>|%cn <%ce>"
+
+      for ref <- ["verdicts/issue-42-qualifier.md", "verdicts/issue-42-qualifier.json"] do
+        {ids, 0} = System.cmd("git", ["log", "-1", format, "--", ref], cd: work_dir)
+
+        assert String.trim(ids) == expected, "#{ref} must be authored by the judge"
+      end
+    end
+
     # The review body transports findings to Jury; the ops object is their archive.
     # This short body does not exercise the pinning threshold named in the title.
     @tag :tmp_dir
-    test "review_findings → le corps posté PORTE le bloc machine, hors du résumé", %{tmp_dir: tmp} do
+    test "review_findings → le corps posté PORTE le bloc machine, hors de la prose épinglée", %{
+      tmp_dir: tmp
+    } do
       work_dir = Path.join(tmp, "proj")
       File.mkdir_p!(work_dir)
       {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
@@ -1055,7 +1283,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       step_run =
         producer_step_run(:advance, %{
           next_assignee: "qualifier",
-          workflow_map: "gk-smoke",
+          workflow_map: "build-then-review",
           next_step: "review"
         })
 
@@ -1074,7 +1302,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       step_run =
         producer_step_run(:advance, %{
           next_assignee: "qualifier",
-          workflow_map: "gk-smoke",
+          workflow_map: "build-then-review",
           next_step: "review"
         })
 
@@ -1097,7 +1325,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       # Summary prose belongs on the issue; replay deduplication is not tested.
       assert_received {:comment, 42, issue_body}
       assert issue_body =~ "j'ai implémenté le décodeur, choisi un buffer circulaire"
-      assert issue_body =~ "Note de l'engineer"
+      assert issue_body =~ "Note du producteur **engineer**"
 
       # The opening body links to the issue note.
       assert_received {:open_pr, _head, _base, pr_body}
@@ -1323,7 +1551,14 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       code_root = Path.join(tmp, "projects")
       BizCatalogueFixture.declare_project!(code_root, "boutique", "no-jury")
 
-      step_run = producer_step_run(:review, %{repo: "biz/boutique", workflow_map: "standard"})
+      # The producer is the biz catalogue's own: a role is keyed (catalogue, role), and biz
+      # declares no `engineer` of its own.
+      step_run =
+        producer_step_run(:review, %{
+          repo: "biz/boutique",
+          role: "biz-dev",
+          workflow_map: "standard"
+        })
 
       assert {:ok, :review_requested} =
                StepRunCompleter.complete_pr(step_run, orch_opts(code_root: code_root))
@@ -1357,6 +1592,7 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
       step_run =
         producer_step_run(:review, %{
           repo: "biz/boutique",
+          role: "biz-dev",
           workflow_map: "ghost-card-that-does-not-exist"
         })
 
@@ -1373,20 +1609,8 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
     end
   end
 
-  describe "promote/2 — the seal's two pre-write refusals cross the completer (2026-09-05)" do
+  describe "promote/2 — the seal's pre-write refusal crosses the completer (2026-09-05)" do
     # Explicit seal refusal shapes must propagate rather than raise through an unmatched case.
-    defmodule SignalDownOrchForge do
-      defdelegate pr_review_state(r, n, o), to: OrchForge
-      defdelegate get_pr_for_branch(r, h, b, o), to: OrchForge
-      defdelegate post_review(r, p, e, b, o), to: OrchForge
-      defdelegate merge_pr(r, p, o), to: OrchForge
-      defdelegate remove_label(r, n, l, o), to: OrchForge
-      defdelegate stop_stopwatch(r, n, o), to: OrchForge
-      defdelegate post_comment(r, p, b, o), to: OrchForge
-
-      def count_comments_marked(_r, _n, _p, _o), do: {:error, :forge_down}
-    end
-
     alias Fleet.Test.ProvenanceWallHarness, as: Wall
     alias Fleet.Test.ProvenanceWallHarness.WallForge
 
@@ -1405,16 +1629,6 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
         send(self(), {:label, n, label})
         {:ok, :added}
       end
-    end
-
-    test "conflict signal unreadable → typed error through route(:promote), NO merge, NO unlock" do
-      step_run = judge_step_run(:promote, %{role: "reviewer"})
-
-      assert {:error, {:conflict_signal_unreadable, {_prefix, :forge_down}}} =
-               StepRunCompleter.complete_pr(step_run, forge_client: SignalDownOrchForge)
-
-      refute_received {:merge, _}
-      refute_received {:unlock, _, _}
     end
 
     @tag :tmp_dir
@@ -1466,6 +1680,58 @@ defmodule Fleet.Pilot.StepRunCompleterTest do
 
       assert_received {:unlock, 7, _}
       assert_received {:unlock, 42, _}
+    end
+  end
+
+  # Lot 5: the merge seal refuses a PR that changes a path the org holds, outside a mandate.
+  describe "the org's off-limits wall at promote" do
+    defmodule OrgOrchForge do
+      @own [get_issue: 3, pr_files: 3, add_label: 4]
+
+      for {name, arity} <- Fleet.Pilot.StepRunCompleterTest.OrchForge.__info__(:functions),
+          {name, arity} not in @own do
+        args = Macro.generate_arguments(arity, __MODULE__)
+
+        def unquote(name)(unquote_splicing(args)),
+          do: Fleet.Pilot.StepRunCompleterTest.OrchForge.unquote(name)(unquote_splicing(args))
+      end
+
+      def get_issue(_repo, _n, _o), do: {:ok, %{"body" => "an ordinary ticket"}}
+      def pr_files(_repo, _pr, _o), do: {:ok, ["LICENSE"]}
+
+      def add_label(_repo, n, label, _opts) do
+        send(self(), {:label, n, label})
+        {:ok, :added}
+      end
+    end
+
+    @tag :tmp_dir
+    test "through route(:promote): the refusal goes to the ARCHITECT, the path named", %{
+      tmp_dir: tmp
+    } do
+      root = Path.join(tmp, "projects")
+      for p <- ~w(site proj), do: File.mkdir_p!(Path.join(root, p))
+
+      Fleet.Support.OrgFixture.declare!(root, meta: "site", members: ~w(proj), owns: ["LICENSE"])
+
+      for {k, v} <- [
+            project_org_code_root: root,
+            project_org_enabled: true,
+            project_org_owned_paths: true
+          ],
+          do: Fleet.TestEnv.put_env_restoring(:lcars_fleet, k, v)
+
+      assert {:ok, :awaiting_arch} =
+               StepRunCompleter.complete_pr(
+                 judge_step_run(:promote, %{role: "reviewer"}),
+                 orch_opts(forge_client: OrgOrchForge)
+               )
+
+      refute_received {:merge, _}
+      assert_received {:label, 42, "lcars-awaits-arch"}
+      assert_received {:comment, 42, body}
+      assert body =~ "`LICENSE`"
+      assert body =~ "demande-le"
     end
   end
 end

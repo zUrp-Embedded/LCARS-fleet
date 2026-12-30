@@ -1,0 +1,2 @@
+<!-- Date: 2026-10-01 — default system template: read only for a catalogue that ships no `work-order-ci-trial` of its own, rendered for a producer whose profile grants `ci_trial`. No token. -->
+`ci_trial` sans argument joue la CI du projet sur ton commit avant que tu livres : le système publie ton commit sur ta branche, lance la CI et te rend sa conclusion et la fin du journal de chaque job rouge. Avec `workflow: "trial-<nom>.yml"`, il joue à la place un de tes essais, commité dans ton travail, sur une branche jetable.

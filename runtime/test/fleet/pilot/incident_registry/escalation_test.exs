@@ -1,7 +1,6 @@
 defmodule Fleet.Pilot.IncidentRegistry.EscalationTest do
   @moduledoc """
-  Checks marker reuse, the awaits_arch_stuck kind and provisioned assignee lookup.
-  Serialized because with_store/2 mutates the global LCARS_STORE_ROOT environment.
+  Checks marker reuse, the awaits_arch_stuck kind and the assignment to the forge's admins.
   Readback tests do not exercise concurrent creation or transport ambiguity.
   """
   use ExUnit.Case, async: false
@@ -108,10 +107,29 @@ defmodule Fleet.Pilot.IncidentRegistry.EscalationTest do
     end
   end
 
-  describe "l'assignee est une PROJECTION — jamais un nom en dur" do
+  # ⚖ capitaine, 2026-10-04 : le siège est le root de la machine, il n'intervient pas dans LCARS ;
+  # ce sont les admins au sens forge qui font le job. Beta : `pilot.assignee` n'était posé que par
+  # l'init du conteneur, l'installation hôte n'en avait pas — 11 issues système sans personne.
+  describe "l'assignation va aux ADMINS de la forge — lus sur la forge, jamais un nom en dur" do
     alias Fleet.Pilot.IncidentRegistry.Escalation
 
-    defp escalate_opts(pid) do
+    defmodule Forge do
+      # La protection de tool_request nomme la team approbatrice ; ses membres sont les admins.
+      @behaviour Plug
+      @impl Plug
+      def init(routes), do: routes
+
+      @impl Plug
+      def call(conn, routes) do
+        {status, body} = Map.get(routes, conn.request_path, {404, %{"message" => "not found"}})
+
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.send_resp(status, JSON.encode!(body))
+      end
+    end
+
+    defp escalate_opts(pid, extra) do
       [
         list_issues_fun: fn _r, _o -> {:ok, []} end,
         create_issue_fun: fn _r, _t, _b, iopts ->
@@ -119,77 +137,84 @@ defmodule Fleet.Pilot.IncidentRegistry.EscalationTest do
           {:ok, 5}
         end,
         add_label_fun: fn _r, _n, _l, _o -> {:ok, :added} end
-      ]
+      ] ++ extra
     end
 
-    defp with_store(root, fun) do
-      prev = System.get_env("LCARS_STORE_ROOT")
-      System.put_env("LCARS_STORE_ROOT", root)
+    defp forge(routes),
+      do: [base_url: "http://fake.test", token: "t", req_options: [plug: {Forge, routes}]]
 
-      try do
-        fun.()
-      after
-        if prev,
-          do: System.put_env("LCARS_STORE_ROOT", prev),
-          else: System.delete_env("LCARS_STORE_ROOT")
-      end
-    end
+    test "lus sur la forge : la team qui signe tool_request, et ses membres en assignees" do
+      routes = %{
+        "/api/v1/repos/lcars/_ops/branch_protections/tool_request" =>
+          {200, %{"approvals_whitelist_teams" => ["admins"]}},
+        "/api/v1/orgs/lcars/teams" => {200, [%{"id" => 3, "name" => "admins"}]},
+        "/api/v1/teams/3/members" => {200, [%{"login" => "zed"}, %{"login" => "alba"}]}
+      }
 
-    test "fichier projete present => son login part en assignee" do
-      root = Fleet.TestEnv.tmp_path("lcars-assg")
-      File.mkdir_p!(Path.join(root, "state"))
-      File.write!(Path.join([root, "state", "pilot.assignee"]), "le-login-reel\n")
-      on_exit(fn -> File.rm_rf!(root) end)
-
-      with_store(root, fn ->
-        assert {:ok, 5} =
-                 Escalation.escalate(:recurrence, "s", :r, "sig-a", escalate_opts(self()))
-      end)
+      assert {:ok, 5} =
+               Escalation.escalate(
+                 :recurrence,
+                 "s",
+                 :r,
+                 "sig-a",
+                 escalate_opts(self(), repo: "lcars/_ops", forge_opts: forge(routes))
+               )
 
       assert_received {:create, iopts}
-      assert iopts[:assignees] == ["le-login-reel"]
+      assert iopts[:assignees] == ["alba", "zed"]
     end
 
-    test "fichier VIDE = ABSENT : UN SEUL appel, l'option OMISE, et un warning" do
-      # Sans la clause vide->nil, `assignees: [""]` partirait, la forge refuserait, et le retry
-      # sans option rattraperait — temoin naif vert, un appel API brule par escalade.
-      root = Fleet.TestEnv.tmp_path("lcars-assg")
-      File.mkdir_p!(Path.join(root, "state"))
-      File.write!(Path.join([root, "state", "pilot.assignee"]), "  \n")
-      on_exit(fn -> File.rm_rf!(root) end)
+    test "admins illisibles : l'alarme part quand même, SANS assignee, en UN appel, et c'est dit" do
       pid = self()
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          with_store(root, fn ->
-            assert {:ok, 5} =
-                     Escalation.escalate(:recurrence, "s", :r, "sig-b", escalate_opts(pid))
-          end)
+          assert {:ok, 5} =
+                   Escalation.escalate(
+                     :recurrence,
+                     "s",
+                     :r,
+                     "sig-b",
+                     escalate_opts(pid, repo: "lcars/_ops", forge_opts: forge(%{}))
+                   )
         end)
 
       assert_received {:create, iopts}
       refute Keyword.has_key?(iopts, :assignees)
       refute_received {:create, _}
-      assert log =~ "projection du siege"
+      assert log =~ "les admins de lcars/_ops n'ont pas pu être lus"
     end
 
-    test "store present + fichier absent => nil + warning (panne dite, pas silence)" do
-      root = Fleet.TestEnv.tmp_path("lcars-assg")
-      File.mkdir_p!(Path.join(root, "state"))
-      on_exit(fn -> File.rm_rf!(root) end)
+    test "une team sans membre, c'est aucun admin : sans assignee, et c'est dit" do
       pid = self()
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          with_store(root, fn ->
-            assert {:ok, 5} =
-                     Escalation.escalate(:recurrence, "s", :r, "sig-c", escalate_opts(pid))
-          end)
+          assert {:ok, 5} =
+                   Escalation.escalate(
+                     :recurrence,
+                     "s",
+                     :r,
+                     "sig-c",
+                     escalate_opts(pid, admins_fun: fn _repo -> {:ok, []} end)
+                   )
         end)
 
       assert_received {:create, iopts}
       refute Keyword.has_key?(iopts, :assignees)
-      assert log =~ "projection du siege"
+      assert log =~ "n'ont pas pu être lus"
+    end
+
+    test "une issue déjà ouverte est réutilisée : les admins ne sont pas relus" do
+      marker = "<!-- lcars-incident:sig-d -->"
+
+      assert {:ok, 9} =
+               Escalation.escalate(:recurrence, "s", :r, "sig-d",
+                 list_issues_fun: fn _r, _o -> {:ok, [%{"number" => 9, "body" => marker}]} end,
+                 create_issue_fun: fn _r, _t, _b, _o -> flunk("no create on reuse") end,
+                 add_label_fun: fn _r, _n, _l, _o -> {:ok, :added} end,
+                 admins_fun: fn _repo -> flunk("admins read on reuse") end
+               )
     end
 
     test "aucun login en dur ne survit dans ce module" do
@@ -207,8 +232,8 @@ defmodule Fleet.Pilot.IncidentRegistry.EscalationTest do
             do: "#{i}: #{String.trim(l)}"
 
       assert suspects == [],
-             "un login en dur est revenu dans ce module — le siege se PROJETTE, il ne se devine " <>
-               "pas :\n" <> Enum.join(suspects, "\n")
+             "un login en dur est revenu dans ce module — les admins se LISENT sur la forge, ils " <>
+               "ne se nomment pas :\n" <> Enum.join(suspects, "\n")
     end
   end
 end

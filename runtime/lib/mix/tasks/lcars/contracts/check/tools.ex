@@ -492,7 +492,9 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Tools do
     })
   end
 
-  # Missing grants can leave unattended pods waiting for a permission prompt.
+  # A missing grant takes from a pod a tool its bundle orders: refused to a `fleet` pod (its
+  # settings answer every approval request with a refusal, `Pod.Assets.pod_settings_json/4`),
+  # a prompt for a pod that talks to a human.
   # Check tool-shaped bundle citations against exact allowedTools entries of carriers.
   # DisallowedTools is read but not applied; optional and default bundles both count.
   # Keep non-tool exemptions with their reasons and reject exemptions no bundle cites.
@@ -533,9 +535,9 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Tools do
           id: "cap_profile.modop_tools_granted",
           remediation:
             "add the tool to `allowedTools` of every role that activates the bundle (the list must " <>
-              "cover what a role may LEGITIMATELY reach for — leaving it out does not close it, it " <>
-              "wedges the pod on a prompt), stop ordering it in the bundle's sp.md, or declare it " <>
-              "in @modop_not_tools with the reason it is not a tool",
+              "cover what a role may LEGITIMATELY reach for — a tool left out is refused to the pod " <>
+              "its method orders to use it), stop ordering it in the bundle's sp.md, or declare " <>
+              "it in @modop_not_tools with the reason it is not a tool",
           status: if(missing == [] and dead_exemptions == [], do: :pass, else: :fail),
           evidence:
             Enum.sort(missing) ++
@@ -738,7 +740,10 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Tools do
     |> Map.new()
   end
 
-  defp capability_asked({:role_has_capability?, _, [_role, cap]}) when is_atom(cap), do: cap
+  # The capability is the second argument, with or without the bound project's repository.
+  defp capability_asked({:role_has_capability?, _, [_role, cap | _repo]}) when is_atom(cap),
+    do: cap
+
   defp capability_asked(_), do: nil
 
   # Associate public functions by gate-name occurrence, not resolved module or arity.
@@ -800,7 +805,9 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Tools do
     Fleet.MCP.PodTools.Delegation.EscalationForge,
     Fleet.MCP.PodTools.Delegation.DependencyForge,
     Fleet.MCP.PodTools.Delegation.ForgeWriter,
-    Fleet.MCP.PodTools.Delegation.ProjectOnboard
+    Fleet.MCP.PodTools.Delegation.ProjectOnboard,
+    Fleet.MCP.PodTools.Delegation.OpsForge,
+    Fleet.MCP.PodTools.Delegation.OpsQueue
   ]
 
   @seam_reflection [behaviour_info: 1]
@@ -835,7 +842,7 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Tools do
     measured_verdict("mcp.seam_surface_declared", %{
       remediation:
         "declare the op as a @callback of the behaviour that covers its path " <>
-          "(ForgeClient / EscalationForge / DependencyForge / ProjectOnboard) — " <>
+          "(ForgeClient / EscalationForge / DependencyForge / ProjectOnboard / OpsForge / OpsQueue) — " <>
           "conforming/2 vouches only for what a behaviour declares",
       broken: broken && "delegation family: #{broken}",
       findings:

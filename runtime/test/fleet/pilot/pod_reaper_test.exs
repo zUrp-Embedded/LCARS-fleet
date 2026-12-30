@@ -137,4 +137,32 @@ defmodule Fleet.Pilot.PodReaperTest do
       assert :ok = PodReaper.reap_judge("fleet/myproj", 42, "reviewer")
     end
   end
+
+  # C2: a project's roles are read in ITS catalogue. The `biz` judge and producer exist only
+  # there: read in the default catalogue, their profiles do not load and their pods outlive the
+  # seal.
+  describe "a project of another catalogue — its roles read where they are declared" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp} do
+      %{install_dir: dir} = Fleet.Test.BizCatalogueFixture.write!(tmp)
+      TestEnv.put_env_restoring(:lcars_fleet, :catalogue_install_dirs, [dir])
+      :ok = Fleet.CapProfile.Image.publish!()
+      on_exit(fn -> Fleet.CapProfile.Image.unpublish() end)
+      :ok
+    end
+
+    test "the biz judge's PR pod dies once its verdict is ingested" do
+      judge = Fleet.Test.BizCatalogueFixture.judge()
+      assert :ok = PodReaper.reap_judge("biz/boutique", 42, judge)
+      pod_id = Fleet.PodId.for_pr("biz/boutique", 42, judge)
+      assert_received {:killed, ^pod_id}
+    end
+
+    test "the biz producer's ticket pod dies at the seal" do
+      assert :ok = PodReaper.reap_producer("biz/boutique", 42, "biz-dev")
+      pod_id = Fleet.PodId.for_issue("biz/boutique", 42, "biz-dev")
+      assert_received {:killed, ^pod_id}
+    end
+  end
 end

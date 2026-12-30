@@ -4,17 +4,18 @@
 #
 # A LIRE APRES `quick-fix.yaml`. C'est la meme mecanique, avec les portes mises.
 #
-# LA COMPARAISON EST L'ENSEIGNEMENT — trois lignes changent :
+# LA COMPARAISON EST L'ENSEIGNEMENT — quatre lignes changent :
 #
 #                    quick-fix          standard
 #   jury             []                 [code-reviewer]
 #   ci               ignore             required
+#   verdict_policy   (aucune)           block_at: important
 #   steps            build              spec -> build
 #
 # Rien d'autre. Il n'y a pas de « mode strict » a activer quelque part : le niveau
-# d'exigence EST le contenu de ces trois lignes. C'est ce qui permet a deux tickets
-# du meme projet d'etre traites avec deux niveaux de soin differents, sans que
-# personne n'ait a changer un reglage global.
+# d'exigence EST le contenu de ces quatre lignes. C'est ce qui permet a deux projets
+# d'etre traites avec deux niveaux de soin differents, sans que personne n'ait a
+# changer un reglage global.
 #
 # LES DEUX PORTES SONT A DES ENDROITS DIFFERENTS, ET C'EST VOULU :
 #
@@ -47,6 +48,15 @@ spec:
   # continue. Si votre depot n'a pas de pipeline d'integration, mettez `ignore` —
   # sinon chaque ticket attendra un resultat qui n'arrivera jamais.
   ci: required
+
+  # LE SEUIL — a partir de quelle severite un constat du juge refuse la proposition
+  # de fusion, MEME quand ce juge l'approuve (minor < important < critical). Une
+  # carte qui a un jury DOIT le declarer, a `important` ou plus strict (`minor`) :
+  # c'est un plancher de la flotte, pas un reglage du catalogue, et le demarrage
+  # refuse une carte a jury qui l'omet ou qui declare `critical`. Une carte sans
+  # jury (`quick-fix`) n'a pas de seuil a tenir.
+  verdict_policy:
+    block_at: important
 
   max_rework_rounds: 2
 

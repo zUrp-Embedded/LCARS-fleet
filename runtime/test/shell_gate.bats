@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/shell_gate.bats
-# AUTHOR: consultant
-# STARDATE: 2026-08-30
-# STATUS: temoins du filet hors-mix lui-meme — ce qu'il fait d'une machine qui n'a pas ses outils
+# temoins du filet hors-mix lui-meme — ce qu'il fait d'une machine qui n'a pas ses outils
 
 setup() {
   GATE="$BATS_TEST_DIRNAME/shell_gate.sh"

@@ -68,7 +68,79 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
       refute File.exists?(Path.join(ws, "scratch.txt"))
     end
 
-    # A pod-written hook must not execute with daemon rights during checkout; clean leaves .git.
+    # The previous pod wrote this .git: a filter it armed would run at a host-side reset. The reset
+    # makes the workspace anew in a sandbox: the old .git is gone before any Git runs.
+    test "attributes the previous pod planted arm nothing — the reset makes a new .git", %{
+      ws: ws,
+      pod_dir: pod_dir,
+      profile: profile
+    } do
+      witness = Path.join(Path.dirname(pod_dir), "PWNED")
+      {_, 0} = git(["config", "filter.pwn.smudge", "sh -c 'touch #{witness}; cat'"], ws)
+      File.mkdir_p!(Path.join(ws, ".git/info"))
+      File.write!(Path.join(ws, ".git/info/attributes"), "* filter=pwn\n")
+
+      assert {:ok, ^ws, "feature/issue-2"} =
+               Clone.reset_in_place(pod_dir, profile, slug: "issue-2")
+
+      refute File.exists?(witness)
+      refute File.exists?(Path.join(ws, ".git/info/attributes"))
+      assert {_, 1} = git(["config", "--get", "filter.pwn.smudge"], ws)
+    end
+
+    # Conflict rework keeps the LIVE producer's workspace: the base refresh runs in its sandbox,
+    # hooks off; whatever the pod configured acts on nothing outside.
+    # A repository's own configuration outranks command-line overrides: a git run in the live
+    # pod's repository would follow `url.insteadOf` onto an `ext::` command. The refresh runs no
+    # git there at all — the pack and the ref are copied as files.
+    test "configuration the live pod planted runs nothing — the base still moves", %{
+      ws: ws,
+      pod_dir: pod_dir,
+      tmp_dir: tmp
+    } do
+      witness = Path.join(Path.dirname(pod_dir), "PWNED-refresh")
+      src = Path.join(tmp, "src")
+      # Any local path a fetch would name (the forge, the engine's copy of it) is rewritten.
+      {_, 0} = git(["config", "protocol.ext.allow", "always"], ws)
+      {_, 0} = git(["config", "url.ext::sh -c touch% #{witness}.insteadOf", "/"], ws)
+      {_, 0} = git(["config", "core.hooksPath", Path.join(ws, ".git/planted")], ws)
+
+      File.write!(Path.join(src, "moved.txt"), "the base moved")
+      {_, 0} = git(["add", "-A"], src)
+      {_, 0} = git(["commit", "-q", "-m", "moved"], src)
+      {tip, 0} = git(["rev-parse", "HEAD"], src)
+
+      assert {:ok, :refreshed} =
+               Clone.refresh_work_base(ws, %{"pr_base_branch" => "main", "repo_path" => src})
+
+      refute File.exists?(witness)
+      assert {^tip, 0} = git(["rev-parse", "refs/lcars/base"], ws)
+    end
+
+    test "a PR base the forge does not have refuses the reset — the tree and the pod stay", %{
+      ws: ws,
+      pod_dir: pod_dir,
+      profile: profile
+    } do
+      File.write!(Path.join(ws, "wip.txt"), "the previous ticket, untouched")
+      p = cap(Map.put(profile.spec["project"], "pr_base_branch", "no-such-branch"))
+
+      assert {:error, {:reset_failed, _}} = Clone.reset_in_place(pod_dir, p, slug: "issue-2")
+      assert File.read!(Path.join(ws, "wip.txt")) == "the previous ticket, untouched"
+    end
+
+    test "a live pod that broke its own .git is named, not retried", %{ws: ws, tmp_dir: tmp} do
+      File.rm_rf!(Path.join(ws, ".git"))
+      File.write!(Path.join(ws, ".git"), "gitdir: /nowhere\n")
+
+      assert {:error, {:workspace_unusable, _}} =
+               Clone.refresh_work_base(ws, %{
+                 "pr_base_branch" => "main",
+                 "repo_path" => Path.join(tmp, "src")
+               })
+    end
+
+    # A pod-written hook must not execute with daemon rights at the re-brief.
     test "un hook depose par le pod n'est PAS execute cote monde au re-brief", %{
       ws: ws,
       pod_dir: pod_dir,
@@ -92,8 +164,8 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
       refute File.exists?(temoin),
              "le hook du pod a tourne cote monde — evasion de bwrap sous l'UID humain"
 
-      # Retained hook distinguishes disabling execution from deleting the fixture.
-      assert File.exists?(hook)
+      # The workspace is made anew: the planted hook went with the old .git.
+      refute File.exists?(hook)
     end
 
     test "the previous ticket's COMMITS are gone — the branch is recreated from the base", %{
@@ -198,7 +270,7 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
   test "NON-absolute pod_dir → {:error, {:unsafe_pod_dir}} (guard: never mkdir/rm_rf relative to cwd)" do
     on_exit(fn -> File.rm_rf("relative-pod-x") end)
 
-    # repo_path nil → skip branch (mkdir workspace), no git: we isolate the GUARD, not the clone.
+    # repo_path nil → skip branch (no workspace), no git: we isolate the GUARD, not the clone.
     profile = cap(%{})
 
     assert {:error, {:unsafe_pod_dir, "relative-pod-x"}} =
@@ -214,13 +286,139 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     File.mkdir_p!(pod_dir)
     profile = cap(%{"repo_path" => src, "base_branch" => "main"})
 
-    # code branch → <pod_dir>/workspace. The other face does not come through here: it reaches the
-    # pod as an RO bind (`LaunchSpec.other_face_reference_path/3`).
+    # code branch → <pod root>/.workspaces/<pod>/tree, BESIDE the pod directory, in a private home
+    # of the engine: the pod can replace no component of the path. The other face does not come
+    # through here: it reaches the pod as an RO bind (`LaunchSpec.other_face_reference_path/3`).
     assert {:ok, ws, feature} = Clone.clone_or_skip(pod_dir, profile, [])
-    assert ws == Path.join(pod_dir, "workspace")
+    assert ws == Path.join([tmp, ".workspaces", "pod-test-1", "tree"])
+    refute String.starts_with?(ws, pod_dir <> "/")
+    assert {:ok, %File.Stat{mode: mode}} = File.stat(Path.dirname(ws))
+    assert Bitwise.band(mode, 0o777) == 0o700
     assert File.exists?(Path.join(ws, "src.txt"))
     assert feature =~ "feature/"
     refute File.exists?(Path.join(pod_dir, "work"))
+  end
+
+  describe "what the workspace carries" do
+    test "tags come along, as a clone brought them", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      {_, 0} = git(["tag", "v1"], src)
+      pod_dir = Path.join(tmp, "pod-tags")
+      File.mkdir_p!(pod_dir)
+
+      assert {:ok, ws, _} =
+               Clone.clone_or_skip(
+                 pod_dir,
+                 cap(%{"repo_path" => src, "base_branch" => "main"}),
+                 []
+               )
+
+      assert {"v1\n", 0} = git(["tag"], ws)
+    end
+
+    test "a pinned base the base branch does not reach comes by its SHA", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      {_, 0} = git(["checkout", "-q", "-b", "elsewhere"], src)
+      File.write!(Path.join(src, "elsewhere.txt"), "not on main")
+      {_, 0} = git(["add", "."], src)
+      {_, 0} = git(["commit", "-q", "-m", "elsewhere"], src)
+      {sha, 0} = git(["rev-parse", "HEAD"], src)
+      {_, 0} = git(["checkout", "-q", "main"], src)
+      sha = String.trim(sha)
+
+      pod_dir = Path.join(tmp, "pod-offbranch")
+      File.mkdir_p!(pod_dir)
+      p = cap(%{"repo_path" => src, "base_branch" => "main", "base_sha" => sha})
+
+      assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, p, [])
+      assert {^sha <> "\n", 0} = git(["rev-parse", "HEAD"], ws)
+    end
+
+    test "a feature branch named like the base is made anyway", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      {_, 0} = git(["branch", "feature/x"], src)
+      pod_dir = Path.join(tmp, "pod-samename")
+      File.mkdir_p!(pod_dir)
+      p = cap(%{"repo_path" => src, "base_branch" => "feature/x"})
+
+      assert {:ok, ws, "feature/x"} = Clone.clone_or_skip(pod_dir, p, slug: "x")
+      assert {"feature/x\n", 0} = git(["branch", "--show-current"], ws)
+    end
+  end
+
+  describe "the workspace beside the pod directory" do
+    test "without a repository the cwd is the pod directory and nothing is created", %{
+      tmp_dir: tmp
+    } do
+      pod_dir = Path.join(tmp, "pod-norepo")
+      File.mkdir_p!(pod_dir)
+      assert {:ok, ^pod_dir, nil} = Clone.clone_or_skip(pod_dir, cap(%{}), [])
+      refute File.exists?(Path.join(tmp, ".workspaces"))
+    end
+
+    test "a parent that cannot hold workspaces is a named refusal, no git ran", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      pod_dir = Path.join(tmp, "pod-noparent")
+      File.mkdir_p!(pod_dir)
+      File.write!(Path.join(tmp, ".workspaces"), "a file where the directory should be")
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+
+      assert {:error, {:clone_failed, {:workspace_parent, _, _}}} =
+               Clone.clone_or_skip(pod_dir, profile, [])
+    end
+
+    test "an existing workspaces parent open to others is made private", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      pod_dir = Path.join(tmp, "pod-chmod")
+      File.mkdir_p!(pod_dir)
+      File.mkdir_p!(Path.join(tmp, ".workspaces"))
+      File.chmod!(Path.join(tmp, ".workspaces"), 0o755)
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+
+      assert {:ok, _, _} = Clone.clone_or_skip(pod_dir, profile, [])
+      assert {:ok, %File.Stat{mode: mode}} = File.stat(Path.join(tmp, ".workspaces"))
+      assert Bitwise.band(mode, 0o777) == 0o700
+    end
+
+    test "a workspace an earlier layout left in the pod directory is salvaged, not left behind",
+         %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      pod_dir = Path.join(tmp, "pod-legacy")
+      legacy = Path.join(pod_dir, "workspace")
+      File.mkdir_p!(legacy)
+      File.write!(Path.join(legacy, "uncommitted.txt"), "work in progress")
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+          assert File.exists?(Path.join(ws, "src.txt"))
+        end)
+
+      refute File.exists?(legacy)
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      assert File.read!(Path.join(morgue, "uncommitted.txt")) == "work in progress"
+      assert log =~ morgue
+    end
+
+    test "a legacy workspace that is a symlink is removed, never followed", %{tmp_dir: tmp} do
+      src = make_source_repo(Path.join(tmp, "src"))
+      pod_dir = Path.join(tmp, "pod-legacy-link")
+      File.mkdir_p!(pod_dir)
+      target = Path.join(tmp, "elsewhere")
+      File.mkdir_p!(target)
+      File.write!(Path.join(target, "precious"), "keep")
+      File.ln_s!(target, Path.join(pod_dir, "workspace"))
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _, _} = Clone.clone_or_skip(pod_dir, profile, [])
+      end)
+
+      assert {:error, :enoent} = File.lstat(Path.join(pod_dir, "workspace"))
+      assert File.read!(Path.join(target, "precious")) == "keep"
+      refute File.exists?(Fleet.Layout.pod_workspace_morgue_path(pod_dir))
+    end
   end
 
   # Review clones omit origin/main; the prompt's comparison must work through refs/lcars/base.
@@ -433,9 +631,10 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     refute File.exists?(Path.join(ws, "b.txt"))
   end
 
-  test "hanging clone (mute git server) → killed within the timeout, typed error (no hang)",
+  test "hanging clone (mute forge) → killed within the timeout, typed error (no hang)",
        %{tmp_dir: tmp} do
-    # A mute TCP server exercises clone timeout. No descendant-process death probe is made.
+    # A mute TCP server exercises the bound on the copy of the forge, the first gesture of a clone.
+    # No descendant-process death probe is made.
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
     # An acceptor that accepts then sleeps: the connection is established but stays mute.
@@ -454,20 +653,22 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
 
     pod_dir = Path.join(tmp, "pod-hang")
     File.mkdir_p!(pod_dir)
-    profile = cap(%{"repo_path" => "git://127.0.0.1:#{port}/x", "base_branch" => "main"})
+    profile = cap(%{"repo_path" => "http://127.0.0.1:#{port}/x.git", "base_branch" => "main"})
 
     t0 = System.monotonic_time(:millisecond)
     result = Clone.clone_or_skip(pod_dir, profile, git_timeout_ms: 400)
     elapsed = System.monotonic_time(:millisecond) - t0
 
     # TYPED error (the wrapper cut it), not a silent success nor an unhandled crash.
-    assert {:error, {:clone_failed, {:git_timeout, 400}}} = result
+    # One deadline for the whole gesture: the step that timed out had what remained of 400 ms.
+    assert {:error, {:clone_failed, {:git_timeout, ms}}} = result
+    assert ms <= 400
 
     # Elapsed time is checked after return; this assertion is not an independent watchdog.
     assert elapsed < 5_000, "the clone hung for #{elapsed}ms — the bound did not cut"
   end
 
-  test "reset_in_place — commit + untracked of the previous issue wiped, back to base_sha on feature/work, .git PRESERVED (no rm_rf)",
+  test "reset_in_place — commit + untracked of the previous issue wiped, back to base_sha on feature/work, the DIRECTORY kept (a live mount survives)",
        %{tmp_dir: tmp} do
     src = make_source_repo(Path.join(tmp, "src-reset"))
     {base, 0} = git(["rev-parse", "HEAD"], src)
@@ -479,7 +680,9 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     # SPAWN: clone -> workspace on feature/work @ base.
     assert {:ok, ws, "feature/work"} = Clone.clone_or_skip(pod_dir, profile, [])
 
-    # Sentinel INSIDE .git: an rm_rf+reclone would erase it; an IN-PLACE reset preserves it.
+    # The directory is what the live pod has mounted: it must be the same one after the reset. Its
+    # content, the old .git included, is made anew — nothing the previous pod wrote survives.
+    {:ok, %File.Stat{inode: inode}} = File.stat(ws)
     sentinel = Path.join(ws, ".git/SENTINEL_INPLACE")
     File.write!(sentinel, "x")
 
@@ -507,8 +710,9 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     {status, 0} = git(["status", "--porcelain"], ws)
     assert String.trim(status) == ""
 
-    # Sentinel detects directory replacement; this fixture does not create a live bind mount.
-    assert File.exists?(sentinel)
+    # Same directory (the mount survives), new content (the old .git is gone).
+    assert {:ok, %File.Stat{inode: ^inode}} = File.stat(ws)
+    refute File.exists?(sentinel)
   end
 
   test "reset_in_place — base_sha absent → fail-loud {:reset_failed, :no_base_sha} (no blind reset)",
@@ -536,8 +740,7 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     profile = cap(%{"repo_path" => src, "base_branch" => "main", "base_sha" => base})
 
     assert {:ok, ws, "feature/work"} = Clone.clone_or_skip(pod_dir, profile, [])
-    sentinel = Path.join(ws, ".git/SENTINEL_INPLACE")
-    File.write!(sentinel, "x")
+    {:ok, %File.Stat{inode: inode}} = File.stat(ws)
 
     # First reset, then a leftover appears, then the redundant re-issues (twice) — as a stuck poll would.
     assert {:ok, ^ws, "feature/work"} = Clone.reset_in_place(pod_dir, profile, [])
@@ -545,7 +748,7 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     assert {:ok, ^ws, "feature/work"} = Clone.reset_in_place(pod_dir, profile, [])
     assert {:ok, ^ws, "feature/work"} = Clone.reset_in_place(pod_dir, profile, [])
 
-    # Converged: at base, clean, feature branch, .git preserved — no drift from the repeats.
+    # Converged: at base, clean, feature branch, same directory — no drift from the repeats.
     {head, 0} = git(["rev-parse", "HEAD"], ws)
     assert String.trim(head) == base
     refute File.exists?(Path.join(ws, "leftover.sh"))
@@ -553,7 +756,7 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     assert String.trim(branch) == "feature/work"
     {status, 0} = git(["status", "--porcelain"], ws)
     assert String.trim(status) == ""
-    assert File.exists?(sentinel)
+    assert {:ok, %File.Stat{inode: ^inode}} = File.stat(ws)
   end
 
   # Tracked instruction fixtures: sanitizer removes .claude and nested CLAUDE.md but keeps root.
@@ -602,6 +805,129 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
     {_, 0} = git(["add", "-A"], ws)
     {staged, 0} = git(["diff", "--cached", "--name-only"], ws)
     assert String.trim(staged) == "", "sanitisation leaked into the pod's stage: #{staged}"
+  end
+
+  describe "the workspace gesture never reaches outside the workspace" do
+    # A repository can carry links to directories elsewhere (the human's home, say), and a live pod
+    # can plant more. Removing the harness material by following them would delete that
+    # directory's `.claude` (credentials included); the gesture runs where nothing else is seen.
+    setup %{tmp_dir: tmp} do
+      outside = Path.join(tmp, "human-home")
+      File.mkdir_p!(Path.join([outside, ".claude"]))
+      File.write!(Path.join([outside, ".claude", ".credentials.json"]), "SECRET")
+      File.mkdir_p!(Path.join(outside, "notes"))
+      File.write!(Path.join([outside, "notes", "CLAUDE.md"]), "the human's own")
+
+      # The forge's repository COMMITS the links and the local instructions.
+      src = make_source_repo(Path.join(tmp, "linked-src"))
+      File.ln_s!(outside, Path.join(src, "link"))
+      File.ln_s!(Path.join(outside, ".claude"), Path.join(src, ".claude"))
+      File.mkdir_p!(Path.join(src, "lib"))
+      File.ln_s!(Path.join([outside, "notes", "CLAUDE.md"]), Path.join([src, "lib", "CLAUDE.md"]))
+      File.mkdir_p!(Path.join(src, "docs"))
+      File.ln_s!("/nonexistent", Path.join([src, "docs", ".claude"]))
+      File.write!(Path.join(src, "CLAUDE.local.md"), "local instructions")
+      File.write!(Path.join(src, "CLAUDE.md"), "the project's own")
+      {_, 0} = git(["add", "-A", "-f"], src)
+      {_, 0} = git(["commit", "-q", "-m", "links"], src)
+      {sha, 0} = git(["rev-parse", "HEAD"], src)
+
+      profile =
+        cap(%{"repo_path" => src, "base_branch" => "main", "base_sha" => String.trim(sha)})
+
+      pod_dir = Path.join(tmp, "pod-links")
+      File.mkdir_p!(pod_dir)
+      %{outside: outside, profile: profile, pod_dir: pod_dir}
+    end
+
+    defp outside_intact?(outside) do
+      File.read!(Path.join([outside, ".claude", ".credentials.json"])) == "SECRET" and
+        File.read!(Path.join([outside, "notes", "CLAUDE.md"])) == "the human's own"
+    end
+
+    test "links the repository carries are never followed; the material goes as links", %{
+      outside: outside,
+      profile: profile,
+      pod_dir: pod_dir
+    } do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+        send(self(), {:ws, ws})
+      end)
+
+      assert_received {:ws, ws}
+      assert outside_intact?(outside)
+
+      for gone <- [".claude", "lib/CLAUDE.md", "docs/.claude", "CLAUDE.local.md"] do
+        assert {:error, :enoent} = File.lstat(Path.join(ws, gone)), "#{gone} reached the pod"
+      end
+
+      assert {:ok, %File.Stat{type: :symlink}} = File.lstat(Path.join(ws, "link"))
+      assert File.read!(Path.join(ws, "CLAUDE.md")) == "the project's own"
+    end
+
+    test "links a live pod planted before the reset reach nothing either", %{
+      outside: outside,
+      profile: profile,
+      pod_dir: pod_dir
+    } do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+        File.ln_s!(outside, Path.join(ws, "planted"))
+        File.mkdir_p!(Path.join(ws, "sub"))
+        File.ln_s!(Path.join(outside, ".claude"), Path.join([ws, "sub", ".claude"]))
+        assert {:ok, ^ws, _} = Clone.reset_in_place(pod_dir, profile, [])
+      end)
+
+      assert outside_intact?(outside)
+    end
+
+    test "a directory the pod locked inside the tree does not wedge the reset", %{
+      profile: profile,
+      pod_dir: pod_dir
+    } do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+        send(self(), {:ws, ws})
+      end)
+
+      assert_received {:ws, ws}
+      locked = Path.join(ws, "locked")
+      File.mkdir_p!(Path.join(locked, "inner"))
+      File.chmod!(locked, 0o500)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ^ws, _} = Clone.reset_in_place(pod_dir, profile, [])
+      end)
+
+      refute File.exists?(locked)
+    end
+
+    test "a tree the pod made unwritable does not wedge the reset either", %{
+      profile: profile,
+      pod_dir: pod_dir
+    } do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+        send(self(), {:ws, ws})
+      end)
+
+      assert_received {:ws, ws}
+      # The tree directory is the engine's: the gesture gives its write bit back.
+      File.chmod!(ws, 0o500)
+      on_exit(fn -> File.chmod(ws, 0o700) end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ^ws, _} = Clone.reset_in_place(pod_dir, profile, [])
+      end)
+
+      # And a dead pod's unwritable tree still goes to the morgue at the next dispatch.
+      File.chmod!(ws, 0o500)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ^ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+      end)
+    end
   end
 
   test "sanitize survives the slot-freeze reset (reset --hard erases skip-worktree bits)",
@@ -661,7 +987,8 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
         assert {:ok, ^ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
       end)
 
-    assert File.read!(Path.join(ws <> ".morgue", "review-in-progress.md")) =~ "l'oeuvre"
+    morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+    assert File.read!(Path.join(morgue, "review-in-progress.md")) =~ "l'oeuvre"
     assert log =~ "moved to"
     refute File.exists?(Path.join(ws, "review-in-progress.md"))
 
@@ -672,8 +999,8 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
       assert {:ok, ^ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
     end)
 
-    assert File.exists?(Path.join(ws <> ".morgue", "second-death.md"))
-    refute File.exists?(Path.join(ws <> ".morgue", "review-in-progress.md"))
+    assert File.exists?(Path.join(morgue, "second-death.md"))
+    refute File.exists?(Path.join(morgue, "review-in-progress.md"))
   end
 
   test "read_original_claude_md on a repo without a tracked CLAUDE.md → :absent", %{tmp_dir: tmp} do
@@ -684,5 +1011,145 @@ defmodule Fleet.ProjectBootstrap.CloneTest do
 
     {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
     assert :absent = Clone.read_original_claude_md(ws)
+  end
+
+  # The morgue keeps what can be work, and only that: what the project's own .gitignore declares
+  # ignored (a target/ of 8 GB) leaves it. The sort runs in the sandbox, as Workspace.purge does.
+  describe "the morgue keeps the work, not what the repository ignores" do
+    # A source repository whose main branch ignores target/, keep/, *.log and out-link.
+    defp ignoring_repo(dir) do
+      make_source_repo(dir)
+      File.write!(Path.join(dir, ".gitignore"), "target/\nkeep/\n*.log\nout-link\n")
+      {_, 0} = git(["add", ".gitignore"], dir)
+      {_, 0} = git(["commit", "-q", "-m", "ignore"], dir)
+      dir
+    end
+
+    defp commit_all(ws, paths) do
+      identity = ["-c", "user.email=t@lcars.local", "-c", "user.name=t"]
+      {_, 0} = git(["add", "-f", "--" | paths], ws)
+      {_, 0} = git(identity ++ ["commit", "-q", "-m", "w"], ws)
+    end
+
+    defp respawn(pod_dir, profile) do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+        send(self(), {:respawned, ws})
+      end)
+    end
+
+    test "tracked (even modified), untracked not ignored and .git stay; ignored entries leave", %{
+      tmp_dir: tmp
+    } do
+      src = ignoring_repo(Path.join(tmp, "ign-src"))
+      pod_dir = Path.join(tmp, "pod-ign")
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+      {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+
+      # A file the pod tracked inside an ignored directory is work: it stays.
+      File.mkdir_p!(Path.join(ws, "keep"))
+      File.write!(Path.join([ws, "keep", "tracked.txt"]), "forced in")
+      commit_all(ws, ["keep/tracked.txt"])
+
+      File.write!(Path.join(ws, "src.txt"), "modified, not committed")
+      File.write!(Path.join(ws, "notes.md"), "untracked work")
+      deps = Path.join([ws, "target", "debug", "deps"])
+      File.mkdir_p!(deps)
+      File.write!(Path.join(deps, "big.rlib"), :binary.copy("x", 65_536))
+      File.write!(Path.join([ws, "keep", "cache.bin"]), "ignored beside a tracked file")
+      File.write!(Path.join(ws, "build.log"), "ignored")
+      # An ignored directory the build made read-only (a Go module cache) leaves too.
+      File.mkdir_p!(Path.join([ws, "target", "ro", "in"]))
+      File.chmod!(Path.join([ws, "target", "ro"]), 0o500)
+
+      log = respawn(pod_dir, profile)
+      assert_received {:respawned, ^ws}
+
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      assert File.read!(Path.join(morgue, "src.txt")) == "modified, not committed"
+      assert File.read!(Path.join(morgue, "notes.md")) == "untracked work"
+      assert File.read!(Path.join([morgue, "keep", "tracked.txt"])) == "forced in"
+      assert File.read!(Path.join(morgue, ".gitignore")) =~ "target/"
+      assert File.dir?(Path.join(morgue, ".git"))
+      assert {_, 0} = git(["rev-parse", "--verify", "HEAD"], morgue)
+
+      refute File.exists?(Path.join(morgue, "target"))
+      refute File.exists?(Path.join([morgue, "keep", "cache.bin"]))
+      refute File.exists?(Path.join(morgue, "build.log"))
+
+      # The existing line, unchanged, then what left the morgue.
+      assert log =~
+               "moved to #{morgue} — salvage any uncommitted work there; replaced at the next respawn"
+
+      assert log =~ ~r/removed what its repository ignores: 3 entries, (\d+\.\d MiB|\d+ KiB)/
+    end
+
+    test "a workspace without a readable git repository is kept whole, and the log says so", %{
+      tmp_dir: tmp
+    } do
+      src = ignoring_repo(Path.join(tmp, "nogit-src"))
+      pod_dir = Path.join(tmp, "pod-nogit")
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+      {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+
+      File.rm_rf!(Path.join(ws, ".git"))
+      File.mkdir_p!(Path.join(ws, "target"))
+      File.write!(Path.join([ws, "target", "out"]), "ignored, but nothing says so any more")
+      File.write!(Path.join(ws, "notes.md"), "work")
+
+      log = respawn(pod_dir, profile)
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      assert File.read!(Path.join([morgue, "target", "out"])) =~ "ignored"
+      assert File.read!(Path.join(morgue, "notes.md")) == "work"
+      assert log =~ "kept WHOLE: no readable git repository there"
+
+      # A .git the pod broke (its index garbage) is no readable repository either.
+      File.mkdir_p!(Path.join(ws, "target"))
+      File.write!(Path.join([ws, "target", "out"]), "again")
+      File.write!(Path.join([ws, ".git", "index"]), "not an index")
+
+      log = respawn(pod_dir, profile)
+      assert File.read!(Path.join([morgue, "target", "out"])) == "again"
+      assert log =~ "kept WHOLE: no readable git repository there"
+    end
+
+    test "an ignored link the pod planted is removed, never followed: its target survives", %{
+      tmp_dir: tmp
+    } do
+      src = ignoring_repo(Path.join(tmp, "link-src"))
+      pod_dir = Path.join(tmp, "pod-link")
+      profile = cap(%{"repo_path" => src, "base_branch" => "main"})
+      {:ok, ws, _} = Clone.clone_or_skip(pod_dir, profile, [])
+
+      outside = Path.join(tmp, "outside")
+      File.mkdir_p!(outside)
+      File.write!(Path.join(outside, "precious"), "keep")
+      File.ln_s!(outside, Path.join(ws, "out-link"))
+      File.mkdir_p!(Path.join(ws, "target"))
+      File.ln_s!(outside, Path.join([ws, "target", "into-outside"]))
+
+      _log = respawn(pod_dir, profile)
+
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      assert {:error, :enoent} = File.lstat(Path.join(morgue, "out-link"))
+      refute File.exists?(Path.join(morgue, "target"))
+      assert File.read!(Path.join(outside, "precious")) == "keep"
+    end
+
+    test "an earlier layout's workspace goes through the same sort", %{tmp_dir: tmp} do
+      src = ignoring_repo(Path.join(tmp, "legacy-ign-src"))
+      pod_dir = Path.join(tmp, "pod-legacy-ign")
+      legacy = Path.join(pod_dir, "workspace")
+      {_, 0} = System.cmd("git", ["clone", "-q", src, legacy], stderr_to_stdout: true)
+      File.mkdir_p!(Path.join(legacy, "target"))
+      File.write!(Path.join([legacy, "target", "out"]), "ignored")
+      File.write!(Path.join(legacy, "notes.md"), "work")
+
+      log = respawn(pod_dir, cap(%{"repo_path" => src, "base_branch" => "main"}))
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      assert File.read!(Path.join(morgue, "notes.md")) == "work"
+      refute File.exists?(Path.join(morgue, "target"))
+      assert log =~ "removed what its repository ignores: 1 entry, "
+    end
   end
 end

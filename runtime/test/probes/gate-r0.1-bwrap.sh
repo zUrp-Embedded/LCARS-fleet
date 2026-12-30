@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/test/probes/gate-r0.1-bwrap.sh
-# AUTHOR: starfleet (consolidation salvage cow-boy)
-# STARDATE: 2026.146
-# STATUS: REAL e2e isolation probe, ADR-G detached model
+# REAL e2e isolation probe, ADR-G detached model
 #
 # gate-r0.1-bwrap.sh — R0.1 (kernel mechanic: the bwrap primitive). exit 0 iff the REAL
 # bin/bwrap_launch.sh projects a sandbox where, seen FROM THE INSIDE:
@@ -120,14 +117,14 @@ trap cleanup EXIT
 # Minimal host world matching the launcher's CONTRACT (every :?/guard of bwrap_launch.sh served,
 # EVERYTHING under $WORK — nothing from the real ~/.lcars or ~/.claude is used).
 # ---------------------------------------------------------------------------
-mkdir -p "$POD_DIR" "$WORK/claude-dir" "$WORK/mirror" "$WORK/sock" "$WORK/mcp/$POD_ID"
+mkdir -p "$POD_DIR" "$WORK/claude-dir" "$WORK/claude-pods" "$WORK/sock" "$WORK/mcp/$POD_ID"
 CREDS_NONCE="creds-nonce-$$-$RANDOM"
 CREDS_RW_NONCE="creds-rw-$$-$RANDOM"     # appended in-pod, looked for HOST-side (ADR-F propagation)
-printf '%s' "$CREDS_NONCE" > "$WORK/claude-dir/.credentials.json"   # FAKE — never the real creds
+printf '%s' "$CREDS_NONCE" > "$WORK/claude-pods/.credentials.json"   # FAKE — never the real creds
 echo "gate-r01-secret" > "$SENTINEL"
 
 export CLAUDE_DIR="$WORK/claude-dir"
-export LCARS_GIT_MIRROR="$WORK/mirror"
+export LCARS_PODS_LOGIN_DIR="$WORK/claude-pods"
 export LCARS_TMUX_SOCK_BASE="$WORK/sock"
 export LCARS_FLEET_MCP_SOCK_BASE="$WORK/mcp"
 export LCARS_POD_SESSION_ID="gate-r01-session-$$"
@@ -245,7 +242,7 @@ if grep -q '^END ' "$REPORT" 2>/dev/null; then
   # creds_rw_host — judged HOST-SIDE: the append made INSIDE the pod must be visible in the host creds
   # file (RW single-file bind = THE ADR-F OAuth refresh path; without propagation, a long-running pod
   # would silently lose its auth).
-  if grep -q "rw:$CREDS_RW_NONCE" "$WORK/claude-dir/.credentials.json" 2>/dev/null; then
+  if grep -q "rw:$CREDS_RW_NONCE" "$WORK/claude-pods/.credentials.json" 2>/dev/null; then
     echo "PASS creds_rw_host  in-pod append propagated to the host creds file (ADR-F refresh viable)"
   else
     echo "FAIL creds_rw_host  in-pod append NOT propagated to the host creds file"; FAIL=1

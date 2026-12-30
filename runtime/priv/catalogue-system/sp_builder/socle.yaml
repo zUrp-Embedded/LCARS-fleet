@@ -1,0 +1,38 @@
+# LE SOCLE DE POSTURE — ce que chaque role de chaque catalogue installe recoit dans son prompt, et
+# qu'aucun catalogue ne remplace ni ne retire. Un catalogue durcit par-dessus ; il n'assouplit pas.
+#
+# Le socle est la POSTURE (ce qu'une preuve doit etre, ce qu'un verdict doit dire, ce qu'un livrable
+# doit porter), pas la mecanique : `core/pod-sanctuary`, `core/runtime-contract`,
+# `core/wake-longlived` et `core/judge-code-input` restent des blocs que chaque carte des blocs
+# choisit, et qu'un catalogue peut surcharger.
+#
+# CE FICHIER EST LU ICI ET NULLE PART AILLEURS (`Fleet.SPBuilder.Socle`) : dans l'arbre systeme du
+# release, jamais par le chemin de recherche des catalogues — comme `priv/cap_profile/baseline/`. Les
+# textes qu'il nomme aussi : le bloc `core/<x>` est `sp_builder/sp_blocks/core/<x>.md` d'ici, le
+# bundle `<nom>` est `cap_profile/modop-bundles/<nom>/sp.md` d'ici. Un catalogue qui pose un fichier
+# au meme chemin relatif qu'un element du socle est REFUSE (`mix lcars.catalogue.verify`, etape
+# `canon spawn-proof`, et au demarrage), et son fichier n'est jamais lu.
+#
+# `for` dit a qui l'element revient, lu sur le profil et les cartes, jamais sur le nom du role :
+#   all       tout role
+#   judge     un role qui juge : son profil porte `brief_kind: judge` ou la capacite
+#             `exception_judge`, ou une carte de son catalogue le convoque comme juge (son `jury`,
+#             une etape `brief_kind: judge` ou `judge_target`)
+#   producer  un role de capacite `producer`
+#
+# La composition ajoute a chaque prompt l'element qui lui revient et qu'il ne porte pas deja : un bloc
+# entre le gabarit et le brouillon du role, un bundle parmi les modes operatoires actifs. Un role dont
+# le prompt compose ne le contiendrait pas (un gabarit sans `@modop_fragments`, un `incompatible:`
+# qui nomme le bundle) est refuse.
+#
+# Le TEXTE des elements ne change pas avec ce fichier : tous les prompts de la fleet le lisent.
+
+socle:
+  - block: core/evidence
+    for: all
+  - block: core/judge-verdict
+    for: judge
+  - block: core/producer-output
+    for: producer
+  - modop: adresser-un-agent
+    for: all

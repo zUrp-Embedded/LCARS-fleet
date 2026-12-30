@@ -13,6 +13,7 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
   alias Fleet.Pilot.StepRunConsumer
   alias Fleet.Pilot.StepRunConsumer.Verdict
   alias Fleet.Pilot.StubTaskQueue
+  alias Fleet.Workflow.ContractFloor
 
   # Forge spy; the injected counter is fixed and does not increment when a marker posts.
   defmodule StubForge do
@@ -76,8 +77,8 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
       {:ok, 7}
     end
 
-    # Brief judges run before a producer PR exists.
-    def list_open_pulls(_r, _o), do: {:ok, []}
+    # Brief judges run before a producer PR exists; a deliverable's judge finds it here.
+    def list_open_pulls(_r, o), do: {:ok, Keyword.get(o, :_pulls, [])}
 
     def request_review(_r, pr, revs, _o) do
       send(self(), {:request_review, pr, revs})
@@ -95,6 +96,13 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
     end
 
     def set_stage(_r, _n, _s, _o), do: {:ok, :posted}
+
+    # The lineage a brief redirect reads: bodies and threads by issue number, from the opts.
+    def get_issue(_r, n, o),
+      do: {:ok, %{"number" => n, "body" => Map.get(Keyword.get(o, :_bodies, %{}), n, "brief")}}
+
+    def list_comments(_r, n, o),
+      do: {:ok, Enum.map(Map.get(Keyword.get(o, :_threads, %{}), n, []), &%{"body" => &1})}
   end
 
   defmodule DelivStub do
@@ -197,6 +205,24 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
             "judge_target" => "brief"
           },
           "build" => %{"role" => "engineer", "needs" => ["brief-review"]}
+        }
+      }
+    end
+
+    # A step judge on a deliverable, with a step after it so that `continue` has somewhere to go.
+    def load!("delivjudge") do
+      %{
+        "name" => "delivjudge",
+        "max_rework_rounds" => 2,
+        "steps" => %{
+          "build" => %{"role" => "engineer", "needs" => []},
+          "check" => %{
+            "role" => "qualifier",
+            "needs" => ["build"],
+            "brief_kind" => "judge",
+            "judge_target" => "deliverable"
+          },
+          "doc" => %{"role" => "scribe", "needs" => ["check"]}
         }
       }
     end
@@ -554,6 +580,16 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
     assert attrs.metadata["outputs"] == %{"sev" => "low"}
   end
 
+  test "escalation: the gatekeeper never receives the output facts claimed by the pod" do
+    claims = %{"sev" => "low", "outputs_exist" => true, "outputs_non_empty" => true}
+
+    assert {:escalate, "corr-1", _ctx} =
+             StepRunConsumer.maybe_complete(build_done("soft", claims), hc())
+
+    assert_received {:enqueued, _pod, attrs}
+    assert attrs.metadata["outputs"] == %{"sev" => "low"}
+  end
+
   test "escalation: gatekeeper SPAWN fails -> fail-loud (never a silent judge-less stall)" do
     # A returned spawn error propagates; no cleanup or subsequent recovery is tested.
     state = hc(spawner: FailSpawner)
@@ -691,6 +727,45 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
     {sha, 0} = System.cmd("git", ["-C", work_dir, "log", "--format=%H", "-1", "--", ref])
     refute String.trim(sha) == "", "the verdict must be COMMITTED (addressable) at #{ref}"
     assert File.read!(Path.join(work_dir, ref)) =~ "critère 40 tenu"
+
+    # The gatekeeper's trace, filed under the judged role's ref: not that role's word, so the
+    # system authors it (outside the table of roles' objects).
+    sys = Fleet.Credentials.ForgeIdentity.system_identity()
+    system = "#{sys.name} <#{sys.email}>"
+    assert ops_identities(work_dir, ref) == "#{system}|#{system}"
+  end
+
+  defp ops_identities(work_dir, ref) do
+    {ids, 0} =
+      System.cmd("git", ["-C", work_dir, "log", "-1", "--format=%an <%ae>|%cn <%ce>", "--", ref])
+
+    String.trim(ids)
+  end
+
+  @tag :tmp_dir
+  @tag :requires_git
+  test "a brief judge's verdict is archived under ITS account, committed by the system",
+       %{tmp_dir: tmp} do
+    work_dir = Path.join(tmp, "r")
+    File.mkdir_p!(work_dir)
+    {_, 0} = System.cmd("git", ["init", "-q", work_dir])
+
+    reason = Enum.map_join(1..40, "\n", &"critère #{&1} décidable")
+
+    assert {:ok, :reassigned} =
+             StepRunConsumer.maybe_complete(
+               brief_done(%{"decision" => "continue", "reason" => reason}),
+               %{hc() | ops_root: tmp}
+             )
+
+    ref = Fleet.Layout.gate_verdict_ref(1, "scoper")
+    assert File.read!(Path.join(work_dir, ref)) =~ "critère 40 décidable"
+
+    {:ok, login} = Fleet.CapProfile.forge_login(Fleet.Catalogue.role_key("o/r", "scoper"))
+    sys = Fleet.Credentials.ForgeIdentity.system_identity()
+
+    assert ops_identities(work_dir, ref) ==
+             "#{login} <#{login}@lcars.local>|#{sys.name} <#{sys.email}>"
   end
 
   test "escalate_user verdict -> await_arch (lcars-awaits-arch + unlock, no close/reassign) + arch KICK" do
@@ -915,6 +990,123 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
     assert_received {:comment, body}
     assert body =~ "scoper"
     refute body =~ "gatekeeper"
+  end
+
+  test "brief-review redirect -> the architect REWRITES: kind label first, rewrite mandate, rank 1/2" do
+    assert {:ok, :awaiting_arch} =
+             StepRunConsumer.maybe_complete(
+               brief_done(%{
+                 "decision" => "redirect",
+                 "reason" => "claim false against the source"
+               }),
+               hc()
+             )
+
+    assert_received {:label, "lcars-awaits-arch-redirect"}
+    assert_received {:label, "lcars-awaits-arch"}
+    assert_received {:comment, body}
+    assert body =~ "Renvoi 1/2"
+    refute body =~ "tranche avec ton humain"
+    assert_received {:enqueued, "architect-r", attrs}
+    assert attrs.brief =~ "Le juge du brief renvoie l'issue `#1`"
+  end
+
+  test "brief-review redirect beyond the cap -> an ESCALATION: the human decides" do
+    sent_back = Fleet.Forge.Protocol.await_marker("scoper", "brief_redirect")
+    remplace = &("brief\n\n---\n" <> Fleet.Forge.Protocol.supersedes_line(&1))
+
+    forge_opts = [
+      _bodies: %{1 => remplace.(2), 2 => remplace.(3), 3 => "brief"},
+      _threads: %{2 => [sent_back], 3 => [sent_back]}
+    ]
+
+    assert {:ok, :awaiting_arch} =
+             StepRunConsumer.maybe_complete(
+               brief_done(%{"decision" => "redirect", "reason" => "still false"}),
+               hc(forge_opts: forge_opts)
+             )
+
+    refute_received {:label, "lcars-awaits-arch-redirect"}
+    assert_received {:label, "lcars-awaits-arch"}
+    assert_received {:comment, body}
+    assert body =~ "#3 → #2 → #1"
+    assert body =~ "tranche avec ton humain"
+    assert_received {:enqueued, "architect-r", attrs}
+    assert attrs.brief =~ "Arbitrage requis"
+  end
+
+  test "INVERSE TWIN — a redirect from a judge that does not judge the brief stays an escalation" do
+    assert {:ok, :awaiting_arch} =
+             StepRunConsumer.resume_gate(
+               soft_ctx(),
+               %{"result" => %{"decision" => "redirect", "reason" => "send it back"}},
+               hc()
+             )
+
+    refute_received {:label, "lcars-awaits-arch-redirect"}
+    assert_received {:label, "lcars-awaits-arch"}
+    assert_received {:enqueued, "architect-r", attrs}
+    assert attrs.brief =~ "Arbitrage requis"
+  end
+
+  describe "the contract floor's effect table is what the consumer does" do
+    # The effect a completion left in the mailbox, read once and flushed.
+    defp observed_effect do
+      {:messages, msgs} = Process.info(self(), :messages)
+      flush()
+
+      cond do
+        {:label, "lcars-awaits-arch-redirect"} in msgs -> :rewrite
+        Enum.any?(msgs, &match?({:closed, _}, &1)) -> :closed
+        {:label, "lcars-awaits-arch"} in msgs -> :frozen
+        Enum.any?(msgs, &match?({:route, _, _}, &1)) -> :advance
+        true -> {:unobserved, msgs}
+      end
+    end
+
+    defp flush do
+      receive do
+        _ -> flush()
+      after
+        0 -> :ok
+      end
+    end
+
+    defp result_for(:invalid), do: %{"decision" => "not-a-decision", "reason" => "x"}
+    defp result_for(decision), do: %{"decision" => decision, "reason" => "x"}
+
+    # An unreadable envelope judges nothing; what the consumer does with it is the freeze.
+    defp expected(:unjudged), do: :frozen
+    defp expected(effect), do: effect
+
+    test "a brief judge's decisions" do
+      for {decision, effect} <- ContractFloor.effects(:brief_judge) do
+        StepRunConsumer.maybe_complete(brief_done(result_for(decision)), hc())
+        assert observed_effect() == expected(effect), "brief judge, #{inspect(decision)}"
+      end
+    end
+
+    test "a step judge's decisions on a deliverable" do
+      for {decision, effect} <- ContractFloor.effects(:step_judge) do
+        payload =
+          brief_done(result_for(decision))
+          |> Map.merge(%{
+            "role" => "qualifier",
+            "workflow_map" => "delivjudge",
+            "step" => "check"
+          })
+
+        pr = %{"number" => 7, "head" => %{"ref" => "lcars/issue-1-engineer"}}
+        out = StepRunConsumer.maybe_complete(payload, hc(forge_opts: [_pulls: [pr]]))
+
+        assert observed_effect() == expected(effect),
+               "step judge, #{inspect(decision)} → #{inspect(out)}"
+      end
+    end
+
+    # The juror's table is pinned where the real consumer and completer write to a recording
+    # forge (`Fleet.Pilot.JurorEscalationTest`): whether a verdict becomes a review or an
+    # escalation is decided in `StepRunBuild`, before `Verdict.review_event/1` is ever read.
   end
 
   test "#8.E brief-review abandon -> close (brief discarded), NO PR nor push" do
@@ -1288,6 +1480,104 @@ defmodule Fleet.Pilot.StepRunConsumerGateTest do
       judge = %{"decision" => "continue", "reason" => "ok"}
 
       assert Verdict.unwrap_worker_envelope(judge) == judge
+    end
+  end
+
+  # Criterion 6 of #199: each wait names the gesture that answers it, and the brief judge's says who
+  # raised it, which `issue_arbitrate` reads (`Fleet.Forge.Protocol.wait_origin/1`).
+  describe "the wait names its gesture, and says when the brief's judge raised it" do
+    alias Fleet.Forge.Protocol
+
+    defp await_comment do
+      {:messages, msgs} = Process.info(self(), :messages)
+      assert [body] = for({:comment, b} <- msgs, b =~ ":await:", do: b)
+      body
+    end
+
+    defp assert_brief_answers(body) do
+      assert body =~ "`supersedes: <n° de CE ticket>`"
+      refute body =~ "issue_arbitrate"
+      refute body =~ "issue_comment"
+      assert body =~ "[await-origin:brief-judge]"
+      assert Protocol.wait_origin([body]) == :brief_judge
+    end
+
+    defp assert_arbitration_answers(body) do
+      assert body =~ "`issue_arbitrate`"
+      assert body =~ "`supersedes: <n° de CE ticket>`"
+      refute body =~ "[await-origin:brief-judge]"
+      assert Protocol.wait_origin([body]) == :arbitrable
+    end
+
+    for decision <- ~w(escalate_user halt_wait_input) do
+      test "the brief judge's #{decision}: `supersedes` alone" do
+        assert {:ok, :awaiting_arch} =
+                 StepRunConsumer.maybe_complete(
+                   brief_done(%{"decision" => unquote(decision), "reason" => "ambiguous brief"}),
+                   hc()
+                 )
+
+        assert_brief_answers(await_comment())
+      end
+    end
+
+    test "a brief sent back beyond its cap: `supersedes` alone" do
+      sent_back = Fleet.Forge.Protocol.await_marker("scoper", "brief_redirect")
+      remplace = &("brief\n\n---\n" <> Fleet.Forge.Protocol.supersedes_line(&1))
+
+      forge_opts = [
+        _bodies: %{1 => remplace.(2), 2 => remplace.(3), 3 => "brief"},
+        _threads: %{2 => [sent_back], 3 => [sent_back]}
+      ]
+
+      assert {:ok, :awaiting_arch} =
+               StepRunConsumer.maybe_complete(
+                 brief_done(%{"decision" => "redirect", "reason" => "still false"}),
+                 hc(forge_opts: forge_opts)
+               )
+
+      assert_brief_answers(await_comment())
+    end
+
+    test "a step judge's escalation on a deliverable: the arbitration, or `supersedes`" do
+      payload =
+        brief_done(%{"decision" => "escalate_user", "reason" => "x"})
+        |> Map.merge(%{"role" => "qualifier", "workflow_map" => "delivjudge", "step" => "check"})
+
+      pr = %{"number" => 7, "head" => %{"ref" => "lcars/issue-1-engineer"}}
+
+      assert {:ok, :awaiting_arch} =
+               StepRunConsumer.maybe_complete(payload, hc(forge_opts: [_pulls: [pr]]))
+
+      body = await_comment()
+      assert body =~ "[await-origin:step-judge]"
+      assert_arbitration_answers(body)
+    end
+
+    test "a blocked producer: the arbitration, or `supersedes`" do
+      assert {:ok, :awaiting_arch} =
+               StepRunConsumer.maybe_complete(
+                 build_done("plain", %{"blocked" => true, "summary" => "il manque la spec"}),
+                 hc()
+               )
+
+      body = await_comment()
+      assert body =~ "[step_run:engineer:await:blocked_dep]"
+      assert_arbitration_answers(body)
+    end
+
+    test "a terminal error: the arbitration, or `supersedes`" do
+      unloadable = fn _role, _root -> {:error, :cap_profile_unloadable} end
+
+      assert {:ok, :awaiting_arch} =
+               StepRunConsumer.maybe_complete(
+                 build_done("plain", %{"ok" => true}),
+                 hc(deliverable_mode_fun: unloadable)
+               )
+
+      body = await_comment()
+      assert body =~ "[step_run:engineer:await:terminal_error]"
+      assert_arbitration_answers(body)
     end
   end
 end

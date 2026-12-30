@@ -1,57 +1,57 @@
 defmodule Fleet.MCP.PodTools.ProjectPublish do
   @moduledoc """
   Worker body for project_publish tasks under Fleet.MCP.PublishTaskSupervisor.
-  The caller enqueues work so whole-history rewriting does not block its tool turn.
+  The caller enqueues work so the fetch, scan and push do not block its tool turn.
 
-  Reads the per-human ~/.lcars/publish/<owner__name>.json binding written by lcars
-  approve, then calls publish-rail.sh. The rail force-pushes a rolling branch and
-  opens/updates a PR/MR when its CLI is available, otherwise returns a manual URL.
-  External authentication stays with host CLI/credential helpers. The internal
-  forge token is obtained from Authority and written to a temporary file.
+  ONE gesture publishes, for the human and for the runtime: this worker runs
+  `lcars publish run <owner/name> [--tag T] [--titre X]`, the human's own door, by the console's
+  path and environment (`Delegation.Console.run_cli/2`). It publishes the tree of the code face as
+  ONE new commit on top of the public head, fast-forward, never forced; with a tag, the version —
+  tag and release. Agents publish: the human does not have to. The binding (`~/.lcars/publish/<owner__name>.json`,
+  written by `lcars publish link`) and every refusal are the CLI's; the forge token is asked from
+  Authority by the CLI itself, external authentication stays with the forge's authenticated CLI.
 
-  Reports done/failed through the lossy Bus, including requester and manual-URL
-  status. Returned failures and rescued exceptions become failed events; throws
-  and exits are not caught, and publication is not rolled back by a reporting failure.
+  Reports done/failed through the lossy Bus, including the requester, and keeps the last
+  outcome per project (`info/1`, the `publish_info` tool). Returned failures and rescued
+  exceptions become failed events; throws and exits are not caught, and publication is not
+  rolled back by a reporting failure.
   """
 
   require Logger
   alias Fleet.EventRouter.Bus
+  alias Fleet.MCP.PodTools.Delegation.Console
 
-  # Generous wall deadline: the rail re-clones the internal repo and filter-repo rewrites its whole
-  # history on every run. Shell.run kills the whole process-group at the deadline.
-  @rail_timeout_ms 15 * 60 * 1000
+  # Wall deadline: a fetch of the code face and of the public base, the secret scan of what changes,
+  # one push. Shell.run kills the whole process-group at the deadline.
+  @publish_timeout_ms 15 * 60 * 1000
 
   @doc """
-  Runs a linked publication and reports its outcome through the Bus, returning :ok
-  on handled paths. Rescues exceptions; cleanup is in do_run's normal/error branches,
-  not an after block, so an exception can bypass cleanup.
+  Runs a linked publication — a version when `version` names a `tag` (and a `title`) — and reports
+  its outcome through the Bus, returning :ok on handled paths. Rescues exceptions.
   """
-  @spec run(String.t(), String.t() | nil) :: :ok
-  def run(repo, requester \\ nil) when is_binary(repo) do
-    case do_run(repo) do
-      {:ok, {url, manual}} ->
-        Logger.info("ProjectPublish: #{repo} -> #{outcome_log(url, manual)}")
+  @spec run(String.t(), String.t() | nil, map()) :: :ok
+  def run(repo, requester \\ nil, version \\ %{}) when is_binary(repo) do
+    case do_run(repo, version) do
+      {:ok, url} ->
+        Logger.info("ProjectPublish: #{repo} -> #{outcome_log(url)}")
+        payload = %{"repo" => repo, "url" => url, "requester_pod_id" => requester}
 
-        safe_emit(
-          :"project_publish.done",
-          %{"repo" => repo, "url" => url, "manual" => manual, "requester_pod_id" => requester},
-          repo
-        )
+        record_last(repo, "done", payload)
+        safe_emit(:"project_publish.done", payload, repo)
 
       {:error, reason} ->
         {cat, detail} = Fleet.Event.reason_fields(reason)
         Logger.warning("ProjectPublish: #{repo} FAILED — #{detail}")
 
-        safe_emit(
-          :"project_publish.failed",
-          %{
-            "repo" => repo,
-            "reason" => cat,
-            "reason_detail" => detail,
-            "requester_pod_id" => requester
-          },
-          repo
-        )
+        payload = %{
+          "repo" => repo,
+          "reason" => cat,
+          "reason_detail" => detail,
+          "requester_pod_id" => requester
+        }
+
+        record_last(repo, "failed", payload)
+        safe_emit(:"project_publish.failed", payload, repo)
     end
 
     :ok
@@ -59,183 +59,183 @@ defmodule Fleet.MCP.PodTools.ProjectPublish do
     e ->
       Logger.error("ProjectPublish: #{repo} RAISED — #{Exception.message(e)}")
 
-      safe_emit(
-        :"project_publish.failed",
-        %{
-          "repo" => repo,
-          "reason" => "raised",
-          "reason_detail" => Exception.message(e),
-          "requester_pod_id" => requester
-        },
-        repo
-      )
+      payload = %{
+        "repo" => repo,
+        "reason" => "raised",
+        "reason_detail" => Exception.message(e),
+        "requester_pod_id" => requester
+      }
+
+      record_last(repo, "failed", payload)
+      safe_emit(:"project_publish.failed", payload, repo)
 
       :ok
   end
 
+  # ⚠ LE DERNIER RESULTAT SE GARDE, IL NE SE DEVINE PAS AU BUS. Starfleet relancait une publication
+  # a l'aveugle : le resultat ne lui arrive que par un evenement lossy et un `turn.flag` a un seul emplacement, et rien ne lui disait ce que la precedente avait donne (beta, 2026-10-03). Un fichier par
+  # projet, a cote des liaisons, dans un dossier cache que leurs listages ne voient pas.
+  defp record_last(repo, outcome, payload) do
+    dir = last_dir()
+    path = last_path(repo)
+
+    entry =
+      payload
+      |> Map.drop(["requester_pod_id"])
+      |> Map.merge(%{"outcome" => outcome, "at" => DateTime.to_iso8601(DateTime.utc_now())})
+
+    # The bindings' directory is the human's alone (0700, `lcars publish link`): so is this one.
+    with :ok <- File.mkdir_p(dir),
+         :ok <- File.chmod(Path.dirname(dir), 0o700),
+         :ok <- File.chmod(dir, 0o700),
+         :ok <- File.write(path <> ".tmp", Jason.encode!(entry)),
+         :ok <- File.chmod(path <> ".tmp", 0o600),
+         :ok <- File.rename(path <> ".tmp", path) do
+      :ok
+    else
+      {:error, why} ->
+        Logger.warning("ProjectPublish: #{repo} outcome NOT recorded (#{inspect(why)})")
+    end
+  end
+
+  defp last_dir, do: Path.join([System.user_home!(), ".lcars", "publish", ".last"])
+
+  @doc "Where `run/2` keeps a project's last publication outcome."
+  @spec last_path(String.t()) :: Path.t()
+  def last_path(repo) when is_binary(repo),
+    do: Path.join(last_dir(), binding_key(repo) <> ".json")
+
+  @binding_fields ~w(host dest_host dest_repo base signe publish_name publish_email identity_source)
+
+  @doc """
+  What `publish_info` answers about a project: its binding as the human wrote it (destination,
+  base, signature, public identity — no secret lives there) and the last publication's outcome kept
+  by `run/2`. Unlinked is `"linked" => false`; an unreadable binding is said, never skipped.
+  """
+  @spec info(String.t()) :: map()
+  def info(repo) when is_binary(repo) do
+    binding =
+      case File.read(binding_path(repo)) do
+        {:ok, raw} ->
+          case Jason.decode(raw) do
+            {:ok, %{} = map} ->
+              %{"linked" => true, "binding" => Map.take(map, @binding_fields)}
+
+            _ ->
+              %{"linked" => true, "binding_error" => "unreadable"}
+          end
+
+        {:error, :enoent} ->
+          %{"linked" => false}
+
+        {:error, why} ->
+          %{"linked" => true, "binding_error" => inspect(why)}
+      end
+
+    last =
+      with {:ok, raw} <- File.read(last_path(repo)),
+           {:ok, %{} = map} <- Jason.decode(raw) do
+        map
+      else
+        _ -> nil
+      end
+
+    Map.merge(binding, %{"repo" => repo, "last" => last})
+  end
+
   @doc """
   Org-qualified binding filename key: owner/name becomes owner__name.
-  Must match bin/lcars cmd_approve's encoding so reads find the written binding.
+  Must match bin/lcars's encoding (`${repo//\\//__}`) so reads find the written binding.
   """
   @spec binding_key(String.t()) :: String.t()
   def binding_key(repo) when is_binary(repo), do: String.replace(repo, "/", "__")
 
-  @token_basename ".forge-token"
+  defp binding_path(repo),
+    do: Path.join([System.user_home!(), ".lcars", "publish", binding_key(repo) <> ".json"])
 
-  defp do_run(repo) do
-    slug = binding_key(repo)
-    base = fresh_work(slug)
-    work = Path.join(base, "clone")
-
-    with {:ok, b} <- read_binding(slug),
-         {:ok, forge_url} <- env("FORGE_BASE_URL"),
-         {:ok, forge_tok} <- materialise_token(base),
-         args = rail_args(repo, b, forge_url, forge_tok, work),
-         {:ok, {out, code}} <-
-           Fleet.Credentials.Shell.run(rail_path(), args, timeout_ms: @rail_timeout_ms) do
-      # Attempt token removal before sweep: exit 6 deliberately keeps the clone for inspection.
-      # Removal results are ignored, so this is not a guaranteed secret cleanup.
-      _ = File.rm(Path.join(base, @token_basename))
-      _ = sweep_work(base, code)
-
-      case code do
-        0 -> {:ok, parse_result(out)}
-        _ -> {:error, {:rail_exit, code, last_line(out)}}
-      end
+  @doc """
+  Refuses, before any work is queued, a binding that cannot publish: one without a public identity
+  (an agent wrote it, before linking became the human's alone; `lcars publish link` freezes the
+  human's). The caller learns it synchronously rather than from a failed event. An absent or
+  unreadable binding is left to the gesture, which names it.
+  """
+  @spec check_publishable(String.t()) :: :ok | {:error, term()}
+  def check_publishable(repo) when is_binary(repo) do
+    with {:ok, raw} <- File.read(binding_path(repo)),
+         {:ok, map} when is_map(map) <- Jason.decode(raw) do
+      has_identity(map, repo)
     else
-      # Clean partial token setup on any nonmatching with result, not just error tuples.
-      other ->
-        _ = File.rm_rf(base)
-        other
+      _ -> :ok
     end
   end
 
-  # Request the internal forge token from Authority rather than reading a projected store path.
-  # The rail accepts a filename: passing the token itself in argv would expose it in cmdline.
-  # Use a 0700 parent, exclusive file creation and 0600 mode; cleanup follows in do_run.
-  defp materialise_token(base) do
-    with {:ok, account} <- forge_account(),
-         {:ok, token} <- ask_authority(account),
-         :ok <- File.mkdir_p(base),
-         :ok <- File.chmod(base, 0o700),
-         path = Path.join(base, @token_basename),
-         :ok <- File.write(path, token, [:exclusive]),
-         :ok <- File.chmod(path, 0o600) do
-      {:ok, path}
+  defp has_identity(binding, repo) do
+    if human_binding?(binding),
+      do: :ok,
+      else: {:error, {:binding_without_identity, binding_key(repo)}}
+  end
+
+  @doc """
+  Whether a binding was made by the human: `lcars publish link` freezes a public identity in it,
+  one an agent wrote, before linking became the human's alone, has none. Only the human's can
+  publish.
+  """
+  @spec human_binding?(map()) :: boolean()
+  def human_binding?(%{"publish_email" => email}) when is_binary(email) and email != "", do: true
+  def human_binding?(binding) when is_map(binding), do: false
+
+  @doc """
+  Whether a binding OTHER than `repo`'s targets `dest_host`/`dest_repo` (compared without case) —
+  or could: an unreadable binding file, or an unlistable directory, counts as one (fail-closed). A
+  destination receives from one project.
+  """
+  @spec destination_elsewhere?(String.t(), String.t(), String.t()) :: boolean()
+  def destination_elsewhere?(repo, dest_host, dest_repo) do
+    dir = Path.join([System.user_home!(), ".lcars", "publish"])
+    own = binding_key(repo) <> ".json"
+
+    case File.ls(dir) do
+      {:ok, names} ->
+        Enum.any?(names, fn name ->
+          name != own and String.ends_with?(name, ".json") and
+            toward?(Path.join(dir, name), dest_host, dest_repo)
+        end)
+
+      {:error, :enoent} ->
+        false
+
+      # A directory that cannot be listed may hold a binding toward this destination.
+      {:error, _} ->
+        true
+    end
+  end
+
+  # Destinations compare WITHOUT case (GitHub and GitLab names are case-insensitive). A binding
+  # file that cannot be read may target any destination: fail-closed, true.
+  defp toward?(path, dest_host, dest_repo) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, map} when is_map(map) <- Jason.decode(raw) do
+      String.downcase(to_string(Map.get(map, "dest_host", ""))) == String.downcase(dest_host) and
+        String.downcase(to_string(Map.get(map, "dest_repo", ""))) == String.downcase(dest_repo)
     else
-      {:error, {_, _} = named} -> {:error, named}
-      {:error, reason} -> {:error, {:forge_token_unavailable, reason}}
+      _ -> true
     end
   end
 
-  defp forge_account do
-    case Fleet.Credentials.ForgeAuth.account() do
-      nil -> {:error, {:env_missing, "FORGE_PUSH_ACCOUNT"}}
-      account -> {:ok, account}
+  # The human's CLI by the console's own path and environment (`Console.run_cli/2`): one way to
+  # start `lcars` from the BEAM, without the running release's variables.
+  defp do_run(repo, version) do
+    argv = ["publish", "run", repo] ++ version_args(version)
+
+    case Console.run_cli(argv, timeout_ms: @publish_timeout_ms) do
+      {:ok, {out, 0}} -> {:ok, parse_url(out)}
+      {:ok, {out, code}} -> {:error, {:publish_exit, code, tail(out)}}
+      {:error, _} = err -> err
     end
   end
 
-  defp ask_authority(account) do
-    case Fleet.Credentials.ForgeAuth.token_for(account) do
-      {:ok, token} -> {:ok, token}
-      {:error, cause} -> {:error, {:forge_token_unavailable, cause}}
-    end
-  end
-
-  # The caller owns --work cleanup. Exit 6 preserves evidence of a nondeterministic rewrite.
-  # Unique integers are VM-local; failed cleanup can leave paths that collide after restart.
-  @keep_work_on_exit 6
-
-  @doc false
-  @spec sweep_work(String.t(), integer()) ::
-          :kept_for_inspection | {:ok, [binary()]} | {:error, term(), binary()}
-  def sweep_work(_work, @keep_work_on_exit), do: :kept_for_inspection
-  def sweep_work(work, _code), do: File.rm_rf(work)
-
-  # Require an explicit destination base: defaulting to main could silently target the wrong branch.
-  # Missing or empty required strings return binding_incomplete.
-  defp read_binding(slug) do
-    path = Path.join([System.user_home!(), ".lcars", "publish", "#{slug}.json"])
-
-    with {:ok, raw} <- file_read(path, {:not_linked, slug}),
-         {:ok, map} when is_map(map) <- decode(raw, {:binding_invalid, path}),
-         :ok <- require_keys(map, ~w(host dest_host dest_repo base), path) do
-      {:ok, map}
-    end
-  end
-
-  defp file_read(path, err) do
-    case File.read(path) do
-      {:ok, r} -> {:ok, r}
-      {:error, _} -> {:error, err}
-    end
-  end
-
-  defp decode(raw, err) do
-    case Jason.decode(raw) do
-      {:ok, m} -> {:ok, m}
-      {:error, _} -> {:error, err}
-    end
-  end
-
-  defp require_keys(map, keys, path) do
-    missing = Enum.reject(keys, fn k -> is_binary(Map.get(map, k)) and Map.get(map, k) != "" end)
-    if missing == [], do: :ok, else: {:error, {:binding_incomplete, path, missing}}
-  end
-
-  defp env(var) do
-    case System.get_env(var) do
-      v when is_binary(v) and v != "" -> {:ok, v}
-      _ -> {:error, {:env_missing, var}}
-    end
-  end
-
-  defp rail_args(repo, b, forge_url, forge_tok, work) do
-    [
-      "--project",
-      repo,
-      "--forge",
-      forge_url,
-      "--forge-token-file",
-      forge_tok,
-      "--host",
-      b["host"],
-      "--dest-repo",
-      b["dest_repo"],
-      "--dest-host",
-      b["dest_host"],
-      "--base",
-      b["base"],
-      "--work",
-      work
-    ]
-  end
-
-  # Resolve the co-installed rail from launcher configuration without an MCP-to-Spawner call.
-  defp rail_path do
-    launcher =
-      Application.get_env(
-        :lcars_fleet,
-        :spawner_claude_launch_path,
-        "/usr/local/bin/claude_launch.sh"
-      )
-
-    Path.join(Path.dirname(launcher), "publish-rail.sh")
-  end
-
-  # Keep the token in the parent and pass its absent clone child as --work;
-  # the rail refuses a work path that already exists.
-  defp fresh_work(slug) do
-    Path.join(System.tmp_dir!(), "lcars-publish-#{slug}-#{System.unique_integer([:positive])}")
-  end
-
-  # Read the last -> URL. Compare/new-MR URL shape means manual completion;
-  # a successful no-op has no URL. This does not verify the request remotely.
-  defp parse_result(out) do
-    url = parse_url(out)
-    {url, manual_url?(url)}
-  end
-
+  # The last `-> <url>` line: the published commit (`lcars publish run` prints it last); a
+  # successful no-op has none. This does not verify the commit remotely.
   defp parse_url(out) do
     out
     |> String.split("\n", trim: true)
@@ -248,14 +248,51 @@ defmodule Fleet.MCP.PodTools.ProjectPublish do
     end)
   end
 
-  defp manual_url?(url), do: url =~ ~r{/compare/} or url =~ ~r{/merge_requests/new}
+  defp outcome_log(""), do: "nothing to publish"
+  defp outcome_log(url), do: url
 
-  defp outcome_log(url, _manual) when url == "", do: "nothing to publish"
-  defp outcome_log(url, true), do: "pushed, PR/MR to open -> #{url}"
-  defp outcome_log(url, false), do: url
+  # Each value is ONE argv element after its flag: a title that looks like a flag stays a title.
+  defp version_args(%{"tag" => tag} = version) when is_binary(tag) do
+    title = Map.get(version, "title")
+    ["--tag", tag] ++ if(is_binary(title), do: ["--titre", title], else: [])
+  end
 
-  defp last_line(out) do
-    out |> String.split("\n", trim: true) |> List.last() |> Kernel.||("")
+  defp version_args(_version), do: []
+
+  @doc """
+  The version a publication asks for, checked before anything is queued: a `tag` as git and the
+  gesture accept it (letters, digits, `. _ -`, no leading dash), a `title` without control
+  characters, at most 200 bytes. No `tag`: a publication without version (`%{}`).
+  """
+  @spec version(map()) :: {:ok, map()} | {:error, term()}
+  def version(%{"tag" => tag} = args) when is_binary(tag) do
+    title = Map.get(args, "title")
+
+    cond do
+      not Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/, tag) or
+        String.contains?(tag, "..") or
+          String.ends_with?(tag, [".lock", "."]) ->
+        {:error, {:invalid_tag, tag}}
+
+      not (is_nil(title) or
+               (is_binary(title) and byte_size(title) <= 200 and
+                  not String.match?(title, ~r/[\x00-\x1f\x7f]/))) ->
+        {:error, {:invalid_title, "a title: one line of text, 200 bytes at most"}}
+
+      true ->
+        {:ok, Map.take(args, ["tag", "title"])}
+    end
+  end
+
+  def version(%{"tag" => _}), do: {:error, {:invalid_tag, "a tag is a string"}}
+  def version(%{"title" => _}), do: {:error, {:invalid_title, "a title goes with a tag"}}
+  def version(_args), do: {:ok, %{}}
+
+  # A refusal names its cause on its last line, and what it judged above it (the secret scan's
+  # findings): the end of the output, bounded, travels with the failure.
+  @tail_lines 20
+  defp tail(out) do
+    out |> String.split("\n", trim: true) |> Enum.take(-@tail_lines) |> Enum.join("\n")
   end
 
   # Bus delivery is lossy; discard its return explicitly to preserve run's :ok contract.

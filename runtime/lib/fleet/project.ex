@@ -17,6 +17,8 @@ defmodule Fleet.Project do
       Fleet.GitRef,
       Fleet.Opts,
       Fleet.Labels,
+      # The system repository address names the system org — a name no project may carry.
+      Fleet.Toolchain,
       Fleet.Layout,
       Fleet.Catalogue,
       Fleet.Event,
@@ -26,8 +28,12 @@ defmodule Fleet.Project do
       Fleet.Credentials,
       Fleet.Spawner,
       Fleet.Workflow,
+      # Git in the workshop face runs in its sandbox, the forge brought in from a quarantine.
+      Fleet.PodRepo,
       Fleet.Forge,
       Fleet.ReceptionFilter,
+      # The adoption gate finds instruction material without following a link.
+      Fleet.HarnessMaterial,
       Fleet.Conflict,
       # Release entry points share stdout/error handling with other release doors.
       Fleet.ReleaseDoor
@@ -36,8 +42,15 @@ defmodule Fleet.Project do
       Onboard,
       Onboard.Scaffold,
       Roles,
+      # The one check every reader of an issue's route passes (Pilot and MCP readers).
+      RouteGuard,
       Declaration,
+      Org,
       Architect,
+      # A read copy of an upstream ref in the workshop face, for the fleet operator (FleetOps).
+      UpstreamSnapshot,
+      # A read copy of a closed exploration's kept branch, for the project's architect.
+      ExplorationSnapshot,
       WorktreeSync,
       GitOps
     ]

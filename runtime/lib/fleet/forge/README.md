@@ -1,7 +1,7 @@
 # Fleet.Forge — domain card
 
 **Date**: 2026-08-09
-**Last revised**: 2026-09-04
+**Last revised**: 2026-12-02
 **Status**: active — the fleet's single HTTP exit toward its git forge
 **Referenced by**: `lib/fleet/pilot/README.md` (the driver that drives it)
 
@@ -36,6 +36,12 @@ it exactly where the pilot writes to the forge.
   shapes.
 - `Fleet.Forge.Payload` — reading the forge's payloads: ONE path per fact, declared here and nowhere
   else; calibrated against the real captures in `test/fixtures/forge/`.
+- `Fleet.Forge.TrialProof` — when a green `ci_trial` run of `ci.yml` stands for its commit's PR CI:
+  the run that counts, the statuses that report it, and when the PR's duplicate run can be skipped
+  (`lib/fleet/pilot/ci-d-une-pr.md`).
+- `Fleet.Forge.TrialBranches` — a ticket's trial branches (`lcars/trial-<N>-*`) die with it: the
+  retirement and the closures delete them, and name the runs still live on them (Gitea 1.26.1 has
+  no API to cancel a run: `.gitea/probes/run-cancel/REPONSES.md`).
 - `Fleet.Forge.Protocol` — pure wire vocabulary (branch names, PR titles, step_run formats). The
   LOCK-label vocabulary is not here: it lives at the foundation (`Fleet.Labels`), because the labels
   are protocol between fleet components, not between the fleet and the forge.

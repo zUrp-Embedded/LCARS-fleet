@@ -1,0 +1,69 @@
+name: trial probe miroir deux comptes
+
+# Essai joué par `ci_trial` (workflow: trial-probe-miroir-comptes.yml) : le miroir du superviseur
+# d'une probe lu par les outils de l'agent sous un AUTRE compte (#506), sur la git de Debian 12
+# (2.39.5, la plus vieille qu'une probe sert) et sur celle de la CI (ubuntu:26.04). Ce n'est pas une
+# CI : son nom ne commence pas par CI, aucun statut `CI / *` n'en sort, il ne se déclenche qu'à la main.
+#
+# Il joue runtime/test/probe/probe_miroir_comptes_test.py sous un compte `temoin`, le miroir à
+# `temoin-miroir` (la règle sudo que .gitea/ci/prepare.sh pose pour `ci`) :
+#   - sur le code de la tête : vert ;
+#   - sur le code de BASE, le témoin de la tête : rouge. Sous Debian 12, lire_depot et source_env
+#     y tombent en « dubious ownership » sur le miroir ; sous une git qui ne contrôle plus
+#     l'upload-pack, c'est le clone d'un autre compte sous ~/work, accepté, qui le rougit.
+# Puis les suites python du pont sur la tête, sous la même git.
+
+on:
+  workflow_dispatch:
+
+env:
+  # le point de divergence de #506 : la tête de main quand il a été écrit
+  BASE: 682e9b400
+
+jobs:
+  miroir:
+    runs-on: lcars-ci
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:26.04"]
+    container:
+      image: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - name: outils
+        run: |
+          for i in 1 2 3 4; do apt-get update -q && break; sleep 30; done
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            nodejs git ca-certificates python3 sudo procps >/dev/null
+          git --version
+          dpkg-query -W git
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: deux comptes
+        run: |
+          git config --global --add safe.directory "$PWD"
+          useradd --create-home --shell /bin/bash temoin
+          useradd -M -s /usr/sbin/nologin temoin-miroir
+          printf 'temoin ALL=(temoin-miroir) NOPASSWD: ALL\n' >/etc/sudoers.d/lcars-temoin-miroir
+          chmod 0440 /etc/sudoers.d/lcars-temoin-miroir
+          git worktree add -q /opt/base "$BASE"
+          cp runtime/test/probe/probe_miroir_comptes_test.py /opt/base/runtime/test/probe/
+          chmod -R a+rX "$PWD" /opt/base
+      - name: le témoin — code de la tête
+        run: runuser -u temoin -- python3 runtime/test/probe/probe_miroir_comptes_test.py
+      - name: le témoin — code de BASE (doit rougir)
+        run: |
+          rc=0
+          runuser -u temoin -- python3 /opt/base/runtime/test/probe/probe_miroir_comptes_test.py || rc=$?
+          echo "témoin sur BASE : rc=$rc"
+          [ "$rc" -ne 0 ]
+      - name: les suites python du pont — tête
+        run: |
+          for t in probe_outils_test probe_environnement_test probe_superviseur_test; do
+            rc=0
+            runuser -u temoin -- env HOME=/home/temoin python3 "runtime/test/probe/$t.py" >"/tmp/$t.out" 2>&1 || rc=$?
+            echo "$t : rc=$rc PASS=$(grep -c '^PASS' "/tmp/$t.out") FAIL=$(grep -c '^FAIL' "/tmp/$t.out")"
+            grep '^FAIL' "/tmp/$t.out" || true
+          done

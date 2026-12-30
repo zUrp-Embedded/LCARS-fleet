@@ -1,36 +1,10 @@
 #!/bin/bash
-
-#       ______________________________________________________
-#      /          LCARS FLEET - FEDERATION DATABASE           \
-#     |   ________   __________________________________________\
-#     |  |  2026  |  | SOURCE: install-hooks.sh
-#     |  |________|  | AUTHOR: LORDZURP
-#     |   ________   | SYSTEM: LCARS-FLEET v0.9
-#     |  |  v0.9  |  | STATUS: OPERATIONAL
-#     |  |________|  |__________________________________________
-#     |              \__________________________________________\
-#      \    "To boldly go where no code has gone before..."     /
-#       \______________________________________________________/
 #
-#     +-----------------------------------------------------------+
-#     | [ LCARS-FLEET ] COMMAND INTERFACE    [ ACCESS GRANTED ]   |
-#     +-----------------------------------------------------------+
-#     | MODULE: INSTALL-HOOKS   | SUBSYSTEM: GIT-HOOKS / SETUP    |
-#     | LICENSE: AGPL-3         | STARDATE: 2026.247              |
-#     +-------------------------+---------------------------------+
-#     |                                                           |
-#     |  Installs fleet git hooks into .git/hooks/.               |
-#     |  TPD protection, QA gate, GO-7 enforcement.               |
-#     |                                                           |
-#     +-----------------------------------------------------------+
+#     install-hooks.sh — install fleet git hooks into .git/hooks/: force-push protection of the
+#     published faces (pre-push), the documents' header and no header on code (pre-commit).
 #
 #     [FR]
 #     Installe les git hooks fleet dans .git/hooks/ d'un ou plusieurs repos.
-#     Protection TPD, gate QA, enforcement GO-7 headers.
-#
-#     [EN]
-#     NAME
-#         install-hooks.sh — install fleet git hooks into .git/hooks/
 #
 #     INTERFACE
 #         Ring:    0 (gate)

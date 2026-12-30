@@ -77,6 +77,21 @@ defmodule Fleet.Pilot.PollerBench do
       end
     end
 
+    # The system wrote every route these fixtures carry: the listed issue's labels, else the
+    # legacy route lookup.
+    def system_route(repo, n, opts) do
+      listed =
+        case Keyword.get(opts, :_test_issues) do
+          {:ok, issues} when is_list(issues) -> Enum.find(issues, &(&1["number"] == n))
+          _ -> nil
+        end
+
+      case listed do
+        %{"labels" => labels} when is_list(labels) -> route_from_labels(labels)
+        _ -> get_route(repo, n, opts)
+      end
+    end
+
     def get_predecessor_result(_repo, _n, _opts), do: :none
 
     def get_issue(_repo, n, _opts), do: {:ok, %{"number" => n, "body" => "criterion stub ##{n}"}}

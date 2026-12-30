@@ -7,6 +7,7 @@ defmodule Fleet.MCP.PodTools.WorkItems do
   """
 
   alias Fleet.TaskQueue
+  alias Fleet.Workflow.GateDecision
 
   @doc """
   Returns done: true when no task is available, otherwise the work-item envelope.
@@ -20,11 +21,20 @@ defmodule Fleet.MCP.PodTools.WorkItems do
     end
   end
 
+  # A live judge corrects an unreadable envelope this many times; the next one is accepted as is,
+  # and the consumer freezes the ticket to the architect.
+  @refusal_cap 2
+
   @doc """
   Submits a deliverable with an explicit correlator. CI-03 keeps the item active
   when completion broadcast fails, so resubmission replays delivery.
+
+  A judge's envelope (the pod's effective `brief_kind`) is read here with the consumer's own
+  reading (`GateDecision.unwrap/1`, `validate/1`): unreadable, it is refused while the judge is alive
+  to correct it — the item stays active and the refusal says what is wrong — up to
+  #{@refusal_cap} refusals per item.
   """
-  @spec submit_result(String.t(), map(), map()) :: {:ok, String.t()} | {:error, atom()}
+  @spec submit_result(String.t(), map(), map()) :: {:ok, String.t()} | {:error, term()}
   def submit_result(pod_id, args, payload)
       when is_binary(pod_id) and pod_id != "" and is_map(args) and is_map(payload) do
     case effective_work_item_id(args, payload) do
@@ -32,11 +42,40 @@ defmodule Fleet.MCP.PodTools.WorkItems do
         {:error, :work_item_id_required}
 
       work_item_id ->
-        pod_id
-        |> TaskQueue.submit_result(Map.put(payload, "work_item_id", work_item_id))
-        |> submit_outcome()
+        result = Map.put(payload, "work_item_id", work_item_id)
+
+        with :ok <- check_verdict(pod_id, result) do
+          pod_id |> TaskQueue.submit_result(result) |> submit_outcome()
+        end
     end
   end
+
+  defp check_verdict(pod_id, result) do
+    with true <- judge?(pod_id),
+         envelope = GateDecision.unwrap(Map.delete(result, "work_item_id")),
+         {"halt_invalid", why} <- GateDecision.validate(envelope) do
+      refuse(pod_id, result, why)
+    else
+      _readable_or_not_a_judge -> :ok
+    end
+  end
+
+  # A refusal the queue cannot count (no pulled item, wrong correlator) is left to submit_result,
+  # whose typed error says it.
+  defp refuse(pod_id, result, why) do
+    case TaskQueue.refuse_submission(pod_id, result) do
+      {:ok, n} when n <= @refusal_cap -> {:error, {:verdict_refused, refusal(why, n)}}
+      _beyond_cap_or_uncounted -> :ok
+    end
+  end
+
+  defp refusal(why, n) do
+    "Verdict NON reçu, rien n'est clos — ton enveloppe est illisible : #{why}. Corrige-la et " <>
+      "rappelle `submit_result` (refus #{n}/#{@refusal_cap} ; au-delà, elle est acceptée telle " <>
+      "quelle et le ticket part à l'architecte sans verdict)."
+  end
+
+  defp judge?(pod_id), do: match?({:ok, %{brief_kind: "judge"}}, Fleet.Spawner.pod_info(pod_id))
 
   defp submit_outcome({:ok, _task}), do: {:ok, "Result received by the fleet. Task closed."}
 

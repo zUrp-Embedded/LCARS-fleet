@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: test/shell_gate.sh
-# AUTHOR: starfleet
-# STARDATE: 2026.256
-# STATUS: filet des tests HORS-mix (python + bats des launchers) — le trou que `mix gate` ne voit pas.
+# filet des tests HORS-mix (python + bats des launchers) — le trou que `mix gate` ne voit pas.
 #
 # RAISON D'ETRE : `mix gate` = compile + `mix test` (ExUnit) + contracts.check. Il ne lance AUCUN
 # test shell/python. Un test comme test/bin/fleet_mcp_stdio_bridge_test.py peut donc devenir ROUGE en
@@ -15,13 +12,13 @@
 #                                     qui passe est l'anti-pattern precis a tuer).
 #   - shellcheck ABSENT            → ECHEC (meme regle que python3 : un plancher qu'on peut sauter
 #                                     en silence n'est pas un plancher).
-#   - shellcheck plancher          → `-S warning` sur TOUT le shell suivi, deploy/ compris : un
-#                                     signalement de severite >= warning = exit != 0, meme barreau
-#                                     que `--warnings-as-errors`. Le plancher est a ZERO (mesure du
-#                                     2026-09-01) et mord au premier warning. L'audit complet, toutes
+#   - shellcheck plancher          → `-S warning` sur tout le shell suivi hors deploy/ (qui joue le
+#                                     sien dans deploy/gate.sh) : un signalement de severite >= warning
+#                                     = exit != 0, meme barreau que `--warnings-as-errors`. Le plancher
+#                                     est a ZERO et mord au premier warning. L'audit complet, toutes
 #                                     severites, est opt-in (`LCARS_SHELL_LINT=1`, informatif) — un
 #                                     pas qu'on sait toujours rouge apprend a lire « rouge » comme
-#                                     « normal » (⚖ USER 2026-08-29), cf. §5.
+#                                     « normal ».
 #   - bats PRESENT + rouge         → exit != 0.
 #   - bats ABSENT                  → PAS d'echec ICI (warning + compte MANQUE). Choix delibere : ce filet
 #                                     est cable dans `mix gate`, l'absence de bats sur une machine sans
@@ -67,6 +64,43 @@ if [[ "${1:-}" == "--list-corpora" ]]; then
   exit 0
 fi
 
+# ─── --suites : L'ENTREE D'UNE PORTEE DE LA CI (.gitea/ci/portees, par .gitea/ci/gates.sh) ──────────
+#
+# Chaque pas ne joue que ce qu'on lui nomme, et un pas a qui l'on ne nomme rien ne joue pas : `go7`,
+# `ruff`, `shellcheck:<fichier>` (le plancher, sur ce fichier), ou un test `.py`/`.bats` que cette
+# porte joue. Un nom que la decouverte du pas ne trouve pas est REFUSE : une portee qui nommerait un
+# test que la porte ne joue pas se lirait comme jouee. Sans `--suites`, rien ne change : PORTEE=0 et
+# `joue` repond oui a tout.
+PORTEE=0
+SEL_PY=()
+SEL_BATS=()
+SEL_SC=()
+SEL_ETAPES=" "
+if [[ "${1:-}" == "--suites" ]]; then
+  shift
+  [[ $# -gt 0 ]] || { echo "ECHEC: --suites sans suite — cette entree ne mesurerait rien." >&2; exit 1; }
+  PORTEE=1
+  for _s in "$@"; do
+    case "$_s" in
+      go7|ruff) SEL_ETAPES+="$_s " ;;
+      shellcheck:?*) SEL_SC+=("$REPO_ROOT/${_s#shellcheck:}") ;;
+      *.py) SEL_PY+=("$REPO_ROOT/$_s") ;;
+      *.bats) SEL_BATS+=("$REPO_ROOT/$_s") ;;
+      *) echo "ECHEC: suite inconnue « $_s » — go7, ruff, shellcheck:<fichier>, ou un test .py/.bats de cette porte" >&2; exit 1 ;;
+    esac
+  done
+fi
+joue() { [[ "$PORTEE" == 0 || "$SEL_ETAPES" == *" $1 "* ]]; }
+# hors_de <pas> <decouverts, un par ligne> <nommes>... : un nomme que le pas ne decouvre pas est refuse
+hors_de() {
+  local pas="$1" decouverts="$2" f
+  shift 2
+  for f in "$@"; do
+    grep -qxF -- "$f" <<<"$decouverts" \
+      || { echo "ECHEC: --suites — « ${f#"$REPO_ROOT/"} » n'est pas dans ce que le pas $pas de cette porte joue" >&2; exit 1; }
+  done
+}
+
 # LES tests python hors-mix. Une LISTE, pas un chemin : un second fichier pose a cote d'un crochet
 # code en dur serait compte comme corpus gate par `lcars.contracts.check` (le dossier `runtime/test`
 # y est declare `:gated`) tout en n'etant JAMAIS joue — exactement le defaut que ce registre existe
@@ -74,9 +108,38 @@ fi
 PYTESTS=(
   "$HERE/bin/fleet_mcp_stdio_bridge_test.py"
   "$HERE/services/console-deck_test.py"
+  "$HERE/services/console-deck_probe_test.py"
+  "$HERE/services/console-deck_probe_enroll_test.py"
+  "$HERE/services/console-deck_status_probes_test.py"
+  "$HERE/services/console-deck_status_costs_test.py"
+  "$HERE/services/console-deck_probe_terminal_test.py"
   "$HERE/crosscutting/uninstructed_commands_test.py"
   "$HERE/services/catalogue-executor_test.py"
+  "$HERE/services/catalogue-executor_probe_test.py"
+  "$HERE/services/deck-entrance_test.py"
+  "$HERE/services/facts_test.py"
+  "$HERE/services/privileged-executor_test.py"
+  "$HERE/probe/probe_enroll_test.py"
+  "$HERE/probe/probe_reprise_test.py"
+  "$HERE/probe/probe_superviseur_test.py"
+  "$HERE/probe/probe_superviseur_depot_test.py"
+  "$HERE/probe/probe_seat_key_test.py"
+  "$HERE/probe/probe_seat_key_macos_test.py"
+  "$HERE/probe/probe_outils_test.py"
+  "$HERE/probe/probe_miroir_comptes_test.py"
+  "$HERE/probe/probe_environnement_test.py"
+  "$HERE/probe/probe_superviseur_macos_test.py"
+  "$HERE/probe/probe_superviseur_windows_test.py"
+  "$HERE/probe/probe_courrier_test.py"
+  "$HERE/probe/probe_courrier_comptes_test.py"
+  "$HERE/probe/probe_syncthing_test.py"
+  "$HERE/probe/probe_syncthing_windows_test.py"
+  "$HERE/probe/probe_syncthing_reel_test.py"
 )
+if [[ "$PORTEE" == 1 ]]; then
+  hors_de python "$(printf '%s\n' "${PYTESTS[@]}")" "${SEL_PY[@]}"
+  PYTESTS=("${SEL_PY[@]}")
+fi
 
 # Politique bats-absent : warning compte (defaut) vs echec dur. Overridable par env pour le jour du
 # durcissement, sans re-editer le script. Defaut 0 = warning (cf. contrat ci-dessus).
@@ -85,74 +148,83 @@ BATS_MISSING_FATAL="${BATS_MISSING_FATAL:-0}"
 GATE_FAIL=0
 
 echo "=== shell_gate : tests hors-mix (python + bats des launchers) ==="
+[[ "$PORTEE" == 0 ]] || echo "--- --suites : $(( $# )) suite(s) nommee(s) — les pas a qui rien n'est nomme ne jouent pas ---"
+PASS_N=0
+FAIL_N=0
+SKIP_N=0
+PY_RC=0
 
 # ---------------------------------------------------------------------------
 # 1) Test python du bridge MCP stdio.
 # ---------------------------------------------------------------------------
-if ! command -v python3 >/dev/null 2>&1; then
-  # python3 absent = le test NE PEUT PAS tourner. On ECHOUE au lieu de sauter en silence : un « pas de
-  # python donc on passe » masquerait exactement la classe de bug (test jamais joue) que ce filet attrape.
-  echo "ECHEC: python3 absent — impossible de lancer ${PYTESTS[*]} (pas de skip silencieux)." >&2
-  exit 1
-fi
-
-for f in "${PYTESTS[@]}"; do
-  if [[ ! -f "$f" ]]; then
-    echo "ECHEC: fichier de test introuvable : $f" >&2
+if [[ "${#PYTESTS[@]}" -gt 0 ]]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    # python3 absent = le test NE PEUT PAS tourner. On ECHOUE au lieu de sauter en silence : un « pas de
+    # python donc on passe » masquerait exactement la classe de bug (test jamais joue) que ce filet attrape.
+    echo "ECHEC: python3 absent — impossible de lancer ${PYTESTS[*]} (pas de skip silencieux)." >&2
     exit 1
   fi
-done
 
-# On capture sortie + code retour SANS que set -e n'avorte le script sur un test rouge (on veut le
-# decompte, pas un abandon a la premiere ligne FAIL). Le pire code retour de la serie l'emporte :
-# un fichier vert ne doit jamais couvrir un fichier rouge.
-set +e
-PY_OUT=""
-PY_RC=0
-for f in "${PYTESTS[@]}"; do
-  OUT_ONE="$(python3 "$f" 2>&1)"
-  RC_ONE=$?
-  PY_OUT="${PY_OUT}${OUT_ONE}"$'\n'
-  [[ "$RC_ONE" -ne 0 ]] && PY_RC=$RC_ONE
-done
-set -e
+  for f in "${PYTESTS[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      echo "ECHEC: fichier de test introuvable : $f" >&2
+      exit 1
+    fi
+  done
 
-printf '%s' "$PY_OUT"
+  # On capture sortie + code retour SANS que set -e n'avorte le script sur un test rouge (on veut le
+  # decompte, pas un abandon a la premiere ligne FAIL). Le pire code retour de la serie l'emporte :
+  # un fichier vert ne doit jamais couvrir un fichier rouge.
+  set +e
+  PY_OUT=""
+  PY_RC=0
+  for f in "${PYTESTS[@]}"; do
+    OUT_ONE="$(python3 "$f" 2>&1)"
+    RC_ONE=$?
+    PY_OUT="${PY_OUT}${OUT_ONE}"$'\n'
+    [[ "$RC_ONE" -ne 0 ]] && PY_RC=$RC_ONE
+  done
+  set -e
 
-# Decompte a partir des lignes emises par check() : « PASS: ... » / « FAIL: ... » (ancre en debut de
-# ligne pour ne PAS attraper le « ALL PASS » du verdict). grep -c sort 0 + exit 1 quand rien ne matche
-# → `|| true` neutralise le exit sous set -e, la valeur « 0 » reste correcte.
-PASS_N="$(printf '%s\n' "$PY_OUT" | grep -c '^PASS: ' || true)"
-FAIL_N="$(printf '%s\n' "$PY_OUT" | grep -c '^FAIL: ' || true)"
-TOTAL_N=$((PASS_N + FAIL_N))
+  printf '%s' "$PY_OUT"
 
-# ⚠ LE VERDICT PORTE LES SAUTS, SINON UN VERT CACHE CE QUI N'A PAS TOURNE. Ces fichiers annoncent
-# deja leurs sauts (« SKIP: … ») quand un outil optionnel manque ; c'est le DECOMPTE qui les
-# ignorait, donc la ligne de verdict aussi. Mesure du 2026-08-19 : 145 PASS sur un poste qui a node,
-# 124 sur une instance vierge qui ne l'a pas — 21 verifications du JS du deck non jouees, dont
-# l'EXECUTION du client de terminal, ajoutee justement parce que `node --check` avait laisse passer
-# un ReferenceError fatal. Les deux runs disaient « FAIL=0 », et rien dans le verdict ne distinguait
-# « tout a tourne » de « une fonctionnalite entiere n'a pas ete validee ».
-#
-# On n'ECHOUE PAS dessus : node n'est pas un prerequis declare (cf. `10-packages`, et le Dockerfile
-# qui dit le runtime « sans node »). Echouer rendrait le gate rouge sur toute machine CONFORME. La
-# regle est celle du reste de ce filet : ce qui n'a pas tourne se DIT, il ne se devine pas.
-SKIP_N="$(printf '%s\n' "$PY_OUT" | grep -c '^SKIP: ' || true)"
+  # Decompte a partir des lignes emises par check() : « PASS: ... » / « FAIL: ... » (ancre en debut de
+  # ligne pour ne PAS attraper le « ALL PASS » du verdict). grep -c sort 0 + exit 1 quand rien ne matche
+  # → `|| true` neutralise le exit sous set -e, la valeur « 0 » reste correcte.
+  PASS_N="$(printf '%s\n' "$PY_OUT" | grep -c '^PASS: ' || true)"
+  FAIL_N="$(printf '%s\n' "$PY_OUT" | grep -c '^FAIL: ' || true)"
+  TOTAL_N=$((PASS_N + FAIL_N))
 
-echo "--- python : PASS=$PASS_N FAIL=$FAIL_N SKIP=$SKIP_N (exit=$PY_RC) ---"
-if [[ "$SKIP_N" -gt 0 ]]; then
-  printf '%s\n' "$PY_OUT" | grep '^SKIP: ' | sed 's/^/    ⚠ /'
-fi
+  # ⚠ LE VERDICT PORTE LES SAUTS, SINON UN VERT CACHE CE QUI N'A PAS TOURNE. Ces fichiers annoncent
+  # deja leurs sauts (« SKIP: … ») quand un outil optionnel manque ; c'est le DECOMPTE qui les
+  # ignorait, donc la ligne de verdict aussi. Mesure du 2026-08-19 : 145 PASS sur un poste qui a node,
+  # 124 sur une instance vierge qui ne l'a pas — 21 verifications du JS du deck non jouees, dont
+  # l'EXECUTION du client de terminal, ajoutee justement parce que `node --check` avait laisse passer
+  # un ReferenceError fatal. Les deux runs disaient « FAIL=0 », et rien dans le verdict ne distinguait
+  # « tout a tourne » de « une fonctionnalite entiere n'a pas ete validee ».
+  #
+  # On n'ECHOUE PAS dessus : node n'est pas un prerequis declare (cf. `10-packages`, et le Dockerfile
+  # qui dit le runtime « sans node »). Echouer rendrait le gate rouge sur toute machine CONFORME. La
+  # regle est celle du reste de ce filet : ce qui n'a pas tourne se DIT, il ne se devine pas.
+  SKIP_N="$(printf '%s\n' "$PY_OUT" | grep -c '^SKIP: ' || true)"
 
-if [[ "$TOTAL_N" -eq 0 ]]; then
-  # 0 test compte = coquille vide (fichier casse, import qui plante avant tout check, refactor qui a
-  # vide les assertions...). Vert sans compteur positif est INTERDIT : on echoue.
-  echo "ECHEC: 0 test python lance (coquille vide) — un gate vert doit avoir un compteur positif." >&2
-  GATE_FAIL=1
-elif [[ "$FAIL_N" -gt 0 || "$PY_RC" -ne 0 ]]; then
-  # FAIL>0 (assertion rouge) OU exit!=0 (crash / verdict d'echec du test) → rouge.
-  echo "ECHEC: test python rouge (FAIL=$FAIL_N, exit=$PY_RC)." >&2
-  GATE_FAIL=1
+  echo "--- python : PASS=$PASS_N FAIL=$FAIL_N SKIP=$SKIP_N (exit=$PY_RC) ---"
+  if [[ "$SKIP_N" -gt 0 ]]; then
+    printf '%s\n' "$PY_OUT" | grep '^SKIP: ' | sed 's/^/    ⚠ /'
+  fi
+
+  if [[ "$TOTAL_N" -eq 0 ]]; then
+    # 0 test compte = coquille vide (fichier casse, import qui plante avant tout check, refactor qui a
+    # vide les assertions...). Vert sans compteur positif est INTERDIT : on echoue.
+    echo "ECHEC: 0 test python lance (coquille vide) — un gate vert doit avoir un compteur positif." >&2
+    GATE_FAIL=1
+  elif [[ "$FAIL_N" -gt 0 || "$PY_RC" -ne 0 ]]; then
+    # FAIL>0 (assertion rouge) OU exit!=0 (crash / verdict d'echec du test) → rouge.
+    echo "ECHEC: test python rouge (FAIL=$FAIL_N, exit=$PY_RC)." >&2
+    GATE_FAIL=1
+  fi
+else
+  echo "--- python : non joue (--suites, aucun test python nomme) ---"
 fi
 
 # ---------------------------------------------------------------------------
@@ -202,39 +274,41 @@ if [[ ! -f "$GO7_HOOK" ]]; then
   GO7_SKIPPED=1
 fi
 
-if [[ "${GO7_SKIPPED:-0}" != "1" ]]; then
+if [[ "${GO7_SKIPPED:-0}" != "1" ]] && ! joue go7; then
+  echo "--- GO-7 : non joue (--suites, go7 non nomme) ---"
+elif [[ "${GO7_SKIPPED:-0}" != "1" ]]; then
 
   # ⚖ user 2026-09-04 (Q4 du chantier deploy-independance) : « chacun joue son gate, on les
   # split ». deploy/ tient ses en-tetes dans `deploy/gate.sh`, avec une copie assumee de ces
   # predicats — cette porte ne lit plus que runtime/.
-  echo "--- GO-7 : en-tetes declaratifs sous runtime/ ---"
+  echo "--- GO-7 : en-tete des documents, aucun en-tete de code, sous runtime/ ---"
   eval "$(sed -n '/^is_ipc_exception()/,/^}/p' "$GO7_HOOK")"
   eval "$(sed -n '/^is_evidence_dir()/,/^}/p' "$GO7_HOOK")"
   eval "$(sed -n '/^check_md_header()/,/^}/p' "$GO7_HOOK")"
-  eval "$(sed -n '/^check_source_header()/,/^}/p' "$GO7_HOOK")"
+  eval "$(sed -n '/^check_code_header()/,/^}/p' "$GO7_HOOK")"
+  eval "$(sed -n '/^is_code_file()/,/^}/p' "$GO7_HOOK")"
 
   # GARDE D'INSTRUMENT : une extraction vide ferait passer ce pas en mesurant RIEN, et le silence
-  # ressemblerait a la conformite. Les quatre predicats doivent exister, sinon on echoue ici.
-  for _fn in is_ipc_exception is_evidence_dir check_md_header check_source_header; do
+  # ressemblerait a la conformite. Les cinq predicats doivent exister, sinon on echoue ici.
+  for _fn in is_ipc_exception is_evidence_dir check_md_header check_code_header is_code_file; do
     if ! type "$_fn" >/dev/null 2>&1; then
       echo "ECHEC: GO-7 — predicat '$_fn' non extrait de $GO7_HOOK (le hook a change de forme)." >&2
       exit 1
     fi
   done
 
+  # Les documents doivent porter leur en-tete, le code ne doit pas en porter : la regle et ses
+  # motifs sont dans l'en-tete du hook, qui reste l'autorite.
   GO7_BAD=()
   while IFS= read -r _f; do
     [[ -f "$REPO_ROOT/$_f" ]] || continue
-    is_ipc_exception "$_f" && continue
     is_evidence_dir "$REPO_ROOT/$_f" && continue
-    case "${_f##*.}" in
-      md) check_md_header "$REPO_ROOT/$_f" || GO7_BAD+=("$_f") ;;
-      sh|py) check_source_header "$REPO_ROOT/$_f" || GO7_BAD+=("$_f") ;;
-      # Pas de branche `ex)` : aucune clause GO-7 sur les .ex. Un tampon `**Last revised**` que la
-      # passe 1 du hook ECRIT elle-meme serait un mur qui verifie sa propre peinture, et 238 .ex sur
-      # 238 portent un @moduledoc, donc tout marqueur de presence serait vert par construction. Le
-      # motif complet est dans l'en-tete du hook, qui reste l'autorite de cette regle.
-    esac
+    if [[ "${_f##*.}" == "md" ]]; then
+      is_ipc_exception "$_f" && continue
+      check_md_header "$REPO_ROOT/$_f" || GO7_BAD+=("$_f  ← document sans en-tete")
+    elif is_code_file "$REPO_ROOT/$_f"; then
+      ! check_code_header "$REPO_ROOT/$_f" || GO7_BAD+=("$_f  ← en-tete de code")
+    fi
   done < <(git -C "$REPO_ROOT" ls-files runtime)
   # ⚠ LA POPULATION FAIT PARTIE DE L INSTRUMENT. `ls-files fleet` a rendu VIDE le jour ou l arbre est
   # devenu runtime/, et le pas imprimait « OK » apres avoir lu zero fichier (relecture hostile,
@@ -243,7 +317,7 @@ if [[ "${GO7_SKIPPED:-0}" != "1" ]]; then
     || { echo "ECHEC: GO-7 — moins de 50 fichiers shell/python lus sous runtime/ : l instrument est casse" >&2; exit 1; }
 
   if [[ ${#GO7_BAD[@]} -gt 0 ]]; then
-    echo "ECHEC: GO-7 — ${#GO7_BAD[@]} fichier(s) sans en-tete declaratif sous runtime/ :" >&2
+    echo "ECHEC: GO-7 — ${#GO7_BAD[@]} fichier(s) hors de la regle des en-tetes sous runtime/ :" >&2
     printf '   %s
 ' "${GO7_BAD[@]}" >&2
     echo "   (le hook pre-commit dit la forme attendue par extension)" >&2
@@ -268,7 +342,9 @@ fi
 # arbitre les merges amont, update_vendor.sh la joue au moment ou elle sert. Elle est declaree
 # {:out, …} au registre des corpus.
 # ---------------------------------------------------------------------------
-if [[ -d "$TS_TESTS" ]]; then
+if [[ -d "$TS_TESTS" ]] && ! joue token-saver; then
+  echo "--- token-saver : non joue (--suites) ---"
+elif [[ -d "$TS_TESTS" ]]; then
   if ! python3 -c "import pytest" >/dev/null 2>&1; then
     echo "ECHEC: pytest absent — les lcars_tests de token-saver ne peuvent pas tourner (pas de skip silencieux)." >&2
     exit 1
@@ -316,6 +392,10 @@ mapfile -t BATS_FILES < <(
   true
 )
 mapfile -t BATS_FILES < <(printf '%s\n' "${BATS_FILES[@]}" | sort -u)
+if [[ "$PORTEE" == 1 ]]; then
+  hors_de bats "$(printf '%s\n' "${BATS_FILES[@]}")" "${SEL_BATS[@]}"
+  BATS_FILES=("${SEL_BATS[@]}")
+fi
 BATS_FILE_COUNT="${#BATS_FILES[@]}"
 # Nombre de cas @test (info plus fine que le nb de fichiers pour l'avertissement « N tests manques »).
 if [[ "$BATS_FILE_COUNT" -gt 0 ]]; then
@@ -399,7 +479,7 @@ fi
 # ne mesure pas, et le reste se lit a la demande.
 #
 # LA LISTE EST CELLE DE GIT, PAS D'UN `find`, et ce n'est pas une commodite : les entrees sans
-# extension (`deploy/provision`, `deploy/container`, `bin/lcars`, les hooks) ne se reconnaissent qu'a
+# extension (`bin/lcars`, `bin/fleet`, les hooks) ne se reconnaissent qu'a
 # leur shebang, et `runtime/tmp/` porte des scripts fabriques par les suites ExUnit — les auditer
 # reviendrait a auditer la sortie des tests.
 #
@@ -417,6 +497,10 @@ mapfile -t SHELL_FILES < <(
     [[ "$first" =~ ^#!.*(bash|[^a-z]sh)([[:space:]]|$) ]] && printf '%s\n' "$REPO_ROOT/$f"
   done
 )
+if [[ "$PORTEE" == 1 ]]; then
+  hors_de shellcheck "$(printf '%s\n' "${SHELL_FILES[@]}")" "${SEL_SC[@]}"
+  SHELL_FILES=("${SEL_SC[@]}")
+fi
 SHELL_FILE_COUNT="${#SHELL_FILES[@]}"
 # ⚠ PAS D UNE SEULE AFFECTATION : `SC_VERSION="$(command -v shellcheck … && …)"` sous `set -e` TUE le
 # script quand shellcheck manque — la substitution rend non-zero, l affectation herite du statut, et
@@ -426,20 +510,13 @@ SHELL_FILE_COUNT="${#SHELL_FILES[@]}"
 SC_VERSION=""
 command -v shellcheck >/dev/null 2>&1 && SC_VERSION="$(shellcheck --version | sed -n 's/^version: //p')"
 
-# LE PLANCHER PORTE SUR LE SHELL SUIVI HORS deploy/ — ET CE N EST PAS L EXCLUSION D AVANT. Une
-# exclusion nommee a vecu ici, qui soustrayait deploy/ au plancher « le temps d un chantier » ; elle
-# a ete retiree quand ce chantier a ferme, parce qu un arbre soustrait a un plancher sans que
-# personne d autre ne le lise n est pas protege, il est oublie.
-#
-# ⚖ user 2026-09-04 (Q4 du chantier deploy-independance) : « l installeur est independant, chacun
-# joue son gate, on les split ». deploy/ sort d ici parce que `deploy/gate.sh` joue DESORMAIS le
-# meme plancher (-x --source-path=SCRIPTDIR -S warning) sur son propre arbre, et ses en-tetes GO-7
-# avec. La difference avec l exclusion d avant est la seule qui compte : quelqu un lit cet arbre, et
-# le compte affiche ci-dessous nomme ce qu il ne lit pas.
+# LE PLANCHER PORTE SUR LE SHELL SUIVI HORS deploy/ : `deploy/gate.sh` joue le meme plancher
+# (-x --source-path=SCRIPTDIR -S warning) sur son propre arbre, et ses en-tetes GO-7 avec. Un arbre
+# soustrait a un plancher sans que personne d autre ne le lise ne serait pas protege, il serait
+# oublie ; le compte affiche ci-dessous nomme ce que celui-ci ne lit pas.
 #
 # L instrument reste `-x --source-path=SCRIPTDIR` : il suit les `source`, donc il voit les lectures
-# qu un shellcheck nu ne relie pas (sans `-x`, trois SC2034 apparaissent dans deploy/docker/
-# entrypoint.sh sur des PROV_* que provision-lib lit apres le `.`, et ces trois-la n existent pas).
+# qu un shellcheck nu ne relie pas (une variable posee avant un `.` et lue par le fichier source).
 SHELL_FILES_FLOOR=("${SHELL_FILES[@]}")
 FLOOR_COUNT="${#SHELL_FILES_FLOOR[@]}"
 
@@ -463,6 +540,9 @@ FLOOR_COUNT="${#SHELL_FILES_FLOOR[@]}"
 if [[ -z "$SC_VERSION" ]]; then
   echo "ECHEC: shellcheck absent — $FLOOR_COUNT fichier(s) shell NON audites. Installer : apt install shellcheck." >&2
   GATE_FAIL=1
+elif [[ "$PORTEE" == 1 && "$FLOOR_COUNT" -eq 0 ]]; then
+  # le binaire reste un prerequis de la porte : absent, il rougit meme sans fichier nomme (ci-dessus)
+  echo "--- shellcheck plancher : non joue (--suites, aucun fichier nomme) ---"
 elif [[ "$FLOOR_COUNT" -eq 0 ]]; then
   # Zero fichier n'est pas un depot sans shell : c'est une decouverte cassee, et elle rendrait vert.
   echo "ECHEC: aucun fichier shell suivi — la decouverte est cassee, pas le depot." >&2
@@ -485,7 +565,9 @@ fi
 # Plancher python : E9 et F seulement, configuré dans runtime/pyproject.toml. Ruff absent = échec,
 # comme python3 et shellcheck ci-dessus.
 # ---------------------------------------------------------------------------
-if ! command -v ruff >/dev/null 2>&1; then
+if ! joue ruff; then
+  echo "--- ruff plancher : non joue (--suites, ruff non nomme) ---"
+elif ! command -v ruff >/dev/null 2>&1; then
   echo "ECHEC: ruff absent — le python maison n'est PAS audite. Installer : pip install ruff (ou apt)." >&2
   GATE_FAIL=1
 else

@@ -1,28 +1,8 @@
 #!/bin/bash
 #
-#       ______________________________________________________
-#      /          LCARS FLEET - FEDERATION DATABASE           \
-#     |   ________   __________________________________________\
-#     |  |  2026  |  | SOURCE: update_vendor.sh
-#     |  |________|  | AUTHOR: STARFLEET
-#     |   ________   | SYSTEM: LCARS-FLEET
-#     |  |  v0.9  |  | STATUS: OPERATIONAL
-#     |  |________|  |__________________________________________
-#     |              \__________________________________________\
-#      \    "To boldly go where no code has gone before..."     /
-#       \______________________________________________________/
-#
-#     +-----------------------------------------------------------+
-#     | MODULE: TOKEN-SAVER     | SUBSYSTEM: RUNTIME / VENDOR      |
-#     | LICENSE: AGPL-3         | STARDATE: 2026.247               |
-#     +-------------------------+---------------------------------+
-#     |                                                           |
-#     |  Suit l'amont ppgranger/token-saver.                      |
-#     |  Re-copie src/ scripts/ tests/, puis passe le gate.       |
-#     |  AUCUN patch a rejouer : la couche LCARS est hors sous-    |
-#     |  arbre. Le gate dit si les ancrages tiennent encore.      |
-#     |                                                           |
-#     +-----------------------------------------------------------+
+#     update_vendor.sh — suit l'amont ppgranger/token-saver : re-copie src/ scripts/ tests/, puis
+#     passe le gate. AUCUN patch a rejouer : la couche LCARS est hors sous-arbre, et le gate dit si
+#     les ancrages tiennent encore.
 #
 #     [FR]
 #     Met a jour la brique vendoree depuis l'amont.

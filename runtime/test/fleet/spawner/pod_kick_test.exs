@@ -100,9 +100,9 @@ defmodule Fleet.Spawner.PodKickTest do
              Pod.handle_event({:timeout, :kick}, {:attempt, 3}, @state, data)
   end
 
-  # Poll before enqueue: the pending brief remains unpulled, isolating the Monitor delivery gate.
+  # Poll before enqueue: the pending brief remains unpulled, isolating the hook delivery gate.
   @tag :tmp_dir
-  test "wake: Monitor DELIVERED (flag == seen) → stop (cancel), no send-keys", %{tmp_dir: dir} do
+  test "wake: hook DELIVERED (flag == seen) → stop (cancel), no send-keys", %{tmp_dir: dir} do
     pod = fake_pod()
     _ = Fleet.TaskQueue.get_for_pod(pod)
     {:ok, _} = Fleet.TaskQueue.enqueue(pod, %{brief: "x"})
@@ -123,7 +123,7 @@ defmodule Fleet.Spawner.PodKickTest do
   end
 
   @tag :tmp_dir
-  test "wake: Monitor NOT delivered (flag != seen) → delivery branch skipped, loop continues", %{
+  test "wake: hook NOT delivered (flag != seen) → delivery branch skipped, loop continues", %{
     tmp_dir: dir
   } do
     pod = fake_pod()
@@ -142,23 +142,23 @@ defmodule Fleet.Spawner.PodKickTest do
              Pod.handle_event({:timeout, :kick}, {:attempt, 1}, @state, data)
   end
 
-  # No poll with a pending brief isolates the Monitor-armed stop condition.
+  # An info delivered before the first poll proves nothing about the mandate: the engage still goes.
   @tag :tmp_dir
-  test "bootstrap: Monitor armed (turn.flag.seen exists) → stop (cancel), rail is live", %{
+  test "bootstrap: an info delivered before the first poll does NOT cancel the engage", %{
     tmp_dir: dir
   } do
     pod = fake_pod()
     {:ok, _} = Fleet.TaskQueue.enqueue(pod, %{brief: "x"})
     on_exit(fn -> Fleet.TaskQueue.clear_for_pod(pod) end)
 
-    File.write!(Path.join(dir, "turn.flag.seen"), "armed\n")
+    TurnFlag.write(dir, "info : step unlocked")
+    File.write!(Path.join(dir, "turn.flag.seen"), File.read!(Path.join(dir, "turn.flag")))
 
     data = %{tmux_session: "sess", pod_id: pod, issue_id: "issue-1", pod_dir: dir}
 
     refute TaskProbe.polled?(data)
-    assert TurnFlag.monitor_armed?(dir)
 
-    assert {:keep_state_and_data, [{{:timeout, :kick}, :infinity, _}]} =
+    assert {:keep_state_and_data, [{{:timeout, :kick}, _retry, {:attempt, 2}}]} =
              Pod.handle_event({:timeout, :kick}, {:attempt, 1}, @state, data)
   end
 end

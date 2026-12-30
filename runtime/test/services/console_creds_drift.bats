@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/console_creds_drift.bats
-# AUTHOR: consultant
-# STARDATE: 2026-08-21
-# STATUS: bats tests for console.sh — a live console whose credentials the DB has outgrown
+# bats tests for console.sh — a live console whose credentials the DB has outgrown
 #
 # WHY THIS EXISTS. `usermod -aG` writes /etc/group and touches no running process. The console's
 # ttyd froze its supplementary groups at launch (`setpriv --init-groups`), and the only idempotence

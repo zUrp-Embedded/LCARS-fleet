@@ -7,6 +7,12 @@ defmodule Fleet.Spawner.PublishConsumer do
   Relays `project_publish.{done,failed}` to `requester_pod_id` through `notify_pod`.
   This notification is best-effort; the durable publish outcome lives on the forge.
   Spawner owns the notification, while the MCP worker emits the outcome on the Bus.
+
+  Relays `project_contribute.{sas,done,essai,failed,refused}` the same way: the sas opened, then
+  the send on the captain's yes, its failure or his refusal — or an approved send that waits
+  because its destination changed, which is no failure. A series sent carries its read-back
+  (`"relecture"`), told after its URL. The outcome is kept host-side
+  (`contribute_info`), where a dry run also keeps the line breaks a wake flattens.
   """
 
   use GenServer
@@ -66,14 +72,11 @@ defmodule Fleet.Spawner.PublishConsumer do
       when is_binary(pod) do
     repo = Map.get(p, "repo", "?")
     url = Map.get(p, "url", "")
-    manual = Map.get(p, "manual", false)
 
     msg =
-      cond do
-        url == "" -> "publish #{repo}: rien a publier (deja a jour)"
-        manual -> "publish #{repo}: pousse, ouvre la PR/MR -> #{url}"
-        true -> "publish #{repo} -> #{url}"
-      end
+      if url == "",
+        do: "publish #{repo}: rien a publier (deja a jour)",
+        else: "publish #{repo} -> #{url}"
 
     notify_requester(state, pod, msg)
     {:noreply, state}
@@ -86,12 +89,115 @@ defmodule Fleet.Spawner.PublishConsumer do
       when is_binary(pod) do
     repo = Map.get(p, "repo", "?")
     reason = Map.get(p, "reason_detail") || Map.get(p, "reason", "?")
-    notify_requester(state, pod, "publish #{repo} ECHEC: #{reason}")
+    notify_requester(state, pod, "info : publish #{repo} ECHEC: #{reason}")
+    {:noreply, state}
+  end
+
+  def handle_info(
+        %Event{type: :"project_contribute.done", payload: %{"requester_pod_id" => pod} = p},
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+
+    msg =
+      case Map.get(p, "url", "") do
+        "" -> "info : contribute #{repo}: #{Map.get(p, "detail", "rien a contribuer")}"
+        url -> "info : contribute #{repo} -> #{url}" <> read_back(p)
+      end
+
+    notify_requester(state, pod, msg)
+    {:noreply, state}
+  end
+
+  def handle_info(
+        %Event{type: :"project_contribute.sas", payload: %{"requester_pod_id" => pod} = p},
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+
+    notify_requester(
+      state,
+      pod,
+      "info : contribute #{repo} : rien n'est parti, le sas attend le oui du capitaine -> " <>
+        Map.get(p, "url", "?")
+    )
+
+    {:noreply, state}
+  end
+
+  def handle_info(
+        %Event{type: :"project_contribute.refused", payload: %{"requester_pod_id" => pod} = p},
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+    by = Map.get(p, "by") || "?"
+
+    notify_requester(
+      state,
+      pod,
+      "info : contribute #{repo} REFUSEE : le sas a ete ferme (#{by}), rien n'est parti ; " <>
+        "contribute_info rend ses revues"
+    )
+
+    {:noreply, state}
+  end
+
+  def handle_info(
+        %Event{type: :"project_contribute.essai", payload: %{"requester_pod_id" => pod} = p},
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+    output = Map.get(p, "output", "")
+
+    notify_requester(
+      state,
+      pod,
+      "info : contribute #{repo} ESSAI (rien n'est parti ; contribute_info le rend avec ses " <>
+        "retours a la ligne) : #{output}"
+    )
+
+    {:noreply, state}
+  end
+
+  # An approved send held because its correspondent no longer gives the frozen destination has not
+  # failed: nothing left, the sas is kept, and it leaves by itself once the destination is back.
+  def handle_info(
+        %Event{
+          type: :"project_contribute.failed",
+          payload: %{"requester_pod_id" => pod, "reason" => "contribute_destination"} = p
+        },
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+    detail = Map.get(p, "reason_detail", "la destination a changé")
+    notify_requester(state, pod, "info : contribute #{repo} EN ATTENTE : #{detail}")
+    {:noreply, state}
+  end
+
+  def handle_info(
+        %Event{type: :"project_contribute.failed", payload: %{"requester_pod_id" => pod} = p},
+        state
+      )
+      when is_binary(pod) do
+    repo = Map.get(p, "repo", "?")
+    reason = Map.get(p, "reason_detail") || Map.get(p, "reason", "?")
+    notify_requester(state, pod, "info : contribute #{repo} ECHEC: #{reason}")
     {:noreply, state}
   end
 
   def handle_info(%Event{}, state), do: {:noreply, state}
   def handle_info(_other, state), do: {:noreply, state}
+
+  # A series sent is read back after the send: its PR/MR's commits against the series, its CI.
+  defp read_back(%{"relecture" => text}) when is_binary(text) and text != "",
+    do: " — relecture : " <> text
+
+  defp read_back(_payload), do: ""
 
   # Notification exceptions must not interrupt spawn dispatch.
   defp notify_requester(state, pod, msg) do

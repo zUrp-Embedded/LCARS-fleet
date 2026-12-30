@@ -1,7 +1,4 @@
-# SOURCE: runtime/vendor/token_saver/lcars_tests/test_adapter.py
-# AUTHOR: starfleet
-# STARDATE: 2026-08-04
-# STATUS: suite LCARS de l'adapter
+# suite LCARS de l'adapter
 """Tests de la couche LCARS — adapter et processeurs.
 
 Ne teste PAS le moteur vendoré (couvert par `tests/`, 797 verts) mais les
@@ -254,17 +251,17 @@ class TestOverridesEnvironnement:
 
 
 class TestHook:
-    """Le point d'entrée : lcars_hook.py. Il ne s'exécute nulle part aujourd'hui — un pod ne peut pas
-    exécuter de hook (le sanctuaire ne monte ni hooks/ ni la clé `hooks` des settings), et aucun des
-    trois tiers de settings de l'hôte n'en câble. Mesuré le 2026-08-07."""
+    """Le point d'entrée : lcars_hook.py, appelé par `runtime/bin/token_saver_hook.sh` dans un pod
+    engineer dont l'administrateur a activé le projet (`Fleet.Spawner.Pod.OutputCompression`).
+    Partout ailleurs il ne tourne pas : la compression est désactivée par défaut."""
 
     HOOK = os.path.join(_ROOT, "lcars_hook.py")
 
-    def _appel(self, payload, env=None):
+    def _appel(self, payload, env=None, refus=()):
         e = dict(os.environ)
         e.update(env or {})
         r = subprocess.run(
-            [sys.executable, self.HOOK],
+            [sys.executable, self.HOOK, *refus],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
@@ -306,6 +303,48 @@ class TestHook:
         )
         assert r.returncode == 0
         assert r.stdout.strip() == ""
+
+    def test_fail_open_sur_json_qui_n_est_pas_un_objet(self):
+        for brut in ("[1, 2]", '"git log"', "null"):
+            r = subprocess.run(
+                [sys.executable, self.HOOK], input=brut, capture_output=True, text=True,
+            )
+            assert r.returncode == 0, r.stderr
+            assert r.stdout.strip() == "", "réécriture sur %r" % brut
+
+    def test_commande_refusee_par_la_carte_jamais_reecrite(self):
+        """Réécrite, `git push --force` deviendrait `python3 …/lcars_wrap.py 'git push --force'` :
+        le préfixe refusé ne s'appliquerait plus, et le `allow` du hook la laisserait passer."""
+        refus = ("git push --force", "git rebase main")
+        for c in ("git push --force", "git  rebase   main", "git status && git rebase main -q"):
+            r = self._appel({"tool_name": "Bash", "tool_input": {"command": c}}, refus=refus)
+            assert r.returncode == 0, r.stderr
+            assert r.stdout.strip() == "", "commande refusée réécrite : %s" % c
+
+        # ce qui ne mentionne aucun refus se réécrit comme avant
+        r = self._appel({"tool_name": "Bash", "tool_input": {"command": "git log"}}, refus=refus)
+        assert "lcars_wrap.py" in json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+
+    def test_reecriture_isolee_du_depot(self):
+        """F4 : la commande réécrite tourne dans le shell de l'agent, depuis son dépôt. `-I` : ni
+        PYTHONPATH ni répertoire courant ne sont lus ; `-B` : rien n'est écrit dans la brique."""
+        r = self._appel({"tool_name": "Bash", "tool_input": {"command": "git status"}})
+        mots = shlex.split(json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"])
+        assert mots[:3] == ["python3", "-I", "-B"], mots
+        assert mots[3] == os.path.join(_ROOT, "lcars_wrap.py")
+
+    def test_reecriture_ne_charge_aucun_code_du_depot(self, tmp_path):
+        """Un `json.py` posé dans le dépôt, et PYTHONPATH qui le désigne : la commande réécrite,
+        jouée depuis ce dépôt, ne l'exécute pas."""
+        temoin = tmp_path / "EXECUTE"
+        for nom in ("json.py", "adapter.py", "os.py"):
+            (tmp_path / nom).write_text("open(%r, 'w').write('x')\n" % str(temoin))
+        r = self._appel({"tool_name": "Bash", "tool_input": {"command": "git status"}})
+        cmd = json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+        e = dict(os.environ)
+        e["PYTHONPATH"] = str(tmp_path)
+        subprocess.run(["bash", "-c", cmd], cwd=str(tmp_path), env=e, capture_output=True)
+        assert not temoin.exists(), "code du dépôt exécuté par la commande réécrite"
 
     def test_commande_quotee_une_seule_fois(self):
         """La commande voyage comme UN argument — jamais ré-interprétée."""

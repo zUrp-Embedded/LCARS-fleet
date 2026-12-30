@@ -1,0 +1,1160 @@
+2026-12-21T03:45:30.8923711Z lcars-runner(version:v6.0.0)
+2026-12-21T03:45:30.8923781Z ::group::Runner Information
+2026-12-21T03:45:30.8923815Z Runner labels: shell, dood, ubuntu-latest
+2026-12-21T03:45:30.8923822Z Task: 19300
+2026-12-21T03:45:30.8923826Z Job: relevance
+2026-12-21T03:45:30.8923830Z Repository: embedded/starust
+2026-12-21T03:45:30.8923834Z Triggered by event: workflow_dispatch
+2026-12-21T03:45:30.8923837Z ::endgroup::
+2026-12-21T03:45:30.8923847Z ::group::Inputs
+2026-12-21T03:45:30.8923856Z base_sha: 52467bbf4162e754b9bd1355986a663ebf6f3c30
+2026-12-21T03:45:30.8923862Z harness: 5_App/starbase/tests\n5_App/fingerprint/tests\n5_App/starsynth/tests
+2026-12-21T03:45:30.8923869Z head_sha: a040cc96113b9cda872ecc42ad547675cabac89d
+2026-12-21T03:45:30.8923873Z test_cmd: command -v cargo >/dev/null && v=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' 5_App/rust-toolchain.toml) && [ "$(cargo -V | cut -d' ' -f2)" = "$v" ] && [ "$(rustc -V | cut -d' ' -f2)" = "$v" ] && command -v cargo-clippy >/dev/null && command -v cargo-fmt >/dev/null || { echo "Prérequis absent : cargo, rustc, clippy et rustfmt (la toolchain de 5_App/rust-toolchain.toml)."; exit 75; }\n[ -x "${RUST_MSRV_TOOLCHAIN:-}/bin/cargo" ] && rv=$(sed -n 's/^rust-version *= *"\(.*\)"$/\1/p' 5_App/Cargo.toml) && [ -n "$rv" ] && case "$("$RUST_MSRV_TOOLCHAIN/bin/rustc" -V | cut -d' ' -f2)" in "$rv" | "$rv".*) ;; *) false ;; esac || { echo "Prérequis absent : la MSRV (le rust-version de 5_App/Cargo.toml, par RUST_MSRV_TOOLCHAIN)."; exit 75; }\ncargo fetch --locked --manifest-path 5_App/Cargo.toml || { echo "Prérequis absent : les crates de 5_App/Cargo.lock."; exit 75; }\ncargo fmt --check --manifest-path 5_App/Cargo.toml\nenv PATH="$RUST_MSRV_TOOLCHAIN/bin:$PATH" cargo check --locked --all-targets --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml --target-dir 5_App/target/msrv\nenv PATH="$RUST_MSRV_TOOLCHAIN/bin:$PATH" cargo check --locked --all-targets --all-features --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml --target-dir 5_App/target/msrv\ncargo clippy --locked --all-targets --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml -- -D warnings\ncargo clippy --locked --all-targets --all-features --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml -- -D warnings\ncargo test --locked --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml
+2026-12-21T03:45:30.8923974Z ::endgroup::
+2026-12-21T03:45:30.8923980Z ::group::Operating System
+2026-12-21T03:45:30.8923987Z Alpine Linux v3.24
+2026-12-21T03:45:30.8923990Z linux/amd64
+2026-12-21T03:45:30.8923993Z ::endgroup::
+2026-12-21T03:45:30.8929173Z workflow prepared
+2026-12-21T03:45:30.8987636Z ::group::Starting job container
+2026-12-21T03:45:30.8987772Z image: catthehacker/ubuntu:act-latest
+2026-12-21T03:45:30.8987797Z name: GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938
+2026-12-21T03:45:30.8987824Z network: GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938-relevance-network
+2026-12-21T03:45:30.8996026Z Cleaning up network for job relevance, and network name is: GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938-relevance-network
+2026-12-21T03:45:30.9015248Z docker pull image=catthehacker/ubuntu:act-latest platform= username= forcePull=false
+2026-12-21T03:45:30.9428395Z docker create image=catthehacker/ubuntu:act-latest platform= entrypoint=["sleep" "10800"] cmd=[] network="GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938-relevance-network"
+2026-12-21T03:45:30.9956249Z docker run image=catthehacker/ubuntu:act-latest platform= entrypoint=["sleep" "10800"] cmd=[] network="GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938-relevance-network"
+2026-12-21T03:45:31.2031737Z ::endgroup::
+2026-12-21T03:45:31.2033132Z Complete job name: relevance
+2026-12-21T03:45:31.2112574Z ::group::Run # ⚠ LES INPUTS ARRIVENT PAR L'ENVIRONNEMENT (PROBE_*), JAMAIS DANS LE TEXTE DE CE SCRIPT.
+2026-12-21T03:45:31.2112742Z # ⚠ LES INPUTS ARRIVENT PAR L'ENVIRONNEMENT (PROBE_*), JAMAIS DANS LE TEXTE DE CE SCRIPT.
+2026-12-21T03:45:31.2112766Z # ⚠ ET CE SCRIPT NE PORTE AUCUNE EXPRESSION D'ACTIONS, PAS MÊME EN COMMENTAIRE : le moteur
+2026-12-21T03:45:31.2112789Z # les interpole dans tout le texte du `run:`, commentaires compris, et une expression
+2026-12-21T03:45:31.2112818Z # qu'il ne sait pas lire tue le step avant sa première ligne (2026-10-02 : la sonde est
+2026-12-21T03:45:31.2112847Z # morte ainsi sur chaque projet, sans un fait, du 2026-09-23 au 2026-10-02).
+2026-12-21T03:45:31.2112862Z # Collés ici par une expression, ils étaient insérés AVANT que le shell lise le script : le
+2026-12-21T03:45:31.2112878Z # texte d'un `CLAUDE.md` livré devenait du code (injection), et une apostrophe dans sa prose
+2026-12-21T03:45:31.2112891Z # cassait la sonde à chaque run (`Syntax error: end of file unexpected`, 2026-09-23). Une
+2026-12-21T03:45:31.2112913Z # variable d'environnement n'est jamais réinterprétée.
+2026-12-21T03:45:31.2112926Z #
+2026-12-21T03:45:31.2112936Z # PAS de `set -e` ici, et c'est délibéré : ce script FAIT ÉCHOUER des commandes exprès —
+2026-12-21T03:45:31.2112951Z # l'échec de la suite EST la mesure. Un `set -e` avorterait au moment précis où le fait
+2026-12-21T03:45:31.2112967Z # apparaît, et la sonde rendrait une panne à la place de son résultat.
+2026-12-21T03:45:31.2112981Z #
+2026-12-21T03:45:31.2112988Z # ⚠ ET IL FAUT LE RETIRER, CAR LE RUNNER LE POSE : `shell: sh` s'exécute en `sh -e {0}`.
+2026-12-21T03:45:31.2113001Z # Sans le `set +e` ci-dessous, la mesure qui trouve la suite ROUGE — le cas `relevant`, ce
+2026-12-21T03:45:31.2113015Z # pour quoi la sonde existe — et le témoin rouge (`head-suite-red`) tuaient le script avant
+2026-12-21T03:45:31.2113028Z # la ligne du verdict : rouge muet, aucun fait (basilisk, runs 524-530, 2026-10-03).
+2026-12-21T03:45:31.2113112Z #
+2026-12-21T03:45:31.2113120Z # ⚠ TOUT LE SCRIPT TIENT DANS CE BLOC `{ … }`, ANALYSÉ D'UN COUP AVANT DE TOURNER (en-tête,
+2026-12-21T03:45:31.2113134Z # « LES FAITS SONT SCELLÉS ») : la suite ne peut pas réécrire ce qui reste à lire. Il finit
+2026-12-21T03:45:31.2113149Z # par un `exit` : rien de ce qui suivrait dans le fichier ne tourne.
+2026-12-21T03:45:31.2113161Z {
+2026-12-21T03:45:31.2113170Z set +e
+2026-12-21T03:45:31.2113178Z #
+2026-12-21T03:45:31.2113187Z # ⚠ `set -f` : GLOB DÉSACTIVÉE POUR TOUT LE SCRIPT. `$harness` est délibérément NON quoté
+2026-12-21T03:45:31.2113201Z # là où il est développé — c'est ainsi qu'on obtient plusieurs chemins — mais sans `-f`,
+2026-12-21T03:45:31.2113237Z # le shell y applique AUSSI l'expansion de motifs : un projet déclarant `*.test` verrait
+2026-12-21T03:45:31.2113250Z # la sonde travailler sur ce que le répertoire courant contient au moment du run, pas sur
+2026-12-21T03:45:31.2113263Z # ce qu'il a déclaré. `-f` garde la découpe par espaces et supprime la devinette.
+2026-12-21T03:45:31.2113277Z set -f
+2026-12-21T03:45:31.2113285Z 
+2026-12-21T03:45:31.2113293Z harness="$PROBE_HARNESS"
+2026-12-21T03:45:31.2113302Z base="$PROBE_BASE"
+2026-12-21T03:45:31.2113311Z head="$PROBE_HEAD"
+2026-12-21T03:45:31.2113329Z 
+2026-12-21T03:45:31.2113338Z # ── LE SCEAU DES FAITS (en-tête) : la clé est tirée avant que le code de la tête tourne ──
+2026-12-21T03:45:31.2113353Z # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+2026-12-21T03:45:31.2113367Z # `key` n'est jamais exportée, jamais passée en argument, et ne s'écrit qu'à la sortie.
+2026-12-21T03:45:31.2113383Z # Aucune ligne de ce script ne porte le marqueur suivi d'un `clé=valeur` : un runner qui
+2026-12-21T03:45:31.2113396Z # afficherait le script ne fabriquerait pas une première ligne de faits.
+2026-12-21T03:45:31.2113406Z key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+2026-12-21T03:45:31.2113433Z seal=$(printf '%s' "$key" | sha256sum | cut -d ' ' -f 1)
+2026-12-21T03:45:31.2113443Z sealed=""
+2026-12-21T03:45:31.2113452Z fact() { sealed="$sealed $*"; echo "LCARS-PROBE $*"; }
+2026-12-21T03:45:31.2113463Z if [ "${#key}" -ne 64 ] || [ "${#seal}" -ne 64 ]; then
+2026-12-21T03:45:31.2113474Z   fact "probe=test-relevance base=${base} head=${head}"
+2026-12-21T03:45:31.2113485Z   fact "verdict=inapplicable reason=seal-unavailable"
+2026-12-21T03:45:31.2113496Z   echo "Pas de clé pour sceller les faits (od, sha256sum, /dev/urandom) : la suite n'est"
+2026-12-21T03:45:31.2113509Z   echo "pas jouée, car rien de ce qu'elle imprimerait ne se distinguerait d'un fait."
+2026-12-21T03:45:31.2113522Z   exit 0
+2026-12-21T03:45:31.2113530Z fi
+2026-12-21T03:45:31.2113538Z trap 'printf "%s\n" "LCARS-PROBE-SEAL ${key}${sealed}"' EXIT
+2026-12-21T03:45:31.2113549Z fact "probe=test-relevance base=${base} head=${head} seal=${seal}"
+2026-12-21T03:45:31.2113561Z 
+2026-12-21T03:45:31.2113568Z # ── LA SORTIE DU CODE DE LA TÊTE (en-tête) : relue après coup, jamais diffusée ──
+2026-12-21T03:45:31.2113581Z # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+2026-12-21T03:45:31.2113592Z # Chaque ligne préfixée (aucune n'est une commande du runner), le marqueur défait.
+2026-12-21T03:45:31.2113610Z head_out="$(pwd)/.lcars-probe-out"
+2026-12-21T03:45:31.2113619Z replay() { LC_ALL=C sed -e 's/LCARS-PROBE/LCARS_PROBE/g' -e 's/^/| /' "$head_out"; }
+2026-12-21T03:45:31.2113631Z 
+2026-12-21T03:45:31.2113637Z # ── Cas inapplicables, DITS et non devinés (un vert par défaut serait le mensonge) ──
+2026-12-21T03:45:31.2113695Z if [ -z "$harness" ]; then
+2026-12-21T03:45:31.2113705Z   fact "verdict=inapplicable reason=no-harness-declared"
+2026-12-21T03:45:31.2113715Z   echo "Ce projet ne déclare aucun chemin de preuve (section '## Harness' de son CLAUDE.md)."
+2026-12-21T03:45:31.2113728Z   echo "La sonde ne devine pas quels fichiers sont du code et lesquels sont de la preuve :"
+2026-12-21T03:45:31.2113872Z   echo "se tromper ici accuserait une livraison à tort."
+2026-12-21T03:45:31.2113884Z   exit 0
+2026-12-21T03:45:31.2113893Z fi
+2026-12-21T03:45:31.2113901Z 
+2026-12-21T03:45:31.2113908Z # ⚠ UNE COMMANDE DE TEST VIDE FABRIQUERAIT UN `blind` DE TOUTES PIÈCES. `( )` est une
+2026-12-21T03:45:31.2113921Z # sous-shell valide en POSIX et sort en 0 : le témoin passerait, la mesure passerait, et
+2026-12-21T03:45:31.2113934Z # la sonde annoncerait « la suite reste verte sans le code livré » à un projet qui n'a
+2026-12-21T03:45:31.2113947Z # aucune suite. C'est le seul mensonge que cette sonde pouvait produire.
+2026-12-21T03:45:31.2113960Z if [ -z "$PROBE_TEST_CMD" ]; then
+2026-12-21T03:45:31.2113970Z   fact "verdict=inapplicable reason=no-test-cmd"
+2026-12-21T03:45:31.2113978Z   echo "Ce projet ne déclare aucune commande de test (section '## Test' de son CLAUDE.md)."
+2026-12-21T03:45:31.2113990Z   exit 0
+2026-12-21T03:45:31.2114002Z fi
+2026-12-21T03:45:31.2114009Z 
+2026-12-21T03:45:31.2114016Z # ── LA COMMANDE EST UN SCRIPT, ET ELLE S'EXÉCUTE COMME TEL ──
+2026-12-21T03:45:31.2114028Z #
+2026-12-21T03:45:31.2114034Z # Elle était substituée EN LIGNE dans `( … )`. Sur un `## Test` de plusieurs lignes, ça
+2026-12-21T03:45:31.2114048Z # donnait deux commandes dans un sous-shell dont le code de retour est celui de la
+2026-12-21T03:45:31.2114060Z # DERNIÈRE : `make build` pouvait échouer et le témoin rester vert. Mesuré le 2026-08-20.
+2026-12-21T03:45:31.2114074Z #
+2026-12-21T03:45:31.2114080Z # Écrite dans un fichier et jouée par `bash --noprofile --norc -eo pipefail` — la
+2026-12-21T03:45:31.2114094Z # sémantique d'un `run:` de la CI : première erreur, arrêt — et le contrat du template
+2026-12-21T03:45:31.2114107Z # exige justement que `## Test` et `ci.yml` portent la MÊME commande. Jouée par `sh`, une
+2026-12-21T03:45:31.2114125Z # commande valide en bash seulement serait verte en CI et rouge ici. `printf '%s'` écrit la variable octet pour octet : rien n'est
+2026-12-21T03:45:31.2114198Z # ré-interprété, et aucune ligne de la commande ne peut arrêter la transcription.
+2026-12-21T03:45:31.2114220Z cmd_file="$(pwd)/.lcars-probe-cmd.sh"
+2026-12-21T03:45:31.2114229Z printf '%s\n' "$PROBE_TEST_CMD" > "$cmd_file"
+2026-12-21T03:45:31.2114239Z 
+2026-12-21T03:45:31.2114268Z # Ce que les recettes des chaînes publient (en-tête, LES CHAÎNES), hors du dépôt : leurs
+2026-12-21T03:45:31.2114282Z # `$GITHUB_PATH` et `$GITHUB_ENV`, et ce qui en est retenu pour les steps suivants et la
+2026-12-21T03:45:31.2114295Z # suite. Sans chaîne, la suite ne reçoit rien de plus : `/dev/null`, et un `PATH` inchangé.
+2026-12-21T03:45:31.2114308Z chain_dir="$(pwd)/.lcars-probe-chains"
+2026-12-21T03:45:31.2114317Z chain_env=/dev/null
+2026-12-21T03:45:31.2114326Z chain_path=""
+2026-12-21T03:45:31.2114333Z 
+2026-12-21T03:45:31.2114340Z # ── LA RÉCUPÉRATION VIT ICI, ET PLUS DANS UNE ÉTAPE À PART ──
+2026-12-21T03:45:31.2114354Z #
+2026-12-21T03:45:31.2114363Z # Elle avait son propre step avec `set -e`. Un `fetch` en échec y avortait le step, Gitea
+2026-12-21T03:45:31.2114377Z # SAUTAIT « Sonder », et le run entier rendait rouge SANS ÉMETTRE LE MOINDRE FAIT : le
+2026-12-21T03:45:31.2114390Z # rail lisait des logs vides et le juge recevait un appel réussi sans verdict. Le
+2026-12-21T03:45:31.2114402Z # commentaire de fin promettait « TOUJOURS 0 » alors que le JOB, lui, pouvait échouer.
+2026-12-21T03:45:31.2114415Z #
+2026-12-21T03:45:31.2114421Z # Le cas n'est pas théorique : `git fetch <sha>` exige que le serveur autorise
+2026-12-21T03:45:31.2114434Z # `uploadpack.allowReachableSHA1InWant`, ce qui n'est pas le défaut partout. Une
+2026-12-21T03:45:31.2114447Z # configuration de forge devenait un run rouge muet.
+2026-12-21T03:45:31.2114457Z url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+2026-12-21T03:45:31.2114466Z 
+2026-12-21T03:45:31.2114472Z # Le jeton ne s'injecte que dans une URL qui sait le porter. Un `file://` ou un `ssh://`
+2026-12-21T03:45:31.2114504Z # recevant un `user:pass@` devient une URL invalide — et surtout, y coller un secret
+2026-12-21T03:45:31.2114517Z # n'aurait aucun sens.
+2026-12-21T03:45:31.2114526Z case "$url" in
+2026-12-21T03:45:31.2114534Z   http://*|https://*)
+2026-12-21T03:45:31.2114542Z     auth=$(printf '%s' "$url" | sed "s#://#://x-access-token:${FORGE_TOKEN}@#") ;;
+2026-12-21T03:45:31.2114554Z   *)
+2026-12-21T03:45:31.2114561Z     auth="$url" ;;
+2026-12-21T03:45:31.2114569Z esac
+2026-12-21T03:45:31.2114576Z 
+2026-12-21T03:45:31.2114583Z git init -q repo || { fact "verdict=inapplicable reason=git-unavailable"; exit 0; }
+2026-12-21T03:45:31.2114595Z cd repo
+2026-12-21T03:45:31.2114603Z git remote add origin "$auth"
+2026-12-21T03:45:31.2114612Z 
+2026-12-21T03:45:31.2114619Z # ⚠ `2>/dev/null` SUR LES DEUX : l'URL porte le jeton, et git le recrache dans ses
+2026-12-21T03:45:31.2114631Z # messages d'erreur. Un `fetch` en échec écrirait le jeton dans les logs du job, que la
+2026-12-21T03:45:31.2114644Z # forge sert à qui peut lire le dépôt.
+2026-12-21T03:45:31.2114654Z if ! git fetch -q --depth=1 origin "$base" 2>/dev/null ||
+2026-12-21T03:45:31.2114664Z    ! git fetch -q --depth=1 origin "$head" 2>/dev/null; then
+2026-12-21T03:45:31.2114675Z   fact "verdict=inapplicable reason=fetch-failed"
+2026-12-21T03:45:31.2114685Z   echo "Impossible de récupérer les deux états depuis la forge. Cause la plus fréquente :"
+2026-12-21T03:45:31.2114714Z   echo "le serveur n'autorise pas de demander un SHA non annoncé"
+2026-12-21T03:45:31.2114726Z   echo "(git config uploadpack.allowReachableSHA1InWant=true côté forge)."
+2026-12-21T03:45:31.2114746Z   exit 0
+2026-12-21T03:45:31.2114753Z fi
+2026-12-21T03:45:31.2114768Z 
+2026-12-21T03:45:31.2114774Z # ═══ LE JETON SORT D'ICI, ET IL EN SORT AVANT QUE LE MOINDRE CODE DU LIVRABLE TOURNE ═══
+2026-12-21T03:45:31.2114787Z #
+2026-12-21T03:45:31.2114794Z # Deux vecteurs, et le premier était le pire parce qu'il était sur DISQUE :
+2026-12-21T03:45:31.2114806Z #
+2026-12-21T03:45:31.2114812Z #   1. `git remote add origin "$auth"` écrit l'URL — jeton compris, en clair — dans
+2026-12-21T03:45:31.2114825Z #      `repo/.git/config`. Or la commande de test tourne dans CE répertoire, et elle vient
+2026-12-21T03:45:31.2114845Z #      du `CLAUDE.md` de la TÊTE JUGÉE. Un `cat .git/config` suffisait ;
+2026-12-21T03:45:31.2114856Z #   2. `FORGE_TOKEN` est dans l'environnement de ce shell, donc hérité par tout enfant.
+2026-12-21T03:45:31.2114871Z #
+2026-12-21T03:45:31.2114878Z # ⚠ « PAS DE PRIVILÈGE NOUVEAU » N'EST PAS UNE RAISON DE LAISSER LE GESTE. Qui contrôle
+2026-12-21T03:45:31.2114892Z # `tests/run.sh` exécute déjà du code arbitraire dans ce job — c'est vrai, et ça justifie
+2026-12-21T03:45:31.2114908Z # de ne pas paniquer, pas de laisser un secret écrit à côté du code qu'on juge. Ça coûte
+2026-12-21T03:45:31.2114924Z # deux lignes.
+2026-12-21T03:45:31.2114932Z #
+2026-12-21T03:45:31.2114938Z # La sonde n'a plus besoin du réseau : tout ce qui suit est du `checkout` LOCAL. On coupe
+2026-12-21T03:45:31.2114959Z # donc les deux vecteurs ici, à l'endroit exact où le besoin s'arrête.
+2026-12-21T03:45:31.2114974Z # Sous `set +e`, un retrait en échec ne s'arrêterait plus tout seul : le jeton resterait
+2026-12-21T03:45:31.2114989Z # dans `.git/config` pendant que la commande de la tête jugée tourne. Pas de mesure, alors.
+2026-12-21T03:45:31.2115002Z git remote remove origin || { fact "verdict=inapplicable reason=token-not-removed"; exit 0; }
+2026-12-21T03:45:31.2115015Z unset FORGE_TOKEN
+2026-12-21T03:45:31.2115024Z 
+2026-12-21T03:45:31.2115032Z # ── ET LA SUITE JUGÉE NE VOIT PLUS RIEN DU TOUT : LISTE BLANCHE, PAS LISTE NOIRE ──
+2026-12-21T03:45:31.2115045Z #
+2026-12-21T03:45:31.2115062Z # Le runner injecte ses propres secrets dans l'environnement du job — `ACTIONS_RUNTIME_TOKEN`
+2026-12-21T03:45:31.2115076Z # pour le cache et les artefacts, et ce que l'opérateur y a mis. La commande de test vient
+2026-12-21T03:45:31.2115088Z # du `CLAUDE.md` de la TÊTE JUGÉE : elle appartient au livrable qu'on évalue, et elle n'a
+2026-12-21T03:45:31.2115101Z # besoin d'AUCUN d'eux pour jouer une suite.
+2026-12-21T03:45:31.2115111Z #
+2026-12-21T03:45:31.2115117Z # ⚠ CE FILTRE ÉTAIT UN MOTIF SUR LES NOMS, ET C'ÉTAIT LA MAUVAISE FORME. `…(TOKEN|SECRET|
+2026-12-21T03:45:31.2115131Z # PASSWORD)$` laissait passer `AWS_SECRET_ACCESS_KEY` (finit par `_KEY`), `DEPLOY_KEY`,
+2026-12-21T03:45:31.2115143Z # `SSH_PRIVATE_KEY`, `DATABASE_URL` (mot de passe dans l'URL), `KUBECONFIG`,
+2026-12-21T03:45:31.2115154Z # `GCP_SERVICE_ACCOUNT_JSON`, `VAULT_ROLE_ID`. Mesuré le 2026-08-20. Élargir le motif
+2026-12-21T03:45:31.2115167Z # n'aurait déplacé la frontière que jusqu'au prochain nom : une liste noire est fausse par
+2026-12-21T03:45:31.2115180Z # construction, puisqu'elle doit connaître à l'avance ce qu'elle n'a jamais vu.
+2026-12-21T03:45:31.2115192Z #
+2026-12-21T03:45:31.2115198Z # `env -i` renverse la charge : la suite reçoit CE QU'ON LUI DONNE, et rien d'autre. La
+2026-12-21T03:45:31.2115219Z # liste ci-dessous est complète par construction — ce qui n'y figure pas n'existe pas pour
+2026-12-21T03:45:31.2115232Z # elle, aujourd'hui comme pour le secret ajouté demain.
+2026-12-21T03:45:31.2115242Z #
+2026-12-21T03:45:31.2115249Z # `HOME` pointe sur un répertoire VIERGE, et ce n'est pas un détail : le vrai `HOME` porte
+2026-12-21T03:45:31.2115261Z # `.netrc`, `.git-credentials`, `.aws/credentials`, `.docker/config.json` — des secrets sur
+2026-12-21T03:45:31.2115275Z # DISQUE, qu'aucun filtre d'environnement n'atteint jamais. Un `HOME` neuf les ferme tous
+2026-12-21T03:45:31.2115288Z # d'un geste, et il reste inscriptible pour les outils qui y écrivent leur cache.
+2026-12-21T03:45:31.2115300Z #
+2026-12-21T03:45:31.2115306Z # ⚠ CE QUE ÇA COÛTE, ET POURQUOI ON LE PAIE : une suite qui a BESOIN d'un secret ou d'un
+2026-12-21T03:45:31.2115319Z # cache dans `$HOME` devient rouge au TÉMOIN, et la sonde rend `inapplicable`. C'est le
+2026-12-21T03:45:31.2115332Z # sens voulu. Une suite qui pousse vers un registre ou tape un service authentifié serait
+2026-12-21T03:45:31.2115367Z # jouée DEUX FOIS par cette sonde, avec les effets de bord en double ; et sa mesure ne
+2026-12-21T03:45:31.2115381Z # dirait de toute façon rien sur sa capacité à voir un code manquant. Refuser de la mesurer
+2026-12-21T03:45:31.2115394Z # est le résultat juste — à condition de le DIRE, ce que fait le texte de `head-suite-red`.
+2026-12-21T03:45:31.2115408Z probe_home="$(pwd)/.lcars-probe-home"
+2026-12-21T03:45:31.2115417Z rm -rf "$probe_home" && mkdir -p "$probe_home"
+2026-12-21T03:45:31.2115426Z 
+2026-12-21T03:45:31.2115432Z # Jouée deux fois, à l'identique. Une seule définition, sinon les deux exécutions dérivent
+2026-12-21T03:45:31.2115445Z # et la comparaison ne compare plus rien. Les variables que les chaînes ont publiées
+2026-12-21T03:45:31.2115458Z # passent AVANT la liste blanche, qui l'emporte sur un même nom (en-tête, LES CHAÎNES).
+2026-12-21T03:45:31.2115471Z run_suite() {
+2026-12-21T03:45:31.2115479Z   set --
+2026-12-21T03:45:31.2115486Z   while IFS= read -r l; do set -- "$@" "$l"; done <"$chain_env"
+2026-12-21T03:45:31.2115498Z   tools_path=$PATH
+2026-12-21T03:45:31.2115523Z   [ -z "$chain_path" ] || tools_path="$chain_path:$PATH"
+2026-12-21T03:45:31.2115544Z   env -i \
+2026-12-21T03:45:31.2115553Z     "$@" \
+2026-12-21T03:45:31.2115561Z     PATH="$tools_path" \
+2026-12-21T03:45:31.2115569Z     HOME="$probe_home" \
+2026-12-21T03:45:31.2115577Z     TMPDIR="${TMPDIR:-/tmp}" \
+2026-12-21T03:45:31.2115585Z     TERM="${TERM:-dumb}" \
+2026-12-21T03:45:31.2115593Z     LANG="${LANG:-C}" \
+2026-12-21T03:45:31.2115603Z     LC_ALL="${LC_ALL:-C}" \
+2026-12-21T03:45:31.2115611Z     CI=true \
+2026-12-21T03:45:31.2115619Z     LCARS_PROBE=1 \
+2026-12-21T03:45:31.2115647Z     bash --noprofile --norc -eo pipefail "$cmd_file"
+2026-12-21T03:45:31.2115663Z }
+2026-12-21T03:45:31.2115670Z 
+2026-12-21T03:45:31.2115677Z # La recette d'une chaîne, celle de `$chain` (`<recette>.sh <arguments>…`), jouée comme son
+2026-12-21T03:45:31.2115691Z # step de `ci.yml` : dans l'environnement du job (le jeton en est déjà sorti), plus ce que
+2026-12-21T03:45:31.2115703Z # les recettes d'avant ont publié, sous le HOME de la suite, ses `$GITHUB_PATH` et
+2026-12-21T03:45:31.2115715Z # `$GITHUB_ENV` dans `$chain_dir`. Par `env`, comme la suite : rien de ce qu'elle reçoit
+2026-12-21T03:45:31.2115728Z # n'est posé dans le shell de la sonde, qui ne lui passe que ce qu'il exporte. `$chain`
+2026-12-21T03:45:31.2115741Z # n'est pas quoté : la découpe en mots donne les arguments (`set -f` : sans motifs).
+2026-12-21T03:45:31.2115756Z run_chain() {
+2026-12-21T03:45:31.2115764Z   set --
+2026-12-21T03:45:31.2115773Z   while IFS= read -r l; do set -- "$@" "$l"; done <"$chain_env"
+2026-12-21T03:45:31.2115783Z   tools_path=$PATH
+2026-12-21T03:45:31.2115792Z   [ -z "$chain_path" ] || tools_path="$chain_path:$PATH"
+2026-12-21T03:45:31.2115801Z   env \
+2026-12-21T03:45:31.2115809Z     "$@" \
+2026-12-21T03:45:31.2115817Z     PATH="$tools_path" \
+2026-12-21T03:45:31.2115823Z     HOME="$probe_home" \
+2026-12-21T03:45:31.2115831Z     GITHUB_PATH="$chain_dir/path" \
+2026-12-21T03:45:31.2115841Z     GITHUB_ENV="$chain_dir/env" \
+2026-12-21T03:45:31.2115849Z     bash scripts/ci/recettes/$chain </dev/null
+2026-12-21T03:45:31.2115859Z }
+2026-12-21T03:45:31.2115865Z 
+2026-12-21T03:45:31.2115871Z # ⚠ CE QUI RESTE HORS DE CE FICHIER, et qu'un opérateur doit poser : l'EGRESS. Après ce
+2026-12-21T03:45:31.2115910Z # point la sonde ne parle plus à rien ; un job sans réseau sortant fermerait la dernière
+2026-12-21T03:45:31.2115929Z # porte, et il la fermerait aussi pour `tests/run.sh`. Ça se déclare sur le runner ou sur
+2026-12-21T03:45:31.2115943Z # l'image, pas ici — et tant que ce n'est pas posé, un secret que l'opérateur a mis dans
+2026-12-21T03:45:31.2115957Z # l'environnement du job reste lisible par tout ce que le job lance HORS de `run_suite`.
+2026-12-21T03:45:31.2115970Z 
+2026-12-21T03:45:31.2115978Z git checkout -q "$head" 2>/dev/null || {
+2026-12-21T03:45:31.2116010Z   fact "verdict=inapplicable reason=head-unreachable"
+2026-12-21T03:45:31.2116032Z   exit 0
+2026-12-21T03:45:31.2116040Z }
+2026-12-21T03:45:31.2116046Z 
+2026-12-21T03:45:31.2116059Z missing=""
+2026-12-21T03:45:31.2116067Z for p in $harness; do
+2026-12-21T03:45:31.2116076Z   [ -e "$p" ] || missing="$missing $p"
+2026-12-21T03:45:31.2116085Z done
+2026-12-21T03:45:31.2116094Z if [ -n "$missing" ]; then
+2026-12-21T03:45:31.2116104Z   fact "verdict=inapplicable reason=harness-absent paths=$(echo $missing | tr ' ' ',')"
+2026-12-21T03:45:31.2116116Z   echo "Chemins déclarés absents de la tête livrée :$missing"
+2026-12-21T03:45:31.2116140Z   exit 0
+2026-12-21T03:45:31.2116148Z fi
+2026-12-21T03:45:31.2116156Z 
+2026-12-21T03:45:31.2116162Z # ── LE CONTRAT « PRÉREQUIS INDISPONIBLE » (en-tête) : un code, lu aux deux passes ──
+2026-12-21T03:45:31.2116175Z # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+2026-12-21T03:45:31.2116195Z prereq_exit=75
+2026-12-21T03:45:31.2116202Z prereq_unavailable() {
+2026-12-21T03:45:31.2116237Z   fact "verdict=inapplicable reason=prerequisite-unavailable pass=$1"
+2026-12-21T03:45:31.2116248Z   echo "La suite n'a pas pu démarrer : elle signale (code ${prereq_exit}) qu'un prérequis"
+2026-12-21T03:45:31.2116262Z   echo "externe — registre de paquets, miroir — était injoignable. Son journal, juste"
+2026-12-21T03:45:31.2116277Z   echo "au-dessus, le nomme. Rien n'a été mesuré : ce fait ne dit rien de la livraison,"
+2026-12-21T03:45:31.2116290Z   echo "ni du projet."
+2026-12-21T03:45:31.2116299Z }
+2026-12-21T03:45:31.2116306Z 
+2026-12-21T03:45:31.2116314Z # ── 0. LES CHAÎNES D'OUTILS DU PROJET (en-tête) : la partie `chaînes` du `ci.yml` de la tête ──
+2026-12-21T03:45:31.2116327Z # Une ligne par recette (`<recette>.sh <arguments>`), dans l'ordre du `ci.yml`, ou `? <n>` :
+2026-12-21T03:45:31.2116352Z # la ligne n que la sonde ne rejoue pas à l'identique (`? fin` : la marque de fin manque).
+2026-12-21T03:45:31.2116365Z chains=""
+2026-12-21T03:45:31.2116373Z if [ -f .gitea/workflows/ci.yml ]; then
+2026-12-21T03:45:31.2116383Z   chains=$(LC_ALL=C awk '
+2026-12-21T03:45:31.2116392Z     /^[ \t]*# >>> projet : chaînes[ \t]*$/ {
+2026-12-21T03:45:31.2116401Z       if (dedans || vu) { print "? " NR; fini = 1; exit }
+2026-12-21T03:45:31.2116412Z       dedans = 1; vu = 1; next
+2026-12-21T03:45:31.2116421Z     }
+2026-12-21T03:45:31.2116429Z     /^[ \t]*# <<< projet : chaînes[ \t]*$/ {
+2026-12-21T03:45:31.2116439Z       if (!dedans) { print "? " NR; fini = 1; exit }
+2026-12-21T03:45:31.2116449Z       dedans = 0; next
+2026-12-21T03:45:31.2116457Z     }
+2026-12-21T03:45:31.2116464Z     !dedans { next }
+2026-12-21T03:45:31.2116471Z     /^[ \t]*(#|$)/ { next }
+2026-12-21T03:45:31.2116485Z     /^[ \t]*(-[ \t]+)?run:[ \t]+bash[ \t]+scripts\/ci\/recettes\/[a-z0-9_-]+\.sh([ \t]+[A-Za-z0-9._\/-]+)*[ \t]*$/ {
+2026-12-21T03:45:31.2116510Z       sub(/^[ \t]*(-[ \t]+)?run:[ \t]+bash[ \t]+scripts\/ci\/recettes\//, "")
+2026-12-21T03:45:31.2116520Z       sub(/[ \t]+$/, "")
+2026-12-21T03:45:31.2116529Z       print
+2026-12-21T03:45:31.2116536Z       next
+2026-12-21T03:45:31.2116543Z     }
+2026-12-21T03:45:31.2116551Z     /^[ \t]*(-[ \t]+)?(name|if|shell|id|timeout-minutes):/ { next }
+2026-12-21T03:45:31.2116562Z     { print "? " NR; fini = 1; exit }
+2026-12-21T03:45:31.2116570Z     END { if (dedans && !fini) print "? fin" }
+2026-12-21T03:45:31.2116579Z   ' .gitea/workflows/ci.yml)
+2026-12-21T03:45:31.2116587Z fi
+2026-12-21T03:45:31.2116594Z unreadable=$(printf '%s\n' "$chains" | sed -n 's/^? //p' | head -n 1)
+2026-12-21T03:45:31.2116605Z if [ -n "$unreadable" ]; then
+2026-12-21T03:45:31.2116614Z   fact "verdict=inapplicable reason=toolchain-unreadable line=${unreadable}"
+2026-12-21T03:45:31.2116626Z   echo "La partie « projet : chaînes » de .gitea/workflows/ci.yml porte, ligne ${unreadable},"
+2026-12-21T03:45:31.2116639Z   echo "ce que la sonde ne rejoue pas à l'identique : elle n'y lit que des steps dont le run:"
+2026-12-21T03:45:31.2116650Z   echo "tient sur une ligne, « bash scripts/ci/recettes/<recette>.sh <arguments> » (et leurs"
+2026-12-21T03:45:31.2116663Z   echo "name, if, shell, id, timeout-minutes). Jouer une partie des chaînes, ce serait mesurer"
+2026-12-21T03:45:31.2116677Z   echo "sous une autre CI : rien n'est mesuré."
+2026-12-21T03:45:31.2116686Z   exit 0
+2026-12-21T03:45:31.2116694Z fi
+2026-12-21T03:45:31.2116700Z 
+2026-12-21T03:45:31.2116707Z if [ -n "$chains" ]; then
+2026-12-21T03:45:31.2116719Z   rm -rf "$chain_dir" && mkdir -p "$chain_dir" && : >"$chain_dir/published" &&
+2026-12-21T03:45:31.2116731Z     printf '%s\n' "$chains" >"$chain_dir/list" || {
+2026-12-21T03:45:31.2116751Z     fact "verdict=inapplicable reason=toolchain-unprepared"
+2026-12-21T03:45:31.2116761Z     echo "Pas de répertoire pour recueillir ce que publient les chaînes : rien n'est joué."
+2026-12-21T03:45:31.2116776Z     exit 0
+2026-12-21T03:45:31.2116783Z   }
+2026-12-21T03:45:31.2116791Z   chain_env="$chain_dir/published"
+2026-12-21T03:45:31.2116809Z   fact "chains=$(awk '{ printf "%s%s:%s", (NR > 1 ? "," : ""), $1, $2 }' "$chain_dir/list")"
+2026-12-21T03:45:31.2116830Z 
+2026-12-21T03:45:31.2116836Z   while IFS= read -r chain; do
+2026-12-21T03:45:31.2116845Z     name=$(printf '%s\n' "$chain" | awk '{ print $1 ":" $2 }')
+2026-12-21T03:45:31.2116855Z     echo "===== CHAÎNE : bash scripts/ci/recettes/${chain} ====="
+2026-12-21T03:45:31.2116865Z     : >"$chain_dir/path" && : >"$chain_dir/env" || {
+2026-12-21T03:45:31.2116874Z       fact "verdict=inapplicable reason=toolchain-unprepared"
+2026-12-21T03:45:31.2116888Z       exit 0
+2026-12-21T03:45:31.2116898Z     }
+2026-12-21T03:45:31.2116906Z     run_chain >"$head_out" 2>&1 ; prepared=$?
+2026-12-21T03:45:31.2116916Z     replay
+2026-12-21T03:45:31.2116923Z     if [ "$prepared" -ne 0 ]; then
+2026-12-21T03:45:31.2116932Z       fact "toolchain_exit=${prepared} chain=${name}"
+2026-12-21T03:45:31.2116958Z     fi
+2026-12-21T03:45:31.2116965Z     if [ "$prepared" -eq "$prereq_exit" ]; then
+2026-12-21T03:45:31.2116975Z       prereq_unavailable toolchain
+2026-12-21T03:45:31.2116984Z       echo "C'est la recette de la chaîne ${name} qui l'a signalé, avant le témoin : la suite"
+2026-12-21T03:45:31.2116998Z       echo "n'a pas été jouée."
+2026-12-21T03:45:31.2117007Z       exit 0
+2026-12-21T03:45:31.2117027Z     fi
+2026-12-21T03:45:31.2117034Z     if [ "$prepared" -ne 0 ]; then
+2026-12-21T03:45:31.2117042Z       fact "verdict=inapplicable reason=toolchain-failed chain=${name}"
+2026-12-21T03:45:31.2117053Z       echo "La chaîne ${name} n'a pas pu être posée sur la tête livrée (sa recette sort en"
+2026-12-21T03:45:31.2117067Z       echo "${prepared}, son journal juste au-dessus) : la suite n'est pas jouée, rien n'est"
+2026-12-21T03:45:31.2117079Z       echo "mesuré. Ce fait porte sur la préparation des outils, pas sur la livraison."
+2026-12-21T03:45:31.2117092Z       exit 0
+2026-12-21T03:45:31.2117099Z     fi
+2026-12-21T03:45:31.2117107Z 
+2026-12-21T03:45:31.2117113Z     # Ce qu'elle publie vaut pour les recettes suivantes et pour la suite, aux deux passes.
+2026-12-21T03:45:31.2117126Z     while IFS= read -r l || [ -n "$l" ]; do
+2026-12-21T03:45:31.2117135Z       [ -z "$l" ] || chain_path="$l${chain_path:+:$chain_path}"
+2026-12-21T03:45:31.2117146Z     done <"$chain_dir/path"
+2026-12-21T03:45:31.2117165Z     while IFS= read -r l || [ -n "$l" ]; do
+2026-12-21T03:45:31.2117174Z       [ -n "$l" ] || continue
+2026-12-21T03:45:31.2117182Z       case "${l%%=*}" in
+2026-12-21T03:45:31.2117190Z         "$l" | "" | [0-9]* | *[!A-Za-z0-9_]*)
+2026-12-21T03:45:31.2117198Z           fact "verdict=inapplicable reason=toolchain-unreadable chain=${name} published=env"
+2026-12-21T03:45:31.2117216Z           echo "La chaîne ${name} publie par GITHUB_ENV une ligne que la sonde ne lit pas"
+2026-12-21T03:45:31.2117228Z           echo "(elle ne lit que NOM=valeur) : la suite ne recevrait pas ses outils."
+2026-12-21T03:45:31.2117241Z           exit 0
+2026-12-21T03:45:31.2117249Z           ;;
+2026-12-21T03:45:31.2117257Z       esac
+2026-12-21T03:45:31.2117264Z       printf '%s\n' "$l" >>"$chain_env"
+2026-12-21T03:45:31.2117283Z     done <"$chain_dir/env"
+2026-12-21T03:45:31.2117290Z   done <"$chain_dir/list"
+2026-12-21T03:45:31.2117310Z fi
+2026-12-21T03:45:31.2117316Z 
+2026-12-21T03:45:31.2117322Z # ── 1. TÉMOIN — la suite doit être verte AVANT qu'on touche à quoi que ce soit ──
+2026-12-21T03:45:31.2117336Z echo "===== TÉMOIN : la suite sur la tête livrée ====="
+2026-12-21T03:45:31.2117347Z run_suite >"$head_out" 2>&1 ; witness=$?
+2026-12-21T03:45:31.2117357Z replay
+2026-12-21T03:45:31.2117365Z fact "witness_exit=${witness} env=minimal"
+2026-12-21T03:45:31.2117375Z 
+2026-12-21T03:45:31.2117381Z if [ "$witness" -eq "$prereq_exit" ]; then
+2026-12-21T03:45:31.2117390Z   prereq_unavailable witness
+2026-12-21T03:45:31.2117399Z   exit 0
+2026-12-21T03:45:31.2117407Z fi
+2026-12-21T03:45:31.2117413Z if [ "$witness" -ne 0 ]; then
+2026-12-21T03:45:31.2117422Z   fact "verdict=inapplicable reason=head-suite-red"
+2026-12-21T03:45:31.2117432Z   echo "La suite est rouge sur la tête livrée. Son rouge sur le code de base ne"
+2026-12-21T03:45:31.2117445Z   echo "prouverait rien : on mesurerait une panne, pas une couverture."
+2026-12-21T03:45:31.2117457Z   echo
+2026-12-21T03:45:31.2117466Z   echo "⚠ LIRE CE ROUGE AVEC SA CONDITION : la sonde joue la suite dans un environnement"
+2026-12-21T03:45:31.2117478Z   echo "MINIMAL — aucun secret, aucune variable de l'opérateur, HOME vierge. Une suite qui"
+2026-12-21T03:45:31.2117492Z   echo "a besoin d'un jeton ou d'un cache est rouge ICI sans l'être dans la CI. Ce fait"
+2026-12-21T03:45:31.2117504Z   echo "porte sur la mesurabilité de la suite, PAS sur la livraison."
+2026-12-21T03:45:31.2117516Z   exit 0
+2026-12-21T03:45:31.2117531Z fi
+2026-12-21T03:45:31.2117538Z 
+2026-12-21T03:45:31.2117545Z # ── 2. MESURE — arbre de BASE, puis le harnais rapatrié de la tête ──
+2026-12-21T03:45:31.2117558Z # `checkout base` d'abord : l'arbre devient EXACTEMENT l'état de base, donc un fichier
+2026-12-21T03:45:31.2117571Z # ajouté par la livraison hors du harnais DISPARAÎT. C'est le but — s'il restait, la suite
+2026-12-21T03:45:31.2117585Z # le trouverait et le vert ne voudrait rien dire.
+2026-12-21T03:45:31.2117595Z git checkout -q "$base" || {
+2026-12-21T03:45:31.2117604Z   fact "verdict=inapplicable reason=base-unreachable"
+2026-12-21T03:45:31.2117613Z   exit 0
+2026-12-21T03:45:31.2117621Z }
+2026-12-21T03:45:31.2117627Z git checkout -q "$head" -- $harness || {
+2026-12-21T03:45:31.2117636Z   fact "verdict=inapplicable reason=harness-not-restorable"
+2026-12-21T03:45:31.2117645Z   exit 0
+2026-12-21T03:45:31.2117653Z }
+2026-12-21T03:45:31.2117659Z 
+2026-12-21T03:45:31.2117665Z echo "===== MESURE : code de base + harnais de la tête ====="
+2026-12-21T03:45:31.2117677Z run_suite >"$head_out" 2>&1 ; reverted=$?
+2026-12-21T03:45:31.2117686Z replay
+2026-12-21T03:45:31.2117693Z fact "reverted_exit=${reverted}"
+2026-12-21T03:45:31.2117703Z 
+2026-12-21T03:45:31.2117709Z # Une panne de prérequis à la mesure n'est pas la suite qui s'aperçoit du code retiré.
+2026-12-21T03:45:31.2117722Z if [ "$reverted" -eq "$prereq_exit" ]; then
+2026-12-21T03:45:31.2117731Z   prereq_unavailable measure
+2026-12-21T03:45:31.2117741Z   exit 0
+2026-12-21T03:45:31.2117755Z fi
+2026-12-21T03:45:31.2117761Z if [ "$reverted" -ne 0 ]; then
+2026-12-21T03:45:31.2117769Z   fact "verdict=relevant harness=$(echo $harness | tr ' ' ',')"
+2026-12-21T03:45:31.2117779Z   echo "La suite S'APERÇOIT de l'absence du code livré. Elle le prouve."
+2026-12-21T03:45:31.2117791Z else
+2026-12-21T03:45:31.2117799Z   fact "verdict=blind harness=$(echo $harness | tr ' ' ',')"
+2026-12-21T03:45:31.2117809Z   echo "La suite reste VERTE sans le code livré : elle ne le prouve pas."
+2026-12-21T03:45:31.2117820Z   echo "Ce n'est pas un verdict sur la livraison — c'est un fait sur la suite."
+2026-12-21T03:45:31.2117838Z fi
+2026-12-21T03:45:31.2117844Z 
+2026-12-21T03:45:31.2117851Z # ⚠ TOUJOURS 0, ET C'EST LA PARTIE CONTRE-INTUITIVE.
+2026-12-21T03:45:31.2117861Z #
+2026-12-21T03:45:31.2117867Z # Deux raisons, et la seconde est la vraie. (1) Un run rouge serait indiscernable d'un
+2026-12-21T03:45:31.2117881Z # runner cassé, d'une image sans python, d'un réseau coupé — le fait le plus utile de cette
+2026-12-21T03:45:31.2117895Z # sonde deviendrait le plus ambigu. (2) Sortir en échec quand la suite est aveugle serait
+2026-12-21T03:45:31.2117908Z # DÉCIDER : la sonde rapporte, le juge tranche. Une sonde qui bloque a cessé d'être un
+2026-12-21T03:45:31.2117921Z # gain pour devenir une précondition, et le jour où elle se trompe elle arrête la flotte.
+2026-12-21T03:45:31.2117934Z #
+2026-12-21T03:45:31.2117940Z # ⚠ ET LA PROMESSE PORTE MAINTENANT SUR LE JOB, PAS SEULEMENT SUR CE STEP. Elle ne le
+2026-12-21T03:45:31.2117954Z # faisait pas : la récupération vivait dans un step à part sous `set -e`, donc un `fetch`
+2026-12-21T03:45:31.2117967Z # en échec avortait AVANT ce script, Gitea sautait ce step, et le run rendait rouge sans
+2026-12-21T03:45:31.2117981Z # émettre le moindre fait. Un opérateur lisant ce paragraphe devant un run rouge en
+2026-12-21T03:45:31.2117994Z # déduisait un bug de runner. La récupération est descendue ici, et son échec est
+2026-12-21T03:45:31.2118007Z # maintenant un `verdict=inapplicable` comme les autres.
+2026-12-21T03:45:31.2118026Z #
+2026-12-21T03:45:31.2118037Z # ⚠ SAUF UN CAS, ET IL FAUT LE CONNAÎTRE : `timeout-minutes` TUE LE JOB. Le script
+2026-12-21T03:45:31.2118057Z # n'atteint alors jamais cette ligne, le job rend rouge, et les logs portent le
+2026-12-21T03:45:31.2118073Z # `probe=test-relevance` du début SANS `verdict=`. C'est le seul run rouge légitime de
+2026-12-21T03:45:31.2118086Z # cette sonde, et il se reconnaît à ça — des faits ouverts, pas de verdict. Un rail qui
+2026-12-21T03:45:31.2118099Z # verrait un run rouge sans verdict lit un DÉPASSEMENT DE PLAFOND, pas un runner cassé.
+2026-12-21T03:45:31.2118121Z #
+2026-12-21T03:45:31.2118127Z # Le fait vit dans les lignes `LCARS-PROBE`, que le rail lit dans les logs du JOB — et, dans
+2026-12-21T03:45:31.2118139Z # une copie qui scelle, dans la seule ligne `LCARS-PROBE-SEAL` que le piège de sortie écrit.
+2026-12-21T03:45:31.2118153Z exit 0
+2026-12-21T03:45:31.2118167Z }
+2026-12-21T03:45:31.2118187Z shell: sh -e {0}
+2026-12-21T03:45:31.2118601Z env:
+2026-12-21T03:45:31.2118657Z   FORGE_TOKEN: ***
+2026-12-21T03:45:31.2118688Z   PROBE_HARNESS: 5_App/starbase/tests
+2026-12-21T03:45:31.2118710Z     5_App/fingerprint/tests
+2026-12-21T03:45:31.2118726Z     5_App/starsynth/tests
+2026-12-21T03:45:31.2118740Z   PROBE_BASE: 52467bbf4162e754b9bd1355986a663ebf6f3c30
+2026-12-21T03:45:31.2118757Z   PROBE_HEAD: a040cc96113b9cda872ecc42ad547675cabac89d
+2026-12-21T03:45:31.2118812Z   PROBE_TEST_CMD: command -v cargo >/dev/null && v=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' 5_App/rust-toolchain.toml) && [ "$(cargo -V | cut -d' ' -f2)" = "$v" ] && [ "$(rustc -V | cut -d' ' -f2)" = "$v" ] && command -v cargo-clippy >/dev/null && command -v cargo-fmt >/dev/null || { echo "Prérequis absent : cargo, rustc, clippy et rustfmt (la toolchain de 5_App/rust-toolchain.toml)."; exit 75; }
+2026-12-21T03:45:31.2118859Z     [ -x "${RUST_MSRV_TOOLCHAIN:-}/bin/cargo" ] && rv=$(sed -n 's/^rust-version *= *"\(.*\)"$/\1/p' 5_App/Cargo.toml) && [ -n "$rv" ] && case "$("$RUST_MSRV_TOOLCHAIN/bin/rustc" -V | cut -d' ' -f2)" in "$rv" | "$rv".*) ;; *) false ;; esac || { echo "Prérequis absent : la MSRV (le rust-version de 5_App/Cargo.toml, par RUST_MSRV_TOOLCHAIN)."; exit 75; }
+2026-12-21T03:45:31.2118890Z     cargo fetch --locked --manifest-path 5_App/Cargo.toml || { echo "Prérequis absent : les crates de 5_App/Cargo.lock."; exit 75; }
+2026-12-21T03:45:31.2118905Z     cargo fmt --check --manifest-path 5_App/Cargo.toml
+2026-12-21T03:45:31.2118919Z     env PATH="$RUST_MSRV_TOOLCHAIN/bin:$PATH" cargo check --locked --all-targets --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml --target-dir 5_App/target/msrv
+2026-12-21T03:45:31.2118950Z     env PATH="$RUST_MSRV_TOOLCHAIN/bin:$PATH" cargo check --locked --all-targets --all-features --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml --target-dir 5_App/target/msrv
+2026-12-21T03:45:31.2118964Z     cargo clippy --locked --all-targets --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml -- -D warnings
+2026-12-21T03:45:31.2118975Z     cargo clippy --locked --all-targets --all-features --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml -- -D warnings
+2026-12-21T03:45:31.2118987Z     cargo test --locked --config 5_App/.cargo/config.toml --manifest-path 5_App/Cargo.toml
+2026-12-21T03:45:31.2119005Z ::endgroup::
+2026-12-21T03:45:31.2451357Z LCARS-PROBE probe=test-relevance base=52467bbf4162e754b9bd1355986a663ebf6f3c30 head=a040cc96113b9cda872ecc42ad547675cabac89d seal=791dfe2c0f81c61e6efe1828f8e6a95facd0c945559fa73e274efd9abe1c37b4
+2026-12-21T03:45:31.9122227Z LCARS-PROBE chains=rust.sh:rust,rust.sh:rust-deps
+2026-12-21T03:45:31.9133402Z ===== CHAÎNE : bash scripts/ci/recettes/rust.sh rust 5_App =====
+2026-12-21T03:45:31.9744849Z | outils : Rust 1.100.0 (cargo clippy rust-std rustc rustfmt) en cache, rien de téléchargé : /var/cache/lcars-ci/embedded/starust/rust/1.100.0-x86_64-unknown-linux-gnu-df495c94ad8801c5
+2026-12-21T03:45:31.9745338Z | cargo 1.100.0 (3acc79c0c 2026-11-05)
+2026-12-21T03:45:31.9745373Z | outils : Rust 1.100.0 (rust-toolchain.toml) : /var/cache/lcars-ci/embedded/starust/rust/1.100.0-x86_64-unknown-linux-gnu-df495c94ad8801c5/bin, sur le PATH.
+2026-12-21T03:45:31.9745397Z | outils : Rust 1.85.1 (cargo rust-std rustc) en cache, rien de téléchargé : /var/cache/lcars-ci/embedded/starust/rust/1.85.1-x86_64-unknown-linux-gnu-aca255d02382c929
+2026-12-21T03:45:31.9745448Z | cargo 1.85.1 (d73d2caf9 2024-12-31)
+2026-12-21T03:45:31.9745458Z | outils : MSRV 1.85.1 (rust-version 1.85) : RUST_MSRV_TOOLCHAIN=/var/cache/lcars-ci/embedded/starust/rust/1.85.1-x86_64-unknown-linux-gnu-aca255d02382c929
+2026-12-21T03:45:31.9763654Z ===== CHAÎNE : bash scripts/ci/recettes/rust.sh rust-deps 5_App =====
+2026-12-21T03:45:32.0024157Z | outils : les crates de 5_App/Cargo.lock (cargo 1.100.0 (3acc79c0c 2026-11-05)) en cache, rien de téléchargé : /var/cache/lcars-ci/embedded/starust/cargo-vendor/a95f1394e302f4e9
+2026-12-21T03:45:32.0024472Z | outils : /workspace/embedded/starust/repo/.lcars-probe-home/.cargo/config.toml → /var/cache/lcars-ci/embedded/starust/cargo-vendor/a95f1394e302f4e9/config.toml, CARGO_NET_OFFLINE=true : la suite lit ses crates sans rien télécharger.
+2026-12-21T03:45:32.0024585Z ===== TÉMOIN : la suite sur la tête livrée =====
+2026-12-21T03:45:39.7274073Z |    Compiling autocfg v1.5.1
+2026-12-21T03:45:39.7274330Z |    Compiling metallic v0.3.2
+2026-12-21T03:45:39.7274367Z |     Checking fingerprint v0.1.0 (/workspace/embedded/starust/repo/5_App/fingerprint)
+2026-12-21T03:45:39.7274393Z |    Compiling num-traits v0.2.19
+2026-12-21T03:45:39.7274403Z |     Checking fast_polynomial v0.4.1
+2026-12-21T03:45:39.7274444Z |     Checking starbase v0.1.0 (/workspace/embedded/starust/repo/5_App/starbase)
+2026-12-21T03:45:39.7274462Z |     Checking starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:39.7274472Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.60s
+2026-12-21T03:45:39.7274482Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+2026-12-21T03:45:39.7274491Z |    Compiling autocfg v1.5.1
+2026-12-21T03:45:39.7274498Z |    Compiling metallic v0.3.2
+2026-12-21T03:45:39.7274511Z |     Checking fingerprint v0.1.0 (/workspace/embedded/starust/repo/5_App/fingerprint)
+2026-12-21T03:45:39.7274520Z |    Compiling num-traits v0.2.19
+2026-12-21T03:45:39.7274527Z |     Checking fast_polynomial v0.4.1
+2026-12-21T03:45:39.7274535Z |     Checking starbase v0.1.0 (/workspace/embedded/starust/repo/5_App/starbase)
+2026-12-21T03:45:39.7274544Z |     Checking starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:39.7274551Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.45s
+2026-12-21T03:45:39.7274559Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+2026-12-21T03:45:39.7274567Z |    Compiling num-traits v0.2.19
+2026-12-21T03:45:39.7274575Z |    Compiling fingerprint v0.1.0 (/workspace/embedded/starust/repo/5_App/fingerprint)
+2026-12-21T03:45:39.7274583Z |    Compiling fast_polynomial v0.4.1
+2026-12-21T03:45:39.7274590Z |    Compiling metallic v0.3.2
+2026-12-21T03:45:39.7274597Z |    Compiling starbase v0.1.0 (/workspace/embedded/starust/repo/5_App/starbase)
+2026-12-21T03:45:39.7274605Z |    Compiling starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:39.7274612Z |     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.09s
+2026-12-21T03:45:39.7274632Z |      Running unittests src/lib.rs (5_App/target/debug/build/fingerprint/c19a0827ea624139/out/fingerprint-c19a0827ea624139)
+2026-12-21T03:45:39.7274645Z | 
+2026-12-21T03:45:39.7274660Z | running 0 tests
+2026-12-21T03:45:39.7274668Z | 
+2026-12-21T03:45:39.7274676Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7274687Z | 
+2026-12-21T03:45:39.7274787Z |      Running tests/fingerprint.rs (5_App/target/debug/build/fingerprint/688a886c190a67dd/out/fingerprint-688a886c190a67dd)
+2026-12-21T03:45:39.7274798Z | 
+2026-12-21T03:45:39.7274805Z | running 3 tests
+2026-12-21T03:45:39.7274818Z | test the_fingerprint_of_no_byte_is_the_offset_basis ... ok
+2026-12-21T03:45:39.7274836Z | test the_fingerprint_of_foobar_is_the_published_one_byte_after_byte_or_in_little_endian ... ok
+2026-12-21T03:45:39.7274847Z | test the_fingerprint_of_one_byte_is_one_round_xor_then_product ... ok
+2026-12-21T03:45:39.7274855Z | 
+2026-12-21T03:45:39.7274862Z | test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7274877Z | 
+2026-12-21T03:45:39.7274884Z |      Running unittests src/lib.rs (5_App/target/debug/build/starbase/933e92c794ae0061/out/starbase-933e92c794ae0061)
+2026-12-21T03:45:39.7274912Z | 
+2026-12-21T03:45:39.7274918Z | running 0 tests
+2026-12-21T03:45:39.7274925Z | 
+2026-12-21T03:45:39.7274931Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7274939Z | 
+2026-12-21T03:45:39.7274945Z |      Running tests/base_cpu.rs (5_App/target/debug/build/starbase/9ddaac05f8a25e52/out/base_cpu-9ddaac05f8a25e52)
+2026-12-21T03:45:39.7274955Z | 
+2026-12-21T03:45:39.7274961Z | running 1 test
+2026-12-21T03:45:39.7274969Z | test x86_64_v3_baseline_is_enabled ... ok
+2026-12-21T03:45:39.7274976Z | 
+2026-12-21T03:45:39.7274982Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7274990Z | 
+2026-12-21T03:45:39.7274996Z |      Running tests/errors.rs (5_App/target/debug/build/starbase/499f1e9d635c61f1/out/errors-499f1e9d635c61f1)
+2026-12-21T03:45:39.7275005Z | 
+2026-12-21T03:45:39.7275011Z | running 9 tests
+2026-12-21T03:45:39.7275052Z | test a_composition_out_of_the_domain_is_refused ... ok
+2026-12-21T03:45:39.7275062Z | test a_name_that_is_no_pattern_is_refused_with_the_name ... ok
+2026-12-21T03:45:39.7275096Z | test a_similarity_out_of_its_domain_is_refused_with_the_values_refused ... ok
+2026-12-21T03:45:39.7275105Z | test a_size_of_no_photosite_is_refused_as_empty ... ok
+2026-12-21T03:45:39.7275114Z | test a_size_whose_count_of_photosites_overflows_is_refused_as_too_large ... ok
+2026-12-21T03:45:39.7275123Z | test a_scale_out_of_its_domain_is_refused_by_the_first_property_out ... ok
+2026-12-21T03:45:39.7275131Z | test an_inverse_out_of_the_domain_is_refused ... ok
+2026-12-21T03:45:39.7275139Z | test every_error_says_what_is_refused_word_for_word ... ok
+2026-12-21T03:45:39.7275148Z | test values_that_are_not_their_planes_are_refused ... ok
+2026-12-21T03:45:39.7275157Z | 
+2026-12-21T03:45:39.7275163Z | test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7275208Z | 
+2026-12-21T03:45:39.7275215Z |      Running tests/fixed.rs (5_App/target/debug/build/starbase/4d59dd07b53a4498/out/fixed-4d59dd07b53a4498)
+2026-12-21T03:45:39.7275224Z | 
+2026-12-21T03:45:39.7275230Z | running 4 tests
+2026-12-21T03:45:39.7275237Z | test fixed_point_numbers_are_ordered_as_their_bits ... ok
+2026-12-21T03:45:39.7275246Z | test a_fixed_point_number_gives_back_the_bits_it_stores ... ok
+2026-12-21T03:45:39.7275254Z | test a_raw_value_converts_to_f8_by_a_shift_of_8_bits ... ok
+2026-12-21T03:45:39.7275262Z | test the_conversion_is_exact_up_to_15_fractional_bits ... ok
+2026-12-21T03:45:39.7275270Z | 
+2026-12-21T03:45:39.7275276Z | test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7275283Z | 
+2026-12-21T03:45:39.7275290Z |      Running tests/frame.rs (5_App/target/debug/build/starbase/b04896a4efae0843/out/frame-b04896a4efae0843)
+2026-12-21T03:45:39.7275301Z | 
+2026-12-21T03:45:39.7275307Z | running 1 test
+2026-12-21T03:45:39.7275313Z | test a_point_gives_back_its_coordinates_to_the_bit ... ok
+2026-12-21T03:45:39.7275321Z | 
+2026-12-21T03:45:39.7275327Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7275335Z | 
+2026-12-21T03:45:39.7275440Z |      Running tests/geometry.rs (5_App/target/debug/build/starbase/a6959d599fe11c83/out/geometry-a6959d599fe11c83)
+2026-12-21T03:45:39.7275451Z | 
+2026-12-21T03:45:39.7277145Z | running 6 tests
+2026-12-21T03:45:39.7277245Z | test a_geometry_gives_back_its_size_and_its_layout ... ok
+2026-12-21T03:45:39.7277273Z | test a_size_of_one_photosite_has_one_index_and_its_center_at_the_origin ... ok
+2026-12-21T03:45:39.7277576Z | test a_size_gives_its_counts_its_indices_row_after_row_and_its_center ... ok
+2026-12-21T03:45:39.7277591Z | test the_bound_of_a_size_is_the_overflow_of_its_count_of_photosites ... ok
+2026-12-21T03:45:39.7277605Z | test the_center_of_the_widest_row_is_rounded_and_never_overflows ... ok
+2026-12-21T03:45:39.7277618Z | test the_index_of_the_extreme_sizes_never_overflows ... ok
+2026-12-21T03:45:39.7277631Z | 
+2026-12-21T03:45:39.7277672Z | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7277686Z | 
+2026-12-21T03:45:39.7277699Z |      Running tests/image.rs (5_App/target/debug/build/starbase/d468dce55e0f42c1/out/image-d468dce55e0f42c1)
+2026-12-21T03:45:39.7277713Z | 
+2026-12-21T03:45:39.7277721Z | running 5 tests
+2026-12-21T03:45:39.7277732Z | test an_image_of_the_largest_size_is_accepted ... ok
+2026-12-21T03:45:39.7277744Z | test an_owned_image_gives_back_the_allocation_it_was_given ... ok
+2026-12-21T03:45:39.7277756Z | test a_view_gives_its_planes_as_views_of_one_plane ... ok
+2026-12-21T03:45:39.7280411Z | test an_image_of_one_value_is_accepted ... ok
+2026-12-21T03:45:39.7281048Z | test an_owned_image_gives_its_planes_and_its_view ... ok
+2026-12-21T03:45:39.7281076Z | 
+2026-12-21T03:45:39.7281095Z | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7281114Z | 
+2026-12-21T03:45:39.7281204Z |      Running tests/layout.rs (5_App/target/debug/build/starbase/8dde9d2bc10d4767/out/layout-8dde9d2bc10d4767)
+2026-12-21T03:45:39.7281225Z | 
+2026-12-21T03:45:39.7281297Z | running 5 tests
+2026-12-21T03:45:39.7281312Z | test a_mono_image_has_one_channel_and_a_mosaic_three ... ok
+2026-12-21T03:45:39.7281327Z | test a_mono_layout_gives_the_channel_0_everywhere ... ok
+2026-12-21T03:45:39.7281352Z | test a_pattern_gives_the_channel_its_name_spells_at_every_photosite ... ok
+2026-12-21T03:45:39.7281369Z | test each_pattern_is_read_back_from_its_name ... ok
+2026-12-21T03:45:39.7281383Z | test the_channel_at_the_extreme_indices_is_the_one_of_their_parity ... ok
+2026-12-21T03:45:39.7281398Z | 
+2026-12-21T03:45:39.7281424Z | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7281438Z | 
+2026-12-21T03:45:39.7281459Z |      Running tests/similarity.rs (5_App/target/debug/build/starbase/e2e06adfbe9c0681/out/similarity-e2e06adfbe9c0681)
+2026-12-21T03:45:39.7281475Z | 
+2026-12-21T03:45:39.7281485Z | running 9 tests
+2026-12-21T03:45:39.7281497Z | test a_positive_rotation_turns_x_toward_y ... ok
+2026-12-21T03:45:39.7281510Z | test a_scale_is_any_finite_number_above_0_with_a_finite_inverse ... ok
+2026-12-21T03:45:39.7281524Z | test a_translation_of_zero_is_added_last ... ok
+2026-12-21T03:45:39.7281551Z | test a_similarity_gives_back_its_parameters_to_the_bit ... ok
+2026-12-21T03:45:39.7281566Z | test apply_inverse_and_then_compute_what_the_formula_gives_by_hand ... ok
+2026-12-21T03:45:39.7281581Z | test apply_inverse_and_then_give_the_bits_of_the_similarity_of_the_synthetic_subs ... ok
+2026-12-21T03:45:39.7281595Z | test the_identity_is_the_default_and_sends_a_point_onto_itself ... ok
+2026-12-21T03:45:39.7281608Z | test the_image_of_a_point_out_of_every_domain_is_accepted ... ok
+2026-12-21T03:45:39.7281622Z | test the_inverse_and_the_composition_of_the_extreme_scales_are_accepted ... ok
+2026-12-21T03:45:39.7281743Z | 
+2026-12-21T03:45:39.7281755Z | test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7281782Z | 
+2026-12-21T03:45:39.7281793Z |      Running tests/units.rs (5_App/target/debug/build/starbase/7930fa96a11749cd/out/units-7930fa96a11749cd)
+2026-12-21T03:45:39.7281813Z | 
+2026-12-21T03:45:39.7281823Z | running 7 tests
+2026-12-21T03:45:39.7281834Z | test a_u16_through_each_unit_keeps_its_value ... ok
+2026-12-21T03:45:39.7281846Z | test a_unit_compares_as_its_representation ... ok
+2026-12-21T03:45:39.7281859Z | test an_f32_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:39.7281884Z | test a_unit_takes_the_room_of_its_representation ... ok
+2026-12-21T03:45:39.7281896Z | test an_f64_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:39.7281908Z | test an_f8_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:39.7281921Z | test an_image_of_f8_in_adu_is_built_from_raw_values_without_a_float ... ok
+2026-12-21T03:45:39.7281935Z | 
+2026-12-21T03:45:39.7281945Z | test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7281957Z | 
+2026-12-21T03:45:39.7281968Z |      Running unittests src/lib.rs (5_App/target/debug/build/starsynth/65c24d24e26e2303/out/starsynth-65c24d24e26e2303)
+2026-12-21T03:45:39.7281997Z | 
+2026-12-21T03:45:39.7282007Z | running 0 tests
+2026-12-21T03:45:39.7282017Z | 
+2026-12-21T03:45:39.7282027Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7282040Z | 
+2026-12-21T03:45:39.7282049Z |      Running tests/errors.rs (5_App/target/debug/build/starsynth/fde7b57628cfcf21/out/errors-fde7b57628cfcf21)
+2026-12-21T03:45:39.7282063Z | 
+2026-12-21T03:45:39.7282072Z | running 30 tests
+2026-12-21T03:45:39.7282096Z | test a_level_past_the_largest_float_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282111Z | test a_hot_pixel_out_of_the_image_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282213Z | test a_scene_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:39.7282230Z | test a_signal_longer_than_the_sensor_is_refused ... ok
+2026-12-21T03:45:39.7282243Z | test a_level_past_the_largest_float_is_never_drawn_black ... ok
+2026-12-21T03:45:39.7282255Z | test a_signal_made_noisy_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:39.7282267Z | test a_sensor_whose_components_cannot_be_allocated_is_refused_at_its_construction ... ok
+2026-12-21T03:45:39.7282284Z | test a_gap_that_leaves_no_photosite_that_far_from_the_border_is_refused ... ok
+2026-12-21T03:45:39.7282310Z | test a_signal_of_another_length_than_its_scene_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282325Z | test a_signal_or_a_hot_pixel_that_is_not_a_number_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282387Z | test a_size_a_scene_cannot_allocate_is_refused_at_its_construction ... ok
+2026-12-21T03:45:39.7282404Z | test a_level_that_is_not_a_finite_number_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282418Z | test a_star_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:39.7282432Z | test a_list_of_hot_pixels_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:39.7282446Z | test an_elongated_star_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:39.7282471Z | test an_elongated_star_whose_minor_axis_is_the_longer_is_refused ... ok
+2026-12-21T03:45:39.7282484Z | test bounds_whose_draws_are_not_all_finite_numbers_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282499Z | test an_exposure_or_a_noise_out_of_its_domain_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282512Z | test no_group_asked_for_is_no_group_whatever_the_image ... ok
+2026-12-21T03:45:39.7282524Z | test hot_pixels_of_another_sensor_are_refused_by_the_instrument ... ok
+2026-12-21T03:45:39.7282539Z | test a_vignetting_or_a_dust_out_of_its_domain_is_refused ... ok
+2026-12-21T03:45:39.7282550Z | test the_refusals_of_an_instrument_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:39.7282565Z | test the_errors_of_the_hot_pixels_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:39.7282591Z | test the_edge_cases_of_a_list_of_hot_pixels_are_told_by_its_one_definition ... ok
+2026-12-21T03:45:39.7282604Z | test the_refusals_of_a_star_and_of_a_scene_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:39.7282617Z | test an_offset_or_a_thermal_signal_out_of_its_domain_is_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7282851Z | test groups_packed_against_the_border_are_those_drawn_before_the_refusals ... ok
+2026-12-21T03:45:39.7282869Z | test a_series_of_valid_inputs_is_the_one_drawn_before_the_refusals ... ok
+2026-12-21T03:45:39.7282882Z | test a_group_that_finds_no_room_is_refused_after_exactly_a_million_attempts ... ok
+2026-12-21T03:45:39.7283025Z | test groups_that_do_not_fit_are_refused_with_the_groups_placed ... ok
+2026-12-21T03:45:39.7283040Z | 
+2026-12-21T03:45:39.7283050Z | test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+2026-12-21T03:45:39.7283064Z | 
+2026-12-21T03:45:39.7283075Z |      Running tests/field.rs (5_App/target/debug/build/starsynth/52f83ceaa7ce2379/out/field-52f83ceaa7ce2379)
+2026-12-21T03:45:39.7283103Z | 
+2026-12-21T03:45:39.7283113Z | running 1 test
+2026-12-21T03:45:39.7283124Z | test each_decision_of_the_rule_of_the_field_is_exact_past_its_bound ... ok
+2026-12-21T03:45:39.7283138Z | 
+2026-12-21T03:45:39.7283147Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+2026-12-21T03:45:39.7283158Z | 
+2026-12-21T03:45:39.7283167Z |      Running tests/instrument.rs (5_App/target/debug/build/starsynth/3233f489da960fd5/out/instrument-3233f489da960fd5)
+2026-12-21T03:45:39.7283182Z | 
+2026-12-21T03:45:39.7283204Z | running 22 tests
+2026-12-21T03:45:39.7283215Z | test a_frame_is_its_offset_its_thermal_signal_and_its_response_times_its_signal_rounded ... ok
+2026-12-21T03:45:39.7283231Z | test a_neutral_instrument_and_the_scene_refuse_an_infinite_signal_alike ... ok
+2026-12-21T03:45:39.7283246Z | test a_level_and_a_frame_at_their_edges ... ok
+2026-12-21T03:45:39.7283270Z | test a_response_at_a_photosite_at_its_edges ... ok
+2026-12-21T03:45:39.7283282Z | test a_sensor_without_a_photosite_and_a_signal_of_another_length_are_refused ... ok
+2026-12-21T03:45:39.7283296Z | test a_vignetting_and_a_dust_at_their_edges ... ok
+2026-12-21T03:45:39.7283308Z | test a_response_set_at_a_photosite_is_its_value_whatever_the_vignetting_and_the_dust ... ok
+2026-12-21T03:45:39.7283343Z | test an_offset_of_a_large_level_and_a_large_spread_is_set ... ok
+2026-12-21T03:45:39.7283358Z | test an_offset_and_a_thermal_signal_at_their_edges ... ok
+2026-12-21T03:45:39.7283371Z | test an_instrument_and_its_hot_pixels_at_their_edges ... ok
+2026-12-21T03:45:39.7283384Z | test each_component_is_where_its_documentation_puts_it ... ok
+2026-12-21T03:45:39.7283397Z | test the_excess_of_a_hot_pixel_is_not_multiplied_by_the_response ... ok
+2026-12-21T03:45:39.7283409Z | test a_neutral_instrument_frames_a_signal_to_the_bits_of_the_scene ... ok
+2026-12-21T03:45:39.7283513Z | test the_excess_of_a_hot_pixel_is_the_same_at_every_exposure ... ok
+2026-12-21T03:45:39.7283542Z | test the_dust_falls_as_a_gaussian_of_its_sigma ... ok
+2026-12-21T03:45:39.7283555Z | test the_offset_of_the_columns_spreads_either_side_of_its_level ... ok
+2026-12-21T03:45:39.7283570Z | test the_vignetting_falls_with_the_square_of_the_distance_to_its_center ... ok
+2026-12-21T03:45:39.7283583Z | test the_thermal_signal_spreads_either_side_of_its_rate ... ok
+2026-12-21T03:45:39.7283598Z | test the_frames_of_a_complete_instrument_are_pinned_to_the_bit ... ok
+2026-12-21T03:45:39.7283612Z | test no_hot_pixel_is_the_default_and_a_list_replaces_the_one_held ... ok
+2026-12-21T03:45:39.7283626Z | test the_scene_the_series_and_a_neutral_instrument_add_a_hot_pixel_the_same_way ... ok
+2026-12-21T03:45:39.7283639Z | test a_dark_and_a_light_of_one_instrument_carry_the_same_hot_pixels ... ok
+2026-12-21T03:45:39.7283664Z | 
+2026-12-21T03:45:39.7283674Z | test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+2026-12-21T03:45:39.7283686Z | 
+2026-12-21T03:45:39.7284450Z |      Running tests/lib.rs (5_App/target/debug/build/starsynth/63ff414be587c15b/out/lib-63ff414be587c15b)
+2026-12-21T03:45:39.7284509Z | 
+2026-12-21T03:45:39.7284527Z | running 31 tests
+2026-12-21T03:45:39.7284541Z | test a_bayer_sensor_of_an_odd_width_gives_each_photosite_the_sky_of_its_channel ... ok
+2026-12-21T03:45:39.7285173Z | test a_round_star_whose_squares_leave_the_floats_is_drawn_as_its_elongated_twin ... ok
+2026-12-21T03:45:39.7285215Z | test a_draw_between_two_bounds_is_a_finite_number_between_them_or_refused ... ok
+2026-12-21T03:45:39.7285236Z | test a_round_star_too_narrow_or_too_wide_and_far_for_the_floats_is_drawn_by_its_limit ... ok
+2026-12-21T03:45:39.7285256Z | test a_scene_and_its_stars_read_back_what_they_were_built_with ... ok
+2026-12-21T03:45:39.7287894Z | test a_round_star_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:39.7287926Z | test a_scene_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:39.7287948Z | test a_scene_gives_each_photosite_the_sky_of_its_channel_by_its_row_then_its_column ... ok
+2026-12-21T03:45:39.7287964Z | test a_signal_of_no_star_or_of_one_star ... ok
+2026-12-21T03:45:39.7287979Z | test a_star_narrower_than_the_floats_lights_its_own_photosite_and_no_other ... ok
+2026-12-21T03:45:39.7287992Z | test a_star_is_drawn_within_its_window_of_ceil_five_sigma_plus_one_photosites ... ok
+2026-12-21T03:45:39.7288004Z | test a_wide_star_far_to_the_left_lights_the_sensor_as_its_twin_far_to_the_right ... ok
+2026-12-21T03:45:39.7288034Z | test an_elongated_star_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:39.7288051Z | test a_sub_rounds_each_level_to_the_nearest_a_half_away_from_zero_and_clips_it_to_a_u16 ... ok
+2026-12-21T03:45:39.7288065Z | test an_elongated_star_is_its_gaussian_out_to_its_far_wing ... ok
+2026-12-21T03:45:39.7288078Z | test an_elongated_star_has_the_fwhm_and_the_ellipticity_of_its_axes ... ok
+2026-12-21T03:45:39.7288090Z | test below_draws_in_a_range_that_cannot_be_empty_as_it_drew_before ... ok
+2026-12-21T03:45:39.7288106Z | test an_elongated_star_thinner_than_the_floats_is_drawn_by_its_limit ... ok
+2026-12-21T03:45:39.7288118Z | test below_draws_each_value_by_its_share_of_the_uniform_draws_a_power_of_two_one_fewer_at_most ... ok
+2026-12-21T03:45:39.7288132Z | test past_two_to_the_fifty_third_below_skips_values_and_under_it_draws_odd_ones ... ok
+2026-12-21T03:45:39.7288145Z | test the_angle_of_an_elongated_star_turns_its_major_axis_from_x_toward_y ... ok
+2026-12-21T03:45:39.7288158Z | test the_generator_takes_every_seed_and_draws_within_its_ranges ... ok
+2026-12-21T03:45:39.7288171Z | test an_elongated_star_far_out_or_of_a_huge_fwhm_draws_without_a_panic_in_a_bounded_time ... ok
+2026-12-21T03:45:39.7288194Z | test the_scene_and_the_series_add_a_hot_pixel_the_same_way ... ok
+2026-12-21T03:45:39.7288206Z | test the_fwhm_and_the_ellipticity_of_extreme_axes_are_those_of_the_axes ... ok
+2026-12-21T03:45:39.7288219Z | test the_stars_of_a_signal_are_summed_in_the_order_of_the_list ... ok
+2026-12-21T03:45:39.7288229Z | test a_normal_draw_is_the_one_of_box_and_muller_from_two_uniform_draws ... ok
+2026-12-21T03:45:39.7288240Z | test the_million_attempts_are_for_each_group_not_for_all_of_them ... ok
+2026-12-21T03:45:39.7288252Z | test groups_of_hot_pixels_at_the_edges_of_their_domain ... ok
+2026-12-21T03:45:39.7288264Z | test a_noisy_uniform_plane_has_the_mean_of_its_level_and_the_variance_of_its_noise ... ok
+2026-12-21T03:45:39.7288279Z | test the_quantiles_of_a_million_normal_draws_are_those_of_a_standard_normal ... ok
+2026-12-21T03:45:39.7288293Z | 
+2026-12-21T03:45:39.7288302Z | test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+2026-12-21T03:45:39.7288316Z | 
+2026-12-21T03:45:39.7288329Z |      Running tests/series.rs (5_App/target/debug/build/starsynth/56545b80dbbaedd0/out/series-56545b80dbbaedd0)
+2026-12-21T03:45:39.7288349Z | 
+2026-12-21T03:45:39.7288365Z | running 25 tests
+2026-12-21T03:45:39.7288374Z | test a_hot_pixel_under_a_star_is_added_after_it_in_a_series_as_in_a_sub ... ok
+2026-12-21T03:45:39.7288387Z | test a_series_at_the_edges_of_its_inputs ... ok
+2026-12-21T03:45:39.7288398Z | test a_frame_gives_its_photosites_out_as_it_shows_them ... ok
+2026-12-21T03:45:39.7288410Z | test a_sky_and_stars_whose_levels_could_pass_the_largest_float_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7288430Z | test a_series_without_a_star_is_the_sky_and_its_hot_pixels ... ok
+2026-12-21T03:45:39.7288445Z | test a_sub_whose_side_meets_the_center_of_the_sensor_is_not_refused ... ok
+2026-12-21T03:45:39.7288458Z | test a_star_a_pose_sends_past_the_largest_float_is_out_of_the_sub ... ok
+2026-12-21T03:45:39.7288473Z | test bounds_are_refused_for_overflow_exactly_past_their_documented_bound ... ok
+2026-12-21T03:45:39.7288488Z | test bounds_of_poses_at_the_edges_of_their_domain ... ok
+2026-12-21T03:45:39.7288497Z | test bounds_of_a_translation_below_0_along_y_are_refused ... ok
+2026-12-21T03:45:39.7288508Z | test bounds_that_are_not_ones_are_refused_with_the_values_refused ... ok
+2026-12-21T03:45:39.7288522Z | test each_axis_of_the_field_refuses_where_it_alone_separates_a_sub ... ok
+2026-12-21T03:45:39.7288535Z | test a_series_tells_how_many_subs_are_left ... ok
+2026-12-21T03:45:39.7288547Z | test inputs_a_series_cannot_draw_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7288561Z | test bounds_whose_poses_could_pass_the_largest_float_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7288573Z | test the_bounds_at_the_edge_of_the_field_are_refused_from_the_shift_where_a_sub_touches_it ... ok
+2026-12-21T03:45:39.7288585Z | test the_errors_of_a_series_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:39.7288596Z | test stars_far_out_of_the_field_or_of_a_huge_fwhm_are_drawn_without_a_panic ... ok
+2026-12-21T03:45:39.7288609Z | test a_similarity_composes_with_its_inverse_into_the_identity ... ok
+2026-12-21T03:45:39.7288620Z | test the_gap_along_a_side_of_the_sub_is_judged_at_its_peak_within_the_rotations ... ok
+2026-12-21T03:45:39.7288632Z | test a_positive_rotation_of_a_truth_turns_x_toward_y ... ok
+2026-12-21T03:45:39.7288642Z | test the_same_generator_draws_the_same_series_to_the_bit ... ok
+2026-12-21T03:45:39.7288653Z | test the_hot_pixels_stay_on_their_photosites_whatever_the_pose ... ok
+2026-12-21T03:45:39.7288664Z | test each_sub_sees_the_sky_through_its_truth_the_first_photosite_centered_at_the_origin ... ok
+2026-12-21T03:45:39.7288676Z | test the_bounds_refused_for_the_field_are_those_under_which_a_sub_could_leave_it ... ok
+2026-12-21T03:45:39.7288689Z | 
+2026-12-21T03:45:39.7288701Z | test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+2026-12-21T03:45:39.7288714Z | 
+2026-12-21T03:45:39.7288724Z |      Running tests/session.rs (5_App/target/debug/build/starsynth/5cb59efe8d06cc42/out/session-5cb59efe8d06cc42)
+2026-12-21T03:45:39.7288740Z | 
+2026-12-21T03:45:39.7288747Z | running 34 tests
+2026-12-21T03:45:39.7288756Z | test a_composition_moves_the_sky_by_the_sum_of_its_translations_turned_by_its_first_motion ... ok
+2026-12-21T03:45:39.7288768Z | test a_flat_of_the_instrument_keeps_offset_plus_level_times_response_at_a_forced_photosite ... ok
+2026-12-21T03:45:39.7288781Z | test a_sharpness_widens_a_star_by_its_factor_and_divides_its_peak_by_its_square ... ok
+2026-12-21T03:45:39.7288793Z | test a_forced_level_is_the_dark_of_each_light_plus_that_level_whatever_the_scene ... ok
+2026-12-21T03:45:39.7288805Z | test a_place_that_shares_no_area_with_the_sensor_is_refused ... ok
+2026-12-21T03:45:39.7288816Z | test a_session_refuses_a_star_of_a_sub_before_a_place_of_the_next ... ok
+2026-12-21T03:45:39.7288831Z | test each_axis_of_the_field_judges_alone_a_turned_place_by_half_a_photosite_at_scales_1_and_2 ... ok
+2026-12-21T03:45:39.7288845Z | test each_trajectory_is_its_formula_with_jumps_on_a_pose_that_turns_and_scales ... ok
+2026-12-21T03:45:39.7288856Z | test knocks_move_the_sky_by_their_amplitude_in_a_drawn_direction_every_n_subs_and_hold ... ok
+2026-12-21T03:45:39.7288873Z | test finding_1_a_centered_place_whose_image_covers_the_sensor_is_drawn_up_to_a_scale_of_1e300 ... ok
+2026-12-21T03:45:39.7288886Z | test each_built_trajectory_is_its_formula_at_the_instant_of_each_place ... ok
+2026-12-21T03:45:39.7288898Z | test the_edges_of_a_place_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7288910Z | test finding_3_a_built_state_has_the_exposure_of_its_schedule ... ok
+2026-12-21T03:45:39.7288921Z | test a_light_minus_a_dark_of_its_exposure_is_the_response_times_the_sky ... ok
+2026-12-21T03:45:39.7288934Z | test a_scattering_moves_each_sub_after_the_first_by_its_amplitude_in_a_drawn_direction ... ok
+2026-12-21T03:45:39.7288946Z | test finding_1_a_drawn_trajectory_whose_poses_a_series_draws_is_drawn_by_a_session ... ok
+2026-12-21T03:45:39.7288959Z | test the_edges_of_a_scattering_knocks_and_a_composition_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7288970Z | test the_errors_of_a_session_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:39.7288982Z | test the_edges_of_a_schedule_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7288994Z | test the_edges_of_a_trajectory_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7289005Z | test the_edges_of_the_state_of_a_sub_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7289015Z | test the_edges_of_the_states_of_a_trajectory_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7289026Z | test the_edges_of_a_session_are_refused_before_any_draw ... ok
+2026-12-21T03:45:39.7289036Z | test the_edges_of_forced_levels_are_refused_or_accepted ... ok
+2026-12-21T03:45:39.7289052Z | test the_light_of_the_places_of_a_sub_is_shared_by_their_durations ... ok
+2026-12-21T03:45:39.7289066Z | test the_transparency_scales_the_stars_and_not_the_background_which_moves_by_channel ... ok
+2026-12-21T03:45:39.7289080Z | test the_states_of_any_bounds_are_built_and_the_session_refuses_exactly_the_places_off_the_field ... ok
+2026-12-21T03:45:39.7289103Z | test a_still_session_without_noise_is_the_same_image_in_every_sub ... ok
+2026-12-21T03:45:39.7289114Z | test a_neutral_state_draws_the_sub_of_a_series_under_its_pose_to_the_bit ... ok
+2026-12-21T03:45:39.7289126Z | test the_sum_of_a_star_is_its_analytic_flux_at_one_place_in_a_double_exposure_and_under_a_sharpness ... ok
+2026-12-21T03:45:39.7289140Z | test the_same_generators_draw_the_same_scattered_knocked_session_through_dead_photosites_to_the_bit ... ok
+2026-12-21T03:45:39.7289152Z | test the_hot_pixels_and_the_components_of_an_instrument_stay_on_their_photosites ... ok
+2026-12-21T03:45:39.7289165Z | test the_same_generators_draw_the_same_session_to_the_bit ... ok
+2026-12-21T03:45:39.7289178Z | test the_states_of_a_trajectory_are_the_same_over_another_sky_and_are_the_truths_of_a_session ... ok
+2026-12-21T03:45:39.7289192Z | 
+2026-12-21T03:45:39.7289199Z | test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+2026-12-21T03:45:39.7289214Z | 
+2026-12-21T03:45:39.7289226Z |    Doc-tests fingerprint
+2026-12-21T03:45:39.7289235Z | 
+2026-12-21T03:45:39.7289242Z | running 0 tests
+2026-12-21T03:45:39.7289250Z | 
+2026-12-21T03:45:39.7289258Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7289268Z | 
+2026-12-21T03:45:39.7289275Z |    Doc-tests starbase
+2026-12-21T03:45:39.7289284Z | 
+2026-12-21T03:45:39.7289292Z | running 2 tests
+2026-12-21T03:45:39.7289301Z | test starbase/src/fixed.rs - fixed::Fixed (line 9) ... ok
+2026-12-21T03:45:39.7289313Z | test starbase/src/image.rs - image::Image (line 14) ... ok
+2026-12-21T03:45:39.7289323Z | 
+2026-12-21T03:45:39.7289331Z | test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7289340Z | 
+2026-12-21T03:45:39.7289346Z | 
+2026-12-21T03:45:39.7289353Z | running 5 tests
+2026-12-21T03:45:39.7289361Z | test starbase/src/fixed.rs - fixed::Fixed (line 27) - compile fail ... ok
+2026-12-21T03:45:39.7289372Z | test starbase/src/image.rs - image::Image (line 25) - compile fail ... ok
+2026-12-21T03:45:39.7289381Z | test starbase/src/fixed.rs - fixed::Fixed<FRACTION>::from_u16 (line 53) - compile fail ... ok
+2026-12-21T03:45:39.7289404Z | test starbase/src/image.rs - image::Image (line 36) - compile fail ... ok
+2026-12-21T03:45:39.7289415Z | test starbase/src/fixed.rs - fixed::Fixed (line 20) - compile fail ... ok
+2026-12-21T03:45:39.7289425Z | 
+2026-12-21T03:45:39.7289434Z | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+2026-12-21T03:45:39.7289446Z | 
+2026-12-21T03:45:39.7289453Z | all doctests ran in 0.17s; merged doctests compilation took 0.13s
+2026-12-21T03:45:39.7289466Z |    Doc-tests starsynth
+2026-12-21T03:45:39.7289473Z | 
+2026-12-21T03:45:39.7289480Z | running 0 tests
+2026-12-21T03:45:39.7289488Z | 
+2026-12-21T03:45:39.7289735Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:39.7289760Z | 
+2026-12-21T03:45:39.7289801Z LCARS-PROBE witness_exit=0 env=minimal
+2026-12-21T03:45:39.7441691Z ===== MESURE : code de base + harnais de la tête =====
+2026-12-21T03:45:43.9300602Z |     Checking starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:43.9300866Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.45s
+2026-12-21T03:45:43.9300890Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+2026-12-21T03:45:43.9300903Z |     Checking starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:43.9300914Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+2026-12-21T03:45:43.9300921Z |     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+2026-12-21T03:45:43.9300929Z |    Compiling starsynth v0.1.0 (/workspace/embedded/starust/repo/5_App/starsynth)
+2026-12-21T03:45:43.9300938Z |     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.05s
+2026-12-21T03:45:43.9300948Z |      Running unittests src/lib.rs (5_App/target/debug/build/fingerprint/c19a0827ea624139/out/fingerprint-c19a0827ea624139)
+2026-12-21T03:45:43.9300965Z | 
+2026-12-21T03:45:43.9300979Z | running 0 tests
+2026-12-21T03:45:43.9300988Z | 
+2026-12-21T03:45:43.9300995Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301006Z | 
+2026-12-21T03:45:43.9301013Z |      Running tests/fingerprint.rs (5_App/target/debug/build/fingerprint/688a886c190a67dd/out/fingerprint-688a886c190a67dd)
+2026-12-21T03:45:43.9301023Z | 
+2026-12-21T03:45:43.9301030Z | running 3 tests
+2026-12-21T03:45:43.9301045Z | test the_fingerprint_of_foobar_is_the_published_one_byte_after_byte_or_in_little_endian ... ok
+2026-12-21T03:45:43.9301064Z | test the_fingerprint_of_no_byte_is_the_offset_basis ... ok
+2026-12-21T03:45:43.9301074Z | test the_fingerprint_of_one_byte_is_one_round_xor_then_product ... ok
+2026-12-21T03:45:43.9301082Z | 
+2026-12-21T03:45:43.9301090Z | test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301194Z | 
+2026-12-21T03:45:43.9301203Z |      Running unittests src/lib.rs (5_App/target/debug/build/starbase/933e92c794ae0061/out/starbase-933e92c794ae0061)
+2026-12-21T03:45:43.9301217Z | 
+2026-12-21T03:45:43.9301224Z | running 0 tests
+2026-12-21T03:45:43.9301232Z | 
+2026-12-21T03:45:43.9301239Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301261Z | 
+2026-12-21T03:45:43.9301277Z |      Running tests/base_cpu.rs (5_App/target/debug/build/starbase/9ddaac05f8a25e52/out/base_cpu-9ddaac05f8a25e52)
+2026-12-21T03:45:43.9301298Z | 
+2026-12-21T03:45:43.9301316Z | running 1 test
+2026-12-21T03:45:43.9301339Z | test x86_64_v3_baseline_is_enabled ... ok
+2026-12-21T03:45:43.9301350Z | 
+2026-12-21T03:45:43.9301356Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301364Z | 
+2026-12-21T03:45:43.9301372Z |      Running tests/errors.rs (5_App/target/debug/build/starbase/499f1e9d635c61f1/out/errors-499f1e9d635c61f1)
+2026-12-21T03:45:43.9301382Z | 
+2026-12-21T03:45:43.9301389Z | running 9 tests
+2026-12-21T03:45:43.9301396Z | test a_composition_out_of_the_domain_is_refused ... ok
+2026-12-21T03:45:43.9301406Z | test a_name_that_is_no_pattern_is_refused_with_the_name ... ok
+2026-12-21T03:45:43.9301425Z | test a_scale_out_of_its_domain_is_refused_by_the_first_property_out ... ok
+2026-12-21T03:45:43.9301435Z | test a_size_whose_count_of_photosites_overflows_is_refused_as_too_large ... ok
+2026-12-21T03:45:43.9301446Z | test an_inverse_out_of_the_domain_is_refused ... ok
+2026-12-21T03:45:43.9301487Z | test every_error_says_what_is_refused_word_for_word ... ok
+2026-12-21T03:45:43.9301498Z | test a_size_of_no_photosite_is_refused_as_empty ... ok
+2026-12-21T03:45:43.9301507Z | test values_that_are_not_their_planes_are_refused ... ok
+2026-12-21T03:45:43.9301517Z | test a_similarity_out_of_its_domain_is_refused_with_the_values_refused ... ok
+2026-12-21T03:45:43.9301527Z | 
+2026-12-21T03:45:43.9301572Z | test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301581Z | 
+2026-12-21T03:45:43.9301589Z |      Running tests/fixed.rs (5_App/target/debug/build/starbase/4d59dd07b53a4498/out/fixed-4d59dd07b53a4498)
+2026-12-21T03:45:43.9301599Z | 
+2026-12-21T03:45:43.9301606Z | running 4 tests
+2026-12-21T03:45:43.9301614Z | test a_raw_value_converts_to_f8_by_a_shift_of_8_bits ... ok
+2026-12-21T03:45:43.9301624Z | test a_fixed_point_number_gives_back_the_bits_it_stores ... ok
+2026-12-21T03:45:43.9301633Z | test the_conversion_is_exact_up_to_15_fractional_bits ... ok
+2026-12-21T03:45:43.9301643Z | test fixed_point_numbers_are_ordered_as_their_bits ... ok
+2026-12-21T03:45:43.9301652Z | 
+2026-12-21T03:45:43.9301659Z | test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301667Z | 
+2026-12-21T03:45:43.9301674Z |      Running tests/frame.rs (5_App/target/debug/build/starbase/b04896a4efae0843/out/frame-b04896a4efae0843)
+2026-12-21T03:45:43.9301686Z | 
+2026-12-21T03:45:43.9301693Z | running 1 test
+2026-12-21T03:45:43.9301701Z | test a_point_gives_back_its_coordinates_to_the_bit ... ok
+2026-12-21T03:45:43.9301710Z | 
+2026-12-21T03:45:43.9301719Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301727Z | 
+2026-12-21T03:45:43.9301734Z |      Running tests/geometry.rs (5_App/target/debug/build/starbase/a6959d599fe11c83/out/geometry-a6959d599fe11c83)
+2026-12-21T03:45:43.9301745Z | 
+2026-12-21T03:45:43.9301752Z | running 6 tests
+2026-12-21T03:45:43.9301777Z | test a_geometry_gives_back_its_size_and_its_layout ... ok
+2026-12-21T03:45:43.9301793Z | test a_size_gives_its_counts_its_indices_row_after_row_and_its_center ... ok
+2026-12-21T03:45:43.9301803Z | test the_center_of_the_widest_row_is_rounded_and_never_overflows ... ok
+2026-12-21T03:45:43.9301813Z | test a_size_of_one_photosite_has_one_index_and_its_center_at_the_origin ... ok
+2026-12-21T03:45:43.9301823Z | test the_bound_of_a_size_is_the_overflow_of_its_count_of_photosites ... ok
+2026-12-21T03:45:43.9301870Z | test the_index_of_the_extreme_sizes_never_overflows ... ok
+2026-12-21T03:45:43.9301890Z | 
+2026-12-21T03:45:43.9301898Z | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9301906Z | 
+2026-12-21T03:45:43.9301933Z |      Running tests/image.rs (5_App/target/debug/build/starbase/d468dce55e0f42c1/out/image-d468dce55e0f42c1)
+2026-12-21T03:45:43.9301945Z | 
+2026-12-21T03:45:43.9301953Z | running 5 tests
+2026-12-21T03:45:43.9301960Z | test a_view_gives_its_planes_as_views_of_one_plane ... ok
+2026-12-21T03:45:43.9301971Z | test an_image_of_one_value_is_accepted ... ok
+2026-12-21T03:45:43.9301981Z | test an_owned_image_gives_back_the_allocation_it_was_given ... ok
+2026-12-21T03:45:43.9301992Z | test an_owned_image_gives_its_planes_and_its_view ... ok
+2026-12-21T03:45:43.9302001Z | test an_image_of_the_largest_size_is_accepted ... ok
+2026-12-21T03:45:43.9302010Z | 
+2026-12-21T03:45:43.9302017Z | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9302025Z | 
+2026-12-21T03:45:43.9302032Z |      Running tests/layout.rs (5_App/target/debug/build/starbase/8dde9d2bc10d4767/out/layout-8dde9d2bc10d4767)
+2026-12-21T03:45:43.9302042Z | 
+2026-12-21T03:45:43.9302048Z | running 5 tests
+2026-12-21T03:45:43.9302055Z | test a_mono_image_has_one_channel_and_a_mosaic_three ... ok
+2026-12-21T03:45:43.9302065Z | test each_pattern_is_read_back_from_its_name ... ok
+2026-12-21T03:45:43.9302075Z | test a_mono_layout_gives_the_channel_0_everywhere ... ok
+2026-12-21T03:45:43.9302084Z | test a_pattern_gives_the_channel_its_name_spells_at_every_photosite ... ok
+2026-12-21T03:45:43.9302095Z | test the_channel_at_the_extreme_indices_is_the_one_of_their_parity ... ok
+2026-12-21T03:45:43.9302105Z | 
+2026-12-21T03:45:43.9302112Z | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9302120Z | 
+2026-12-21T03:45:43.9302134Z |      Running tests/similarity.rs (5_App/target/debug/build/starbase/e2e06adfbe9c0681/out/similarity-e2e06adfbe9c0681)
+2026-12-21T03:45:43.9302174Z | 
+2026-12-21T03:45:43.9302181Z | running 9 tests
+2026-12-21T03:45:43.9302188Z | test a_positive_rotation_turns_x_toward_y ... ok
+2026-12-21T03:45:43.9302225Z | test apply_inverse_and_then_compute_what_the_formula_gives_by_hand ... ok
+2026-12-21T03:45:43.9302235Z | test a_similarity_gives_back_its_parameters_to_the_bit ... ok
+2026-12-21T03:45:43.9302244Z | test apply_inverse_and_then_give_the_bits_of_the_similarity_of_the_synthetic_subs ... ok
+2026-12-21T03:45:43.9302254Z | test the_identity_is_the_default_and_sends_a_point_onto_itself ... ok
+2026-12-21T03:45:43.9302264Z | test the_image_of_a_point_out_of_every_domain_is_accepted ... ok
+2026-12-21T03:45:43.9302273Z | test a_translation_of_zero_is_added_last ... ok
+2026-12-21T03:45:43.9302281Z | test a_scale_is_any_finite_number_above_0_with_a_finite_inverse ... ok
+2026-12-21T03:45:43.9302290Z | test the_inverse_and_the_composition_of_the_extreme_scales_are_accepted ... ok
+2026-12-21T03:45:43.9302299Z | 
+2026-12-21T03:45:43.9302306Z | test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9302313Z | 
+2026-12-21T03:45:43.9302319Z |      Running tests/units.rs (5_App/target/debug/build/starbase/7930fa96a11749cd/out/units-7930fa96a11749cd)
+2026-12-21T03:45:43.9302330Z | 
+2026-12-21T03:45:43.9302335Z | running 7 tests
+2026-12-21T03:45:43.9302342Z | test a_u16_through_each_unit_keeps_its_value ... ok
+2026-12-21T03:45:43.9302350Z | test a_unit_compares_as_its_representation ... ok
+2026-12-21T03:45:43.9302358Z | test an_f32_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:43.9302366Z | test a_unit_takes_the_room_of_its_representation ... ok
+2026-12-21T03:45:43.9302374Z | test an_f64_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:43.9302380Z | test an_f8_through_each_unit_keeps_its_bits ... ok
+2026-12-21T03:45:43.9302414Z | test an_image_of_f8_in_adu_is_built_from_raw_values_without_a_float ... ok
+2026-12-21T03:45:43.9302423Z | 
+2026-12-21T03:45:43.9302430Z | test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9302438Z | 
+2026-12-21T03:45:43.9302475Z |      Running unittests src/lib.rs (5_App/target/debug/build/starsynth/65c24d24e26e2303/out/starsynth-65c24d24e26e2303)
+2026-12-21T03:45:43.9302486Z | 
+2026-12-21T03:45:43.9302492Z | running 0 tests
+2026-12-21T03:45:43.9302498Z | 
+2026-12-21T03:45:43.9302504Z | test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9302512Z | 
+2026-12-21T03:45:43.9302518Z |      Running tests/errors.rs (5_App/target/debug/build/starsynth/fde7b57628cfcf21/out/errors-fde7b57628cfcf21)
+2026-12-21T03:45:43.9302528Z | 
+2026-12-21T03:45:43.9302534Z | running 30 tests
+2026-12-21T03:45:43.9302541Z | test a_gap_that_leaves_no_photosite_that_far_from_the_border_is_refused ... ok
+2026-12-21T03:45:43.9302550Z | test a_hot_pixel_out_of_the_image_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302559Z | test a_level_past_the_largest_float_is_never_drawn_black ... ok
+2026-12-21T03:45:43.9302568Z | test a_list_of_hot_pixels_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:43.9302577Z | test a_level_that_is_not_a_finite_number_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302586Z | test a_level_past_the_largest_float_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302593Z | test a_scene_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:43.9302615Z | test a_sensor_whose_components_cannot_be_allocated_is_refused_at_its_construction ... ok
+2026-12-21T03:45:43.9302654Z | test a_signal_longer_than_the_sensor_is_refused ... ok
+2026-12-21T03:45:43.9302663Z | test a_signal_made_noisy_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:43.9302671Z | test a_size_a_scene_cannot_allocate_is_refused_at_its_construction ... ok
+2026-12-21T03:45:43.9302680Z | test a_signal_or_a_hot_pixel_that_is_not_a_number_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302688Z | test a_star_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:43.9302701Z | test an_elongated_star_whose_minor_axis_is_the_longer_is_refused ... ok
+2026-12-21T03:45:43.9302710Z | test a_vignetting_or_a_dust_out_of_its_domain_is_refused ... ok
+2026-12-21T03:45:43.9302718Z | test an_elongated_star_out_of_its_domain_is_refused_by_its_constructor_with_the_value_refused ... ok
+2026-12-21T03:45:43.9302738Z | test an_exposure_or_a_noise_out_of_its_domain_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302746Z | test bounds_whose_draws_are_not_all_finite_numbers_are_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302793Z | test a_signal_of_another_length_than_its_scene_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302803Z | test an_offset_or_a_thermal_signal_out_of_its_domain_is_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9302818Z | test no_group_asked_for_is_no_group_whatever_the_image ... ok
+2026-12-21T03:45:43.9302827Z | test hot_pixels_of_another_sensor_are_refused_by_the_instrument ... ok
+2026-12-21T03:45:43.9302836Z | test the_edge_cases_of_a_list_of_hot_pixels_are_told_by_its_one_definition ... ok
+2026-12-21T03:45:43.9302846Z | test the_refusals_of_a_star_and_of_a_scene_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:43.9302856Z | test the_refusals_of_an_instrument_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:43.9302864Z | test groups_packed_against_the_border_are_those_drawn_before_the_refusals ... ok
+2026-12-21T03:45:43.9302874Z | test the_errors_of_the_hot_pixels_are_errors_of_std_that_say_what_was_refused ... ok
+2026-12-21T03:45:43.9302882Z | test a_series_of_valid_inputs_is_the_one_drawn_before_the_refusals ... ok
+2026-12-21T03:45:43.9302890Z | test a_group_that_finds_no_room_is_refused_after_exactly_a_million_attempts ... ok
+2026-12-21T03:45:43.9302944Z | test groups_that_do_not_fit_are_refused_with_the_groups_placed ... ok
+2026-12-21T03:45:43.9302953Z | 
+2026-12-21T03:45:43.9302960Z | test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+2026-12-21T03:45:43.9302968Z | 
+2026-12-21T03:45:43.9302974Z |      Running tests/field.rs (5_App/target/debug/build/starsynth/52f83ceaa7ce2379/out/field-52f83ceaa7ce2379)
+2026-12-21T03:45:43.9302984Z | 
+2026-12-21T03:45:43.9302989Z | running 1 test
+2026-12-21T03:45:43.9303002Z | test each_decision_of_the_rule_of_the_field_is_exact_past_its_bound ... ok
+2026-12-21T03:45:43.9303011Z | 
+2026-12-21T03:45:43.9303016Z | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+2026-12-21T03:45:43.9303023Z | 
+2026-12-21T03:45:43.9303029Z |      Running tests/instrument.rs (5_App/target/debug/build/starsynth/3233f489da960fd5/out/instrument-3233f489da960fd5)
+2026-12-21T03:45:43.9303038Z | 
+2026-12-21T03:45:43.9303044Z | running 22 tests
+2026-12-21T03:45:43.9303051Z | test a_level_and_a_frame_at_their_edges ... ok
+2026-12-21T03:45:43.9303060Z | test a_neutral_instrument_and_the_scene_refuse_an_infinite_signal_alike ... ok
+2026-12-21T03:45:43.9303115Z | test a_frame_is_its_offset_its_thermal_signal_and_its_response_times_its_signal_rounded ... ok
+2026-12-21T03:45:43.9303126Z | test a_response_at_a_photosite_at_its_edges ... ok
+2026-12-21T03:45:43.9303135Z | test a_sensor_without_a_photosite_and_a_signal_of_another_length_are_refused ... ok
+2026-12-21T03:45:43.9303144Z | test an_instrument_and_its_hot_pixels_at_their_edges ... ok
+2026-12-21T03:45:43.9303151Z | test a_response_set_at_a_photosite_is_its_value_whatever_the_vignetting_and_the_dust ... ok
+2026-12-21T03:45:43.9303162Z | test a_vignetting_and_a_dust_at_their_edges ... ok
+2026-12-21T03:45:43.9303169Z | test a_neutral_instrument_frames_a_signal_to_the_bits_of_the_scene ... ok
+2026-12-21T03:45:43.9303178Z | test the_dust_falls_as_a_gaussian_of_its_sigma ... ok
+2026-12-21T03:45:43.9303188Z | test an_offset_and_a_thermal_signal_at_their_edges ... ok
+2026-12-21T03:45:43.9303196Z | test an_offset_of_a_large_level_and_a_large_spread_is_set ... ok
+2026-12-21T03:45:43.9303205Z | test each_component_is_where_its_documentation_puts_it ... ok
+2026-12-21T03:45:43.9303214Z | test the_frames_of_a_complete_instrument_are_pinned_to_the_bit ... ok
+2026-12-21T03:45:43.9303222Z | test the_vignetting_falls_with_the_square_of_the_distance_to_its_center ... ok
+2026-12-21T03:45:43.9303231Z | test the_thermal_signal_spreads_either_side_of_its_rate ... ok
+2026-12-21T03:45:43.9303240Z | test no_hot_pixel_is_the_default_and_a_list_replaces_the_one_held ... ok
+2026-12-21T03:45:43.9303249Z | test the_excess_of_a_hot_pixel_is_not_multiplied_by_the_response ... ok
+2026-12-21T03:45:43.9303257Z | test the_offset_of_the_columns_spreads_either_side_of_its_level ... ok
+2026-12-21T03:45:43.9303266Z | test the_excess_of_a_hot_pixel_is_the_same_at_every_exposure ... ok
+2026-12-21T03:45:43.9303274Z | test the_scene_the_series_and_a_neutral_instrument_add_a_hot_pixel_the_same_way ... ok
+2026-12-21T03:45:43.9303284Z | test a_dark_and_a_light_of_one_instrument_carry_the_same_hot_pixels ... ok
+2026-12-21T03:45:43.9303294Z | 
+2026-12-21T03:45:43.9303300Z | test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-21T03:45:43.9303308Z | 
+2026-12-21T03:45:43.9303314Z |      Running tests/lib.rs (5_App/target/debug/build/starsynth/63ff414be587c15b/out/lib-63ff414be587c15b)
+2026-12-21T03:45:43.9303322Z | 
+2026-12-21T03:45:43.9303327Z | running 31 tests
+2026-12-21T03:45:43.9303334Z | test a_bayer_sensor_of_an_odd_width_gives_each_photosite_the_sky_of_its_channel ... ok
+2026-12-21T03:45:43.9303383Z | test a_draw_between_two_bounds_is_a_finite_number_between_them_or_refused ... ok
+2026-12-21T03:45:43.9303393Z | test a_round_star_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:43.9303411Z | test a_round_star_whose_squares_leave_the_floats_is_drawn_as_its_elongated_twin ... ok
+2026-12-21T03:45:43.9303422Z | test a_sub_rounds_each_level_to_the_nearest_a_half_away_from_zero_and_clips_it_to_a_u16 ... ok
+2026-12-21T03:45:43.9303433Z | test a_scene_gives_each_photosite_the_sky_of_its_channel_by_its_row_then_its_column ... ok
+2026-12-21T03:45:43.9303442Z | test a_wide_star_far_to_the_left_lights_the_sensor_as_its_twin_far_to_the_right ... ok
+2026-12-21T03:45:43.9303452Z | test a_scene_and_its_stars_read_back_what_they_were_built_with ... ok
+2026-12-21T03:45:43.9303461Z | test a_round_star_too_narrow_or_too_wide_and_far_for_the_floats_is_drawn_by_its_limit ... ok
+2026-12-21T03:45:43.9303470Z | test a_star_is_drawn_within_its_window_of_ceil_five_sigma_plus_one_photosites ... ok
+2026-12-21T03:45:43.9303479Z | test an_elongated_star_is_its_gaussian_out_to_its_far_wing ... ok
+2026-12-21T03:45:43.9303487Z | test an_elongated_star_has_the_fwhm_and_the_ellipticity_of_its_axes ... ok
+2026-12-21T03:45:43.9303496Z | test a_star_narrower_than_the_floats_lights_its_own_photosite_and_no_other ... ok
+2026-12-21T03:45:43.9303505Z | test an_elongated_star_thinner_than_the_floats_is_drawn_by_its_limit ... ok
+2026-12-21T03:45:43.9303513Z | test a_scene_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:43.9303521Z | test an_elongated_star_far_out_or_of_a_huge_fwhm_draws_without_a_panic_in_a_bounded_time ... ok
+2026-12-21T03:45:43.9303531Z | test a_signal_of_no_star_or_of_one_star ... ok
+2026-12-21T03:45:43.9303539Z | test an_elongated_star_at_the_edges_of_its_domain ... ok
+2026-12-21T03:45:43.9303546Z | test below_draws_in_a_range_that_cannot_be_empty_as_it_drew_before ... ok
+2026-12-21T03:45:43.9303556Z | test below_draws_each_value_by_its_share_of_the_uniform_draws_a_power_of_two_one_fewer_at_most ... ok
+2026-12-21T03:45:43.9303601Z | test past_two_to_the_fifty_third_below_skips_values_and_under_it_draws_odd_ones ... ok
+2026-12-21T03:45:43.9303611Z | test the_fwhm_and_the_ellipticity_of_extreme_axes_are_those_of_the_axes ... ok
+2026-12-21T03:45:43.9303621Z | test the_stars_of_a_signal_are_summed_in_the_order_of_the_list ... ok
+2026-12-21T03:45:43.9303629Z | test the_angle_of_an_elongated_star_turns_its_major_axis_from_x_toward_y ... ok
+2026-12-21T03:45:43.9303672Z | test the_generator_takes_every_seed_and_draws_within_its_ranges ... ok
+2026-12-21T03:45:43.9303683Z | test the_scene_and_the_series_add_a_hot_pixel_the_same_way ... ok
+2026-12-21T03:45:43.9303692Z | test a_normal_draw_is_the_one_of_box_and_muller_from_two_uniform_draws ... ok
+2026-12-21T03:45:43.9303700Z | test the_million_attempts_are_for_each_group_not_for_all_of_them ... ok
+2026-12-21T03:45:43.9303744Z | test groups_of_hot_pixels_at_the_edges_of_their_domain ... ok
+2026-12-21T03:45:43.9303753Z | test a_noisy_uniform_plane_has_the_mean_of_its_level_and_the_variance_of_its_noise ... ok
+2026-12-21T03:45:43.9303764Z | test the_quantiles_of_a_million_normal_draws_are_those_of_a_standard_normal ... ok
+2026-12-21T03:45:43.9303774Z | 
+2026-12-21T03:45:43.9303797Z | test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+2026-12-21T03:45:43.9303805Z | 
+2026-12-21T03:45:43.9303812Z |      Running tests/series.rs (5_App/target/debug/build/starsynth/56545b80dbbaedd0/out/series-56545b80dbbaedd0)
+2026-12-21T03:45:43.9303822Z | 
+2026-12-21T03:45:43.9303828Z | running 25 tests
+2026-12-21T03:45:43.9303835Z | test a_hot_pixel_under_a_star_is_added_after_it_in_a_series_as_in_a_sub ... ok
+2026-12-21T03:45:43.9303845Z | test a_series_at_the_edges_of_its_inputs ... ok
+2026-12-21T03:45:43.9303852Z | test bounds_are_refused_for_overflow_exactly_past_their_documented_bound ... ok
+2026-12-21T03:45:43.9303862Z | test a_sub_whose_side_meets_the_center_of_the_sensor_is_not_refused ... ok
+2026-12-21T03:45:43.9303871Z | test a_frame_gives_its_photosites_out_as_it_shows_them ... ok
+2026-12-21T03:45:43.9303879Z | test bounds_of_a_translation_below_0_along_y_are_refused ... ok
+2026-12-21T03:45:43.9303888Z | test bounds_that_are_not_ones_are_refused_with_the_values_refused ... ok
+2026-12-21T03:45:43.9303896Z | test bounds_of_poses_at_the_edges_of_their_domain ... ok
+2026-12-21T03:45:43.9303906Z | test a_sky_and_stars_whose_levels_could_pass_the_largest_float_are_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9303916Z | test a_star_a_pose_sends_past_the_largest_float_is_out_of_the_sub ... ok
+2026-12-21T03:45:43.9303925Z | test a_similarity_composes_with_its_inverse_into_the_identity ... ok
+2026-12-21T03:45:43.9303933Z | test inputs_a_series_cannot_draw_are_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9303944Z | test each_axis_of_the_field_refuses_where_it_alone_separates_a_sub ... ok
+2026-12-21T03:45:43.9303954Z | test the_bounds_at_the_edge_of_the_field_are_refused_from_the_shift_where_a_sub_touches_it ... ok
+2026-12-21T03:45:43.9303965Z | test a_series_without_a_star_is_the_sky_and_its_hot_pixels ... ok
+2026-12-21T03:45:43.9303973Z | test bounds_whose_poses_could_pass_the_largest_float_are_refused_before_any_draw ... ok
+2026-12-21T03:45:43.9303982Z | test a_series_tells_how_many_subs_are_left ... ok
+2026-12-21T03:45:43.9303994Z | test the_errors_of_a_series_are_errors_of_std_that_say_what_was_refused ... FAILED
+2026-12-21T03:45:43.9304057Z | test stars_far_out_of_the_field_or_of_a_huge_fwhm_are_drawn_without_a_panic ... ok
+2026-12-21T03:45:43.9304067Z | test the_gap_along_a_side_of_the_sub_is_judged_at_its_peak_within_the_rotations ... ok
+2026-12-21T03:45:43.9304078Z | test a_positive_rotation_of_a_truth_turns_x_toward_y ... ok
+2026-12-21T03:45:43.9304087Z | test the_same_generator_draws_the_same_series_to_the_bit ... ok
+2026-12-21T03:45:43.9304095Z | test the_hot_pixels_stay_on_their_photosites_whatever_the_pose ... ok
+2026-12-21T03:45:43.9304106Z | test each_sub_sees_the_sky_through_its_truth_the_first_photosite_centered_at_the_origin ... ok
+2026-12-21T03:45:43.9304116Z | test the_bounds_refused_for_the_field_are_those_under_which_a_sub_could_leave_it ... ok
+2026-12-21T03:45:43.9304126Z | 
+2026-12-21T03:45:43.9304132Z | failures:
+2026-12-21T03:45:43.9304139Z | 
+2026-12-21T03:45:43.9304145Z | ---- the_errors_of_a_series_are_errors_of_std_that_say_what_was_refused stdout ----
+2026-12-21T03:45:43.9304154Z | 
+2026-12-21T03:45:43.9304184Z | thread 'the_errors_of_a_series_are_errors_of_std_that_say_what_was_refused' (1898) panicked at starsynth/tests/series.rs:910:5:
+2026-12-21T03:45:43.9304197Z | assertion `left == right` failed
+2026-12-21T03:45:43.9304220Z |   left: "a sub drawn under a rotation of 0.5 radians either way, a scale from 0.9 to 1.1 and a translation of (40.0, 0.0) photosites either way could leave the sensor of 40 x 30, judged to 5e-15 of the largest length at hand"
+2026-12-21T03:45:43.9304247Z |  right: "a sub drawn under a rotation of 0.5 radians either way, a scale from 0.9 to 1.1 and a translation of (40.0, 0.0) photosites either way could leave the sensor of 40 x 30"
+2026-12-21T03:45:43.9304259Z | note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-12-21T03:45:43.9304269Z | 
+2026-12-21T03:45:43.9304275Z | 
+2026-12-21T03:45:43.9304281Z | failures:
+2026-12-21T03:45:43.9304288Z |     the_errors_of_a_series_are_errors_of_std_that_say_what_was_refused
+2026-12-21T03:45:43.9304296Z | 
+2026-12-21T03:45:43.9304302Z | test result: FAILED. 24 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+2026-12-21T03:45:43.9304480Z | 
+2026-12-21T03:45:43.9304579Z | error: test failed, to rerun pass `-p starsynth --test series`
+2026-12-21T03:45:43.9304600Z LCARS-PROBE reverted_exit=101
+2026-12-21T03:45:43.9311431Z LCARS-PROBE verdict=relevant harness=5_App/starbase/tests,5_App/fingerprint/tests,5_App/starsynth/tests
+2026-12-21T03:45:43.9311561Z La suite S'APERÇOIT de l'absence du code livré. Elle le prouve.
+2026-12-21T03:45:43.9311634Z LCARS-PROBE-SEAL 3b0b9913796878ca201857b99687c22c4d6178ed79c807e9390b2b831ffae00d probe=test-relevance base=52467bbf4162e754b9bd1355986a663ebf6f3c30 head=a040cc96113b9cda872ecc42ad547675cabac89d seal=791dfe2c0f81c61e6efe1828f8e6a95facd0c945559fa73e274efd9abe1c37b4 chains=rust.sh:rust,rust.sh:rust-deps witness_exit=0 env=minimal reverted_exit=101 verdict=relevant harness=5_App/starbase/tests,5_App/fingerprint/tests,5_App/starsynth/tests
+2026-12-21T03:45:43.9526221Z Cleaning up container for job relevance
+2026-12-21T03:45:44.2371743Z Cleaning up network for job relevance, and network name is: GITEA-ACTIONS-TASK-19300-WORKFLOW-probe-test-relevance-JOB-rele-d43f95e02cbd447ad35555eebab9fd72d897c1691a320165f45ea8c539d13938-relevance-network
+2026-12-21T03:45:44.4264231Z Job succeeded

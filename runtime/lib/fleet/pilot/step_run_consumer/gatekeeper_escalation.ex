@@ -57,7 +57,8 @@ defmodule Fleet.Pilot.StepRunConsumer.GatekeeperEscalation do
         step: step,
         workflow_map_id: declared_name,
         gate: gate,
-        outputs: outputs
+        outputs: outputs,
+        repo: seams.repo
       })
 
     attrs = %{
@@ -103,9 +104,11 @@ defmodule Fleet.Pilot.StepRunConsumer.GatekeeperEscalation do
     loader = seams.loader || Fleet.CapProfile
     gk_role = Fleet.Project.Roles.gatekeeper_role()
 
-    with {:ok, cap} <- Fleet.CapProfile.resolve(loader, gk_role) do
+    # The project's catalogue may overlay the gatekeeper's profile (its account stays the system's).
+    root = Fleet.Catalogue.root_for_repo(seams.repo)
+
+    with {:ok, cap} <- Fleet.CapProfile.resolve(loader, gk_role, [], root) do
       # Inline synthesized gate/outputs, not an authored ops document with a pin to mount.
-      # Profile resolution uses defaults; this path forwards no project catalogue root.
       spawn_opts = [
         pod_id: pod_id,
         repo: seams.repo,

@@ -1,24 +1,5 @@
 #!/bin/bash
 #
-#       ______________________________________________________
-#      /          LCARS FLEET - FEDERATION DATABASE           \
-#     |   ________   __________________________________________\
-#     |  |  2026  |  | SOURCE: pre-push
-#     |  |________|  | AUTHOR: LORDZURP
-#     |   ________   | SYSTEM: LCARS-FLEET v0.9
-#     |  |  v0.9  |  | STATUS: OPERATIONAL
-#     |  |________|  |__________________________________________
-#     |              \__________________________________________\
-#      \    "To boldly go where no code has gone before..."     /
-#       \______________________________________________________/
-#
-#     +-----------------------------------------------------------+
-#     | [ LCARS FLEET ] COMMAND INTERFACE    [ ACCESS GRANTED ]   |
-#     +-----------------------------------------------------------+
-#     | MODULE: PRE-PUSH          | SUBSYSTEM: GIT-HOOKS / TPD    |
-#     | LICENSE: AGPL-3           | STARDATE: 2026.247             |
-#     +-------------------------+---------------------------------+
-#
 # pre-push — Temporal Prime Directive enforcement
 #   Force-push block on the PUBLISHED faces, not on main alone: detects a
 #   non-fast-forward push by comparing remote sha ancestry. The list depends on

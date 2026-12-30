@@ -1,0 +1,8 @@
+{
+  "_schema": "lcars/declaration",
+  "declared_at": "2026-12-05",
+  "declared_by": "starfleet",
+  "justification": "Première déclaration du projet, jusqu'ici sur la carte par défaut. Choix du capitaine : « code, l'autre est obsolète » (brief-gate). Elle permet aussi d'écrire l'amont zUrp-Embedded/LCARS-fleet dans la déclaration.",
+  "pipeline_default": "code",
+  "upstream": "https://github.com/zUrp-Embedded/LCARS-fleet"
+}

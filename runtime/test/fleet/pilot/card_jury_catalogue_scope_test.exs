@@ -77,7 +77,7 @@ defmodule Fleet.Pilot.CardJuryCatalogueScopeTest do
     assert {:ok, "system_architect"} = Fleet.CapProfile.forge_login("architect")
 
     # L'inverse suit, sinon les verdicts d'un juge `biz` reviendraient etrangers a son propre jury.
-    assert {:ok, "biz-dev"} = Fleet.CapProfile.role_of_forge_login("biz_biz-dev")
+    assert {:ok, {"biz", "biz-dev"}} = Fleet.CapProfile.role_of_forge_login("biz_biz-dev")
   end
 
   @tag :tmp_dir

@@ -3,12 +3,14 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
   Builds the launch environment and resolves per-human credentials and Git identity.
   `Pod` supplies resolved role, containment and launcher inputs, then dispatches the
   result or enters its failure transition. Authentication uses `LCARS_AUTH_MODE=bind`:
-  bwrap shares the owning human’s writable credentials file for OAuth refresh;
-  host containment uses the native directory. No credential broker or token argv.
+  bwrap shares one writable credentials file, the login dedicated to the owning human's
+  sandboxed pods (`Fleet.Credentials.Gate.pods_login_dir/1`), for OAuth refresh; host containment
+  uses the native directory. No fallback between the two, no credential broker, no token argv.
   """
 
   require Logger
 
+  alias Fleet.Credentials.Gate
   alias Fleet.Spawner.Pod.LaunchSpec
   alias Fleet.Spawner.Pod.McpProvision
 
@@ -39,7 +41,11 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
             )
           )
           # Host containment needs the native credentials HOME; bwrap sets its in-namespace HOME.
-          |> Map.put("HOME", LaunchSpec.launch_home(containment, state.pod_dir, claude_dir))
+          |> Map.put(
+            "HOME",
+            LaunchSpec.launch_home(state.cap_profile, containment, state.pod_dir, claude_dir)
+          )
+          |> LaunchSpec.maybe_put_own_home(state.cap_profile, containment)
           |> Map.put("LCARS_POD_SESSION_ID", state.session_id)
           |> Map.put("LCARS_POD_RESUME", if(state.resume, do: "1", else: "0"))
           # In default mode, tools absent from allowedTools may prompt and stall a headless pod
@@ -57,6 +63,7 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
           |> Map.put("LCARS_TMUX_SOCK_BASE", Fleet.Spawner.PodTmux.sock_base())
           # The Port inherits the runtime UID. Credentials and vendor binary resolve for that human.
           |> Map.put("CLAUDE_DIR", claude_dir)
+          |> maybe_put_pods_login_dir(containment, claude_dir)
           |> maybe_put_vendor_bin(human)
           |> LaunchSpec.maybe_put_pod_cwd(state.opts, state.cap_profile, state.pod_dir)
           |> LaunchSpec.maybe_put_sandbox_home(state.cap_profile, state.pod_dir)
@@ -73,6 +80,7 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
               state.pod_dir
             )
           )
+          |> LaunchSpec.maybe_put_role_hooks(state.cap_profile, state.opts, state.pod_id, role)
 
         {:ok, human, claude_dir, env}
       rescue
@@ -82,9 +90,11 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
     case launch_env do
       # Carry the resolved directory through: a second lookup could validate a different path
       # or raise outside the environment-construction rescue.
+      # The gate is called by its full name despite the alias: the `spawn.gates_wired` contract
+      # looks for that text in this file.
       {:ok, human, claude_dir, env} ->
         with {:ok, env} <- maybe_put_git_identity(put_auth_mode(env), human, role),
-             :ok <- Fleet.Credentials.Gate.validate(claude_dir) do
+             :ok <- Fleet.Credentials.Gate.validate(login_dir(containment, claude_dir)) do
           {:ok, env}
         else
           {:error, {:credentials_invalid, _} = reason} -> {:error, reason}
@@ -97,6 +107,34 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
   end
 
   defp runtime_user, do: Fleet.Credentials.Human.current!()
+
+  @doc """
+  The login file of the runtime human's sandboxed pods, read where the spawn gate reads it
+  (`Fleet.Credentials.Gate.status/1`): a status and a reason, never a token nor a path. No file
+  is `:not_logged_in` (the gate says `:unreadable`/`:enoent`, which is true and reads like a
+  broken file); a directory that cannot be resolved is `:unreadable`, never `:not_logged_in`.
+  """
+  @spec claude_login_status() :: %{required(:status) => atom(), optional(atom()) => term()}
+  def claude_login_status do
+    case runtime_user()
+         |> claude_dir_for()
+         |> Gate.pods_login_dir()
+         |> Gate.status() do
+      %{status: :unreadable, reason: :enoent} -> %{status: :not_logged_in, reason: :no_file}
+      status -> Map.delete(status, :path)
+    end
+  rescue
+    _ -> %{status: :unreadable, reason: :claude_dir_unresolved}
+  end
+
+  # The login a pod uses is the login its gate reads: `containment` selects the launcher the same way.
+  defp login_dir("none", claude_dir), do: claude_dir
+  defp login_dir(_sandboxed, claude_dir), do: Gate.pods_login_dir(claude_dir)
+
+  defp maybe_put_pods_login_dir(env, "none", _claude_dir), do: env
+
+  defp maybe_put_pods_login_dir(env, _sandboxed, claude_dir),
+    do: Map.put(env, "LCARS_PODS_LOGIN_DIR", Gate.pods_login_dir(claude_dir))
 
   defp claude_dir_for(human) do
     Application.get_env(:lcars_fleet, :spawner_claude_dir) || claude_dir_from_passwd(human)
@@ -127,13 +165,55 @@ defmodule Fleet.Spawner.Pod.LaunchEnv do
   # Bind authentication carries a directory path, not a token in the launch environment.
   defp put_auth_mode(env), do: Map.put(env, "LCARS_AUTH_MODE", "bind")
 
+  # spawner_claude_bin replaces the per-human lookup the way spawner_claude_dir replaces the
+  # passwd home: config/test.exs sets it so the suite does not depend on who runs it. No
+  # config/runtime.exs reader sets it; production resolves the human's ~/.local/bin/claude.
   defp maybe_put_vendor_bin(env, human) do
+    case vendor_bin(human) do
+      {:ok, bin} -> Map.put(env, "LCARS_VENDOR_BIN", bin)
+      {:error, message} -> raise message
+    end
+  end
+
+  @doc """
+  The vendor binary the pods of `human` launch, resolved as their launch environment resolves
+  it (`LCARS_VENDOR_BIN`): `:spawner_claude_bin` when configured, else `~/.local/bin/claude` of
+  the human, links followed. `vendor_bin/0` resolves it for the runtime human, the default owner
+  of a pod. `{:error, message}` names what could not be resolved.
+  """
+  @spec vendor_bin(String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def vendor_bin(human) do
+    case Application.get_env(:lcars_fleet, :spawner_claude_bin) do
+      nil -> claude_bin_for(human)
+      bin -> configured_claude_bin(bin)
+    end
+  end
+
+  @spec vendor_bin() :: {:ok, String.t()} | {:error, String.t()}
+  def vendor_bin do
+    vendor_bin(runtime_user())
+  rescue
+    e -> {:error, "vendor: runtime human unresolved (#{Exception.message(e)})"}
+  end
+
+  defp claude_bin_for(human) do
     case claude_bin_in_home(human) do
       bin when is_binary(bin) ->
-        Map.put(env, "LCARS_VENDOR_BIN", bin)
+        {:ok, bin}
 
       nil ->
-        raise "vendor: claude binary not found in ~/.local/bin of #{inspect(human)} (fail-loud)"
+        {:error,
+         "vendor: claude binary not found in ~/.local/bin of #{inspect(human)} (fail-loud)"}
+    end
+  end
+
+  defp configured_claude_bin(bin) do
+    if is_binary(bin) and File.regular?(bin) do
+      {:ok, bin}
+    else
+      {:error,
+       "vendor: :spawner_claude_bin is #{inspect(bin)}, not an existing file — set it to " <>
+         "the claude binary, or remove it to resolve ~/.local/bin/claude (fail-loud)"}
     end
   end
 

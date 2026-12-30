@@ -202,6 +202,8 @@ defmodule Fleet.Project.OnboardMigrateTest do
 
   describe "migrate : le transfert forge ET le repointage local, ou rien" do
     @tag :tmp_dir
+    # The workshop face is repointed in its sandbox.
+    @tag :requires_bwrap
     test "les trois faces sortent pointees sur la nouvelle org", %{tmp: tmp} do
       dirs = Map.new(~w(code workshop ops), &{&1, face(tmp, &1)})
 

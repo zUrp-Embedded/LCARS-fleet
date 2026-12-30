@@ -1,8 +1,8 @@
 defmodule Fleet.Project.Onboard.ListProjectsTest do
   @moduledoc """
   Disk listing must distinguish a declared card from its fallback, and unknown parking
-  state from open. Fixtures are directories, not Git repos; they exercise placeholder org
-  naming and do not establish origin-based identity.
+  state from open. Plain directories exercise the placeholder org; a fixture with its own Git
+  origin establishes that a project is listed under its catalogue's org.
   """
   # This suite mutates global mcp_pod_resolver; run synchronously to avoid clobbering other suites.
   use ExUnit.Case, async: false
@@ -46,6 +46,38 @@ defmodule Fleet.Project.Onboard.ListProjectsTest do
       assert zeta["name"] == "zeta"
     end
 
+    # Bench 2004: web-demo/validation was listed as fleet/validation, its parking read a 404.
+    test "a project with an origin is listed under its origin's org, and its state is read there",
+         %{tmp_dir: tmp} do
+      dir = project(tmp, "validation")
+      {_, 0} = System.cmd("git", ["-C", dir, "init", "-q"])
+
+      {_, 0} =
+        System.cmd("git", [
+          "-C",
+          dir,
+          "remote",
+          "add",
+          "origin",
+          "http://forge.test:3000/web-demo/validation.git"
+        ])
+
+      project(tmp, "sans-origine")
+      Process.put(:asked, [])
+
+      defmodule RecordingForge do
+        def list_open_issues(repo, _opts) do
+          Process.put(:asked, [repo | Process.get(:asked, [])])
+          {:ok, []}
+        end
+      end
+
+      assert {:ok, [sans, validation]} = list(tmp, RecordingForge)
+      assert validation["repo"] == "web-demo/validation"
+      assert sans["repo"] == "fleet/sans-origine"
+      assert "web-demo/validation" in Process.get(:asked)
+    end
+
     test "an unreadable projects root is a NAMED error, never an empty listing", %{tmp_dir: tmp} do
       assert {:error, {:code_root_unreadable, _, :enoent}} =
                list(Path.join(tmp, "nowhere"))
@@ -59,13 +91,13 @@ defmodule Fleet.Project.Onboard.ListProjectsTest do
 
       :ok =
         Fleet.Project.Declaration.write(dir,
-          workflow_map: "standard-qa",
+          workflow_map: "brief-gate",
           justification: "cadrage",
           onboarded_by: "starfleet"
         )
 
       assert {:ok, [p]} = list(tmp)
-      assert p["card"] == "standard-qa"
+      assert p["card"] == "brief-gate"
       assert p["card_source"] == "declared"
       assert p["declared_by"] == "starfleet"
     end

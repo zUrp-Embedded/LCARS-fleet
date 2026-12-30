@@ -6,6 +6,20 @@ defmodule Fleet.PodIdTest do
 
   alias Fleet.PodId
 
+  doctest Fleet.PodId
+
+  test "parse_role: the role suffix round-trips for issue, PR and project ids" do
+    for repo <- ["fleet/lcars-fleet", "owner/pr-1-issue-2"],
+        role <- ["engineer", "brief-judge", "qualifier"] do
+      assert PodId.parse_role(PodId.for_issue(repo, 151, role), repo) == {:ok, role}
+      assert PodId.parse_role(PodId.for_pr(repo, 157, role), repo) == {:ok, role}
+      assert PodId.parse_role(PodId.for_repo(repo, role), repo) == {:ok, role}
+    end
+
+    assert PodId.parse_role("fleet-other-issue-1-engineer", "fleet/lcars-fleet") == :error
+    assert PodId.parse_role(PodId.scope_prefix("fleet/x"), "fleet/x") == :error
+  end
+
   test "for_issue / for_pr: repo-scoped, format <slug>-issue|pr-N-role" do
     assert PodId.for_issue("fleet/poc-8", 1, "engineer") == "fleet-poc-8-issue-1-engineer"
     assert PodId.for_pr("fleet/poc-8", 6, "qualifier") == "fleet-poc-8-pr-6-qualifier"

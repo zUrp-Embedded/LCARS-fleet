@@ -1,13 +1,14 @@
 # Fleet.Credentials — domain card
 
 **Date**: 2026-07-11
-**Last revised**: 2026-09-04
+**Last revised**: 2026-11-09
 **Status**: active — domain card
 **Referenced by**: —
 
 Pod primitives. Credential + identity primitives for LCARS
-pods: the auth model is the **native Anthropic claudeDir** (`~/.claude/.credentials.json`,
-per-human, shared across a UID's pods) gated at the spawn-boundary — LCARS stores and
+pods: the auth model is the **native Anthropic claudeDir**, per-human: `~/.claude-pods/.credentials.json`
+for the sandboxed pods (a login of their own, shared by all of them) and `~/.claude/.credentials.json`
+for the pods outside the sandbox, gated at the spawn-boundary — LCARS stores and
 refreshes nothing (delegated to the `claude` binary). Also the single source of the
 runtime human, the forge git identity/tokens, and the bounded system-side git wrapper.
 
@@ -21,6 +22,7 @@ credential precedence, the `NEVER` invariants) is applied by the spawner's
 - `Fleet.Credentials.Gate` — the single spawn-boundary entry point (`validate/1` = login-validity check: is the human logged in to Claude Code? `{:credentials_invalid, _}` on no login); where the claudeDir read physically lives; consumed by `Fleet.Spawner.Pod` (`LaunchEnv`)
 - `Fleet.Credentials.ForgeAuth` — `git_env/0`: system-side git auth env (forge token off the argv, unconditional anti-prompt)
 - `Fleet.Credentials.Shell` — `run/3`+`git/2`: external command bounded by construction (kill process-group + wall deadline) + `git_safe_config_args/0` (system-side git config neutralization)
+- `Fleet.Credentials.UntrustedRepo` — `check/1`: admission of a repository a pod can write before the engine runs Git in it (real `.git`, no alternates/attributes, config allowlist, admitted origin)
 - `Fleet.Credentials.ForgeIdentity` — deliverable git identity (author = human, role = verified `Co-authored-by` trailer); plus the commit-identity gate's `allowed_emails/2` and the system/role identity accessors
 - `Fleet.Credentials.Human` — the SINGLE source of "the fleet's human" (`id -un`)
 - `Fleet.Credentials.RoleToken` — `token/1`: forge token of a role's account (reports `nil` if absent/empty; policy-neutral, callers fail-closed via `RoleIdentity`)

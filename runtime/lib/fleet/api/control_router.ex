@@ -1,6 +1,7 @@
 defmodule Fleet.API.ControlRouter do
   @moduledoc """
-  Routes POST /api/admin/spawn on the configured AF_UNIX control socket.
+  Routes POST /api/admin/spawn, GET /api/probes, POST /api/probes/<name>/orders and
+  POST /api/probes/enroll on the configured AF_UNIX control socket.
   There is no HTTP authentication. Mode 0600 restricts access by UID; bwrap pods
   cannot see the default ~/.lcars/run socket when /home is masked and no bind restores
   it. This mount isolation is independent of network isolation and does not apply
@@ -9,6 +10,17 @@ defmodule Fleet.API.ControlRouter do
   Quiescence returns 503. SpawnAdmission checks the request before emission;
   refusals map to 400/409/422. A dispatch-readiness check precedes broadcast.
   A 202 acknowledges successful emission, not durable queuing or pod creation.
+
+  The probe routes are the human's half of `Fleet.Probe` (`lcars probe`): the list as the
+  observation deck serves it, and the deposit of one order, `{"verb", "args"}`, given by
+  `"human"`. A deposit answers 201 with the order, or refuses with the cause of
+  `Fleet.Probe.enqueue/4` and its sentence (`{"error", "why"}`): 404 unknown_probe,
+  410 probe_expired, 400 unknown_verb and bad_args, 429 queue_full. Ordering a probe goes through
+  this socket or the architects' MCP tool, never through the deck nor the probe door.
+
+  `POST /api/probes/enroll` (`lcars probe enroll`) issues an enrollment code held by THIS runtime
+  (`Fleet.Probe.enroll/0`): 201 `{"code", "issued_at_ms", "expires_at_ms", "ttl_s"}`, or 503
+  `{"error": "no_code_free", "why"}`. The code goes to the human, and to no log.
   """
 
   use Plug.Router
@@ -27,8 +39,49 @@ defmodule Fleet.API.ControlRouter do
     end
   end
 
+  get "/api/probes" do
+    probes = Fleet.Probe.list()
+    send_json(conn, 200, %{probes: probes, count: length(probes)})
+  end
+
+  post "/api/probes/enroll" do
+    case Fleet.Probe.enroll() do
+      {:ok, issued} ->
+        ttl_s = div(issued.expires_at_ms - issued.issued_at_ms, 1000)
+        send_json(conn, 201, Map.put(issued, :ttl_s, ttl_s))
+
+      {:error, cause} ->
+        send_json(conn, 503, %{error: cause, why: Fleet.Probe.why(cause)})
+    end
+  end
+
+  post "/api/probes/:name/orders" do
+    body = conn.body_params || %{}
+    verb = Map.get(body, "verb")
+    args = Map.get(body, "args", %{})
+
+    case Fleet.Probe.enqueue(name, verb, args, Fleet.Probe.human()) do
+      {:ok, order} ->
+        send_json(conn, 201, Map.merge(order, %{probe: name, ordered_by: Fleet.Probe.human()}))
+
+      {:error, cause} ->
+        send_json(conn, probe_refusal_status(cause), %{error: cause, why: Fleet.Probe.why(cause)})
+    end
+  end
+
   match _ do
     send_resp(conn, 404, ~s|{"error":"not found"}|)
+  end
+
+  defp probe_refusal_status(:unknown_probe), do: 404
+  defp probe_refusal_status(:probe_expired), do: 410
+  defp probe_refusal_status(:queue_full), do: 429
+  defp probe_refusal_status(_bad_request), do: 400
+
+  defp send_json(conn, status, body) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(body))
   end
 
   defp do_admin_spawn(conn) do

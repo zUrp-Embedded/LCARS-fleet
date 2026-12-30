@@ -1,0 +1,30 @@
+# L'overlay du catalogue `embedded` : ce qui le sépare de `fleet`, et rien d'autre.
+#
+# `catalogues/embedded/` est GÉNÉRÉ depuis `fleet` (`runtime/priv/catalogue/`) et ce dossier, par
+# `generate.exs` (la commande et la règle : `catalogues/README.md`, « Changer embedded »). Un
+# écart d'`embedded` qui n'est pas écrit ici n'existe pas.
+#
+# Trois sortes d'écarts :
+#   - un fichier de `files/` absent de fleet est un AJOUT ;
+#   - un fichier de `files/` présent dans fleet le REMPLACE en entier — aucune fusion clé par clé ;
+#     il est épinglé ci-dessous, sous `replaced`, par l'empreinte sha256 du fichier de fleet qu'il
+#     remplace. Quand ce fichier de fleet change, le générateur refuse et n'écrit rien : on relit le
+#     remplacement, on y reporte ce qui doit l'être, puis on ré-épingle (l'empreinte actuelle est dans
+#     le refus) ;
+#   - un chemin de `removed` est RETIRÉ, fichier ou arbre entier.
+#
+# Le générateur refuse aussi un overlay incohérent (un fichier de fleet remplacé sans épingle, une
+# épingle sans fichier, un retrait qui ne retire rien, un ajout sous un chemin retiré), et toute
+# matière de harnais dans sa sortie (`CLAUDE.md`, `CLAUDE.local.md`, `.claude`), à toute
+# profondeur : la seule sortie est un retrait ici.
+
+removed:
+  # `embedded` naît sur la carte `code` (`default_card`, `files/catalogue.yaml`).
+  - workflow/workflow_maps/brief-gate.yaml
+  # Le gabarit de fleet porte des `CLAUDE.md`, qu'aucune livraison ne peut porter : sans
+  # `project_template/`, un projet d'`embedded` naît du gabarit de fleet (repli de
+  # `Fleet.Project.Onboard.Scaffold.template_root/1`).
+  - project_template
+
+replaced:
+  catalogue.yaml: 81f14c7a72871e8d6e0d9f4416a375c7c00aa3e20dccbb6d0a404051d904e9dd

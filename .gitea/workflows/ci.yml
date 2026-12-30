@@ -1,0 +1,98 @@
+name: CI
+
+# La CI de LCARS, dans son propre dépôt : LCARS est un projet de la fleet qu'il installe, et sa `main`
+# est protégée comme celle de tout projet (`Faces.protect_main` : un statut `CI / *` vert avant fusion).
+# Sans ce fichier, le contrôle n'arrivait jamais et `main` n'avançait que par dérogation.
+#
+# Elle joue ce que l'intégration jouait à la main : `deploy/gate.sh` puis `mix gate`
+# (.gitea/ci/gates.sh), dans un ubuntu de la même LTS que les machines LCARS, outillé par la recette
+# de l'installeur (.gitea/ci/prepare.sh : Erlang d'apt, Elixir du zip épinglé), sous un compte sans
+# privilège. Ce qui ne change pas d'un job à l'autre (Elixir, Hex et rebar, les dépendances compilées,
+# les PLT de Dialyzer, ruff, l'archive figée de Syncthing) est rangé une fois par version sous
+# `$LCARS_CI_CACHE_DIR` (.gitea/ci/cache.sh, .gitea/ci/entrees.sh) et relu ensuite, sans rien
+# retélécharger ni reconstruire ;
+# le dernier step du job dit, entrée par entrée, ce qui a été lu et ce qui a été préparé.
+#
+# Un seul job : le runner sert peu de jobs à la fois pour toute la forge, et deux jobs en parallèle
+# prendraient toute sa capacité pendant la durée du gate.
+#
+# LE JOB NE JOUE QUE CE QUE LE DIFF PEUT CASSER. Son premier step tient la carte des portées
+# (.gitea/ci/portees) contre l'arbre, puis calcule la portée du commit contre sa base de fusion avec
+# main (.gitea/ci/portee.sh) : un diff qui ne touche que les chemins d'une portée ne joue que ses
+# suites, porte par porte. Tout le reste joue le gate complet — un chemin hors des portées, un diff
+# qui touche .gitea/, un CLAUDE.md ou un .lcars.json, une base introuvable, un diff vide. La portée ne
+# dépend que du sha et de sa base : un essai (workflow_dispatch) et la PR retiennent la même.
+#
+# LE FILET : chaque fusion sur main rejoue le gate complet (push), et Fleet.Pilot.MainCiWatch lit ce
+# run comme tout run de ci.yml sur main. Le job reste `gates`, seul, dans le seul workflow `CI` :
+# la protection de main exige `CI / *`, et TrialProof ne saute le run en double d'une PR que si ce
+# workflow est le seul qu'elle déclenche.
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  gates:
+    # ⚠ LE RUNNER DE LCARS, PAS CELUI DU CODE (deploy/docker/runner-lcars.md). Le job tourne en
+    # `privileged` dans le daemon rootless de ce runner : la suite `deploy` pose ses décors en root de
+    # namespace (`unshare -Ur`), que le seccomp de docker refuse par défaut (283 cas rouges, et un gate
+    # qui ne rendait jamais la main) ; le runtime fait tourner ses gestes Git sous `bwrap
+    # --disable-userns`, qui écrit dans un /proc/sys que docker laisse en lecture seule (99 tests rouges,
+    # run 2687 sur beta). Un workflow ne peut pas le demander — le runner retire ses options (« not
+    # allowed when privileged mode is disabled », sonde sur beta, 2026-10-19) —, sa config le porte, pour
+    # chaque job qu'il sert. D'où un runner à part, enregistré sur ce seul dépôt : le runner du code, qui
+    # sert tous les projets, ne lève rien. Sans lui, le job attend en file, il ne tourne pas ailleurs.
+    runs-on: lcars-ci
+    container:
+      image: ubuntu:26.04
+    timeout-minutes: 120
+    steps:
+      # actions/checkout est une action node : node d'abord, dans une image qui n'en porte pas
+      - name: node et git, pour le checkout
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends nodejs git ca-certificates >/dev/null
+      # L'historique entier : des témoins lisent la parenté de HEAD (`HEAD~1`, une source en retard).
+      # L'historique entier sert aussi la portée : la base de fusion avec origin/main.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Le contrôle d'un membre de zUrp-Embedded (readme-kit/member-check.yml du kit de l'org, sa ligne
+      # telle quelle : le build du site la cherche ici). Il lit la fiche, l'affiche et le manuel de
+      # 9_Assets/, et les écarts au kit, comme le build du site les lira : rouge sur ce qui écarterait
+      # le projet du catalogue, avertissement sur le reste. Sans réseau vers GitHub, il avertit
+      # « NO CHECK RAN » et passe. Après le checkout, qu'il lit, et avant tout le reste : il ne dépend
+      # que de node, posé au premier step.
+      - name: Check of zUrp-Embedded
+        run: |
+          node --input-type=module -e 'import{mkdtempSync as m,writeFileSync as w}from"node:fs";import{tmpdir as t}from"node:os";import{join as j}from"node:path";import{spawnSync as s}from"node:child_process";const u="https://raw.githubusercontent.com/zUrp-Embedded/.github/HEAD/readme-kit/check/",f=["member-check.mjs","zurp-o-matic.yml"],d=m(j(t(),"member-check-"));try{for(const n of f){const r=await fetch(u+n,{signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error("HTTP "+r.status+" for "+u+n);w(j(d,n),Buffer.from(await r.arrayBuffer()))}}catch(e){console.log("::warning title=zurp-o-matic::NO CHECK RAN - the check of the organisation could not be fetched from "+u+" ("+(e.cause?.code??e.cause?.message??e.message)+") - this step passes without it");process.exit(0)}const g=process.env.GITHUB_REPOSITORY;process.exit(s(process.execPath,[j(d,f[0]),"--config",j(d,f[1]),...(g?["--repo",g.split("/").pop()]:[])],{stdio:"inherit"}).status??1)'
+      # Le contrôle de la carte, à chaque run ; puis la portée, imprimée (retenue, suites jouées et
+      # sautées) et rendue en `portee` : vide, c'est le gate complet. Avant prepare.sh, qui donne
+      # l'arbre au compte `ci` : git ne lit ici que l'arbre de root.
+      - name: la portée du commit
+        id: portee
+        run: bash .gitea/ci/portee.sh ci
+      - name: la toolchain de l'installeur
+        run: bash .gitea/ci/prepare.sh ci
+      - name: deploy/gate.sh
+        env:
+          PORTEE: ${{ steps.portee.outputs.portee }}
+        run: su ci -c "bash .gitea/ci/gates.sh deploy $PORTEE"
+      - name: mix gate
+        env:
+          PORTEE: ${{ steps.portee.outputs.portee }}
+        run: su ci -c "bash .gitea/ci/gates.sh runtime $PORTEE"
+      # Un job vert publie les PLT que Dialyzer vient de construire ; un job chaud les a lues. Une
+      # portée ne joue pas Dialyzer : elle n'a rien à publier.
+      - name: les PLT de Dialyzer, au cache
+        if: steps.portee.outputs.portee == ''
+        run: bash .gitea/ci/cache-plt.sh
+      # Toujours, et en dernier : la fin du journal dit ce que chaque entrée a été, lue ou préparée.
+      # Un job tombé avant le checkout n'a pas d'arbre : le bilan le dit, sans un second rouge.
+      - name: bilan du cache
+        if: always()
+        run: |
+          if [ -f .gitea/ci/bilan.sh ]; then bash .gitea/ci/bilan.sh; else echo "bilan du cache : aucun arbre, le job est tombé avant le checkout."; fi

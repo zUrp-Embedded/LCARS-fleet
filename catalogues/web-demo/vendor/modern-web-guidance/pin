@@ -1,0 +1,9 @@
+# L'épingle de Modern Web Guidance : l'archive npm que la copie de skills/modern-web-guidance reproduit.
+# Lue par vendor.sh (clé=valeur, jamais sourcée). SHA1 et INTEGRITY sont le champ `dist` du registre :
+#   curl -s https://registry.npmjs.org/modern-web-guidance/<version> | jq .dist
+PACKAGE=modern-web-guidance
+VERSION=1.0.0
+TARBALL=https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-1.0.0.tgz
+ARCHIVE=modern-web-guidance-1.0.0.tgz
+SHA1=e8d27ab97ab9fe7ba0885c9db72d53e9d8d28b9b
+INTEGRITY=sha512-vafIZwC8AS6QjM2yyoflZbnc7n3/TVOMLbEMRdPTwcFy0f9/Tq8s5rJQ8UIqRt2KPl9ixravyaMR4nTGuUrcmg==

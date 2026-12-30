@@ -1,7 +1,7 @@
 # CLAUDE.md — `runtime/`, le runtime
 
 **Date** : 2026-05-26
-**Dernière révision** : 2026-09-04
+**Dernière révision** : 2026-10-23
 **Statut** : guide d'entrée pour un agent qui touche `runtime/`. Chargé par Claude Code au premier
 fichier lu sous ce dossier, pas à l'ouverture du dépôt.
 **Référencé par** : `lib/fleet/README.md`
@@ -18,7 +18,11 @@ Une app Elixir/OTP unique, `:lcars_fleet`, qui lance, surveille et récolte des 
 seule. Le bus (`Phoenix.PubSub`) est un fast-path lossy, jamais une source de vérité.
 
 `runtime/` est un logiciel distinct de `deploy/`, l'installeur, qui a sa propre porte
-(`deploy/gate.sh`) et son propre `CLAUDE.md`. Rien ici ne parle de l'installation.
+(`deploy/gate.sh`) et sa carte (`deploy/README.md`). Mais les deux se touchent, et le nier envoie
+chaque session chercher ailleurs : `services/` porte les gestes que l'installeur JOUE (forge.d,
+human.d, l'init du conteneur), leur protocole (`services/lib/module-protocol.sh`) est le dialecte
+que les deux rails partagent, et `Fleet.BootGuard` lit les faits que l'installation pose sur la
+machine. Ce qui n'est pas ici : les modules de l'installeur, sa lib, ses terrains.
 
 ## Où sont les choses
 
@@ -26,17 +30,17 @@ seule. Le bus (`Phoenix.PubSub`) est un fast-path lossy, jamais une source de v�
 |---|---|
 | `lib/fleet/<dom>/` | un domaine par dossier, sa façade `lib/fleet/<dom>.ex`, sa carte `README.md` |
 | `lib/fleet/*.ex` sans dossier | les modules **foundation** : vocabulaire et validation purs, `deps: []` |
-| `lib/mix/tasks/lcars.*` | les outils du gate : `contracts.check` (75 murs), `topology`, `catalogue.verify`, `provenance.verify`, `sp.gen` ; et `test.view`, la lecture d'un témoin sans sa prose (voir `test/README.md`) |
+| `lib/mix/tasks/lcars.*` | les outils du gate : `contracts.check` (79 murs), `topology`, `catalogue.verify`, `provenance.verify`, `sp.gen` ; et `test.view`, la lecture d'un témoin sans sa prose (voir `test/README.md`) |
 | `bin/` | les launchers N0/N1 des pods, `fleet` (lancer la fleet), `lcars` (console opérateur), le rail de publication |
-| `etc/` | lancement et release : `fleet.env.template` (catalogue des env vars), `release.manifest` — les outils d'install (`deploy-release.sh`, `enroll-catalogue.sh`) vivent dans `deploy/lib/` |
+| `etc/` | lancement et release : `facts.env` (les FAITS de la machine, écrits une fois, lus par les quatre langages), `fleet.env.template` (catalogue des env vars), `release.manifest` — les outils d'install (`deploy-release.sh`, `enroll-catalogue.sh`) vivent dans `deploy/lib/` |
 | `config/` | `config.exs` défauts, `test.exs` baseline hermétique, `runtime.exs` lecture des env vars |
 | `priv/catalogue/`, `priv/catalogue-system/` | les deux catalogues embarqués : métier et mécanique système |
 | `priv/*/schema/`, `priv/cap_profile/baseline/` | matériel runtime, hors catalogue : contrats et planchers |
 | `priv/memory-x/` | Memory-X, feature gelée (prototype d'origine + profils v2.5, dont la conformité n'est tenue que par des témoins `skip`), lue par rien |
 | `services/` | ce qui tourne sur la machine après l'install, souvent root : convergeurs, consoles, deck, exécuteur de catalogue |
 | `vendor/token_saver/` | brique tierce vendorée, contrat dans son `VENDOR.md` |
-| `test/` | ExUnit (285 fichiers), bats des launchers et services (31), `shell_gate.sh`, `fixtures/forge/` (captures Gitea réelles) |
-| `git-hooks/` | pre-commit (stardate, en-têtes GO-7) et pre-push (pas de force-push sur les faces publiées) ; à installer par `install-hooks.sh` |
+| `test/` | ExUnit (320 fichiers), bats des launchers et services (51), python du bridge MCP (4), `shell_gate.sh`, `fixtures/forge/` (captures Gitea réelles) |
+| `git-hooks/` | pre-commit (l'en-tête des documents, aucun sur le code) et pre-push (pas de force-push sur les faces publiées) ; à installer par `install-hooks.sh` |
 
 ## Build, test, gate
 
@@ -120,12 +124,18 @@ Un pod est lancé par un launcher N0 choisi par `metadata.containment` du cap-pr
 `bin/bwrap_launch.sh` (défaut) projette le **sanctuaire** du pod, mounts en lecture seule, `/home`
 en tmpfs, credentials bindés ; `bin/host_launch.sh` (`containment: none`) tourne sur l'hôte sans
 sandbox, et un seul cap-profile canon y a droit, `admiral`, par le geste nommé `lcars admiral`.
-Tout autre chemin vers `containment: none` est refusé par `SpawnAdmission`. Les deux `exec`
+L'API refuse tout autre `containment: none` (`SpawnAdmission`). Une seule dérivation y mène aussi :
+l'architecte du dépôt de la fleet elle-même (`Fleet.Project.Architect.system_repo?/1`), lancé par
+`Fleet.Project.Architect` comme siège de la fleet (`CapProfile.as_system_seat/1`) — sur l'hôte, avec
+un home à lui sous son `pod_dir`, en classe de kill 0, toujours en vie. Les deux `exec`
 `bin/claude_launch.sh`, l'unique frontière vendor N1 : pas de module bridge, la frontière est le
 script. Un vendor de plus, c'est un `bin/<vendor>_launch.sh` de plus, même forme d'arguments.
 
 Le pod tourne sous l'UID de l'humain qui a lancé le BEAM, par héritage. Son `pod_dir` est
-`/home/<humain>/pods/pod_<id>`, `0700`. Un pod ne charge ni hooks ni `settings.json` humain : le
+`/home/<humain>/pods/pod_<id>`, `0700`. Son workspace (le clone) vit À CÔTÉ,
+`/home/<humain>/pods/.workspaces/pod_<id>/tree`, monté comme répertoire de travail hors de tout montage
+où le pod écrit : sous bwrap, le pod écrit dedans, jamais sur le chemin qui y mène
+(`Fleet.Layout.pod_workspace_path/1`). Un pod ne charge ni hooks ni `settings.json` humain : le
 sanctuaire ne monte que `plugins/` et `skills/`, et `pod_test.exs` le vérifie. Le `.claude/` de ce
 dépôt est pour l'agent qui édite le dépôt, jamais pour un pod.
 
@@ -141,7 +151,9 @@ pod → pilot enrichi, est un relais fonctionnel : ne pas le « simplifier ».
 Trois fichiers, dans cet ordre : `config/config.exs`, `config/<env>.exs`, `config/runtime.exs`.
 `runtime.exs` lit les env vars de l'humain (`~/.lcars/fleet.env`) et **tout son corps est sous
 `if config_env() != :test`** : hors de ce garde, `mix test` ouvrirait un port et le boot casserait.
-Toute config runtime nouvelle reste dans le garde.
+Toute config runtime nouvelle reste dans le garde. Le boot y appelle `Fleet.BootGuard.verify/1`
+(GUARD B : ni root, ni le siège, ni un uid hors des bornes du système) et lève ce qu'il rend — le
+jugement vit dans le module, que ses témoins jouent branche par branche, jamais ici.
 
 Toute la config vit sous `:lcars_fleet`, la clé préfixée par son domaine
 (`api_http_port`, `spawner_launch_backend`). Le préfixe évite une collision réelle entre `api` et
@@ -180,8 +192,11 @@ non circulaire.
 - **Logs.** `error` = perte réelle ou condition terminale ; `warning` = dégradé ou retry ; `info` =
   jalon de lifecycle ; les ticks nominaux sont silencieux. Le préfixe d'un message est le rail que
   l'opérateur greppe : un sous-module extrait loggue sous la façade de son rail.
-- **En-têtes shell** au format `SOURCE: / AUTHOR: / STARDATE: / STATUS:`. La stardate est posée
-  par le pre-commit de `git-hooks/` sur les fichiers stagés ; ne pas l'éditer à la main.
+- **En-têtes** : un document porte le sien (Date, Dernière révision, Statut, Référencé par), le
+  code n'en porte aucun — ni `SOURCE:`, ni `AUTHOR:`, ni date : git les tient, et le pourquoi d'un
+  changement est son message de commit. Ce que fait un script se dit dans son commentaire
+  d'ouverture. Le pre-commit de `git-hooks/` pose la date de révision des documents (une date, rien
+  d'autre) et refuse un en-tête de code ; la règle est la même pour tous les projets de la fleet.
 - **Langue.** Ce qui part avec le conteneur est en anglais : prose source, `@moduledoc`, noms, logs,
   messages de commit. Ce que le conteneur énonce à un opérateur suit sa langue : sortie CLI, dashboard,
   corps d'issues et de PR. Le package SP (`<catalogue>/sp_builder/**`, modop-bundles, texte des

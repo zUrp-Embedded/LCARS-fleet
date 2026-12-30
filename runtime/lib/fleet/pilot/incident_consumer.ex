@@ -9,14 +9,27 @@ defmodule Fleet.Pilot.IncidentConsumer do
   without a `:runner`, registry calls run synchronously. Refused task admission falls
   back inline; task death is logged, without replay here.
 
-  Successful or suppressed recurrence escalation can brake a pod result timeout:
-  add awaits-arch on its work ticket, then attempt to clear in-flight. Failed
-  escalation does not brake. The default brake logs returned errors and rescues
-  exceptions; injected callbacks and synchronous recording can still raise.
+  The brake takes a work ticket out of dispatch when the pods of ONE role on it
+  exceed their result delay (`result_timeout`) for the third time. It counts per
+  (repo, ticket, role), in this process: the role is read from the pod id
+  (`Fleet.PodId.parse_role/2`), the ticket from `payload["issue_id"]`, so a PR judge
+  counts for the PR's ticket. Neither the per-role recurrence signature nor the
+  registry's outcome (cooldown, failed escalation) decides it: a timeout seen once
+  on a ticket is chance, or a saturated host, and a looping ticket loops whatever
+  the cooldown. Other failure reasons are not counted. The count resets when the
+  brake fires and when a pod of that ticket and role completes (`pod.completed`); it
+  does not survive a restart, which can only delay a brake.
+
+  The default brake adds awaits-arch, posts a system comment naming the cause, the
+  role, the count and the last pod, carrying `Fleet.Forge.Protocol.result_timeout_brake_marker/2`
+  (the arch inbox's verdict), then attempts to clear in-flight. A failed comment does
+  not undo the label; a failed label posts nothing. Returned errors are logged and
+  exceptions rescued; injected callbacks and synchronous recording can still raise.
 
   Seams: `:subscribe` (default true), `:routing_fun` (Bus routing), `:record_fun`
   (record_or_escalate/4), `:escalate_fun` (escalate_gated/5), `:brake_fun`
-  (default_brake/3) and `:runner` (a function accepting the work closure).
+  (default_brake/3, called with repo, ticket number and the brake detail) and
+  `:runner` (a function accepting the work closure).
   """
 
   use GenServer
@@ -27,7 +40,23 @@ defmodule Fleet.Pilot.IncidentConsumer do
   # Separate from the completion pool; started by Pilot.Application.
   @task_supervisor Fleet.Pilot.IncidentConsumer.TaskSupervisor
 
-  defstruct record_fun: nil, escalate_fun: nil, runner: nil, routing_fun: nil, brake_fun: nil
+  # Result timeouts of one role on one ticket before the brake fires (architect, 2026-11-14).
+  @brake_threshold 3
+
+  defstruct record_fun: nil,
+            escalate_fun: nil,
+            runner: nil,
+            routing_fun: nil,
+            brake_fun: nil,
+            timeouts: %{}
+
+  @typedoc "What the brake is told: the counted cause and the pod that tipped it."
+  @type brake_detail :: %{
+          reason: String.t(),
+          role: String.t(),
+          count: pos_integer(),
+          pod_id: String.t()
+        }
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -73,13 +102,16 @@ defmodule Fleet.Pilot.IncidentConsumer do
   @impl GenServer
   # Classification comes from routing data; unrelated events are ignored.
   def handle_info(%Fleet.Event{source: source, type: type, payload: p} = ev, state) do
-    case Map.get(state.routing_fun.(), {source, type}) do
-      %{action: :incident, incident: inc} ->
-        handle_incident(state, inc, p, ev)
+    state = reset_on_completion(state, ev)
 
-      _ ->
-        :ok
-    end
+    state =
+      case Map.get(state.routing_fun.(), {source, type}) do
+        %{action: :incident, incident: inc} when is_map(p) ->
+          handle_incident(state, inc, p, ev)
+
+        _ ->
+          state
+      end
 
     {:noreply, state}
   end
@@ -110,9 +142,12 @@ defmodule Fleet.Pilot.IncidentConsumer do
         case Map.get(inc, :gate, :recurrence) do
           :immediate ->
             escalate_immediate(state, inc, subject, payload["reason"], reg_opts)
+            state
 
           _recurrence ->
-            record(state, inc.op, subject, payload["reason"], reg_opts, payload)
+            {brake, state} = count_timeout(state, inc.op, payload)
+            record(state, inc.op, subject, payload["reason"], reg_opts, brake)
+            state
         end
 
       _ ->
@@ -120,6 +155,8 @@ defmodule Fleet.Pilot.IncidentConsumer do
           "IncidentConsumer: routed incident #{ev.type} carries no #{inspect(inc.subject)} " <>
             "subject — producer bug, NOT recorded (a nil subject would collapse the dedup signature)"
         )
+
+        state
     end
   end
 
@@ -152,91 +189,153 @@ defmodule Fleet.Pilot.IncidentConsumer do
     (state.runner || (&run_sync/1)).(exec)
   end
 
-  defp record(state, op, pod_id, reason, reg_opts, payload) do
+  defp record(state, op, pod_id, reason, reg_opts, brake) do
     exec = fn ->
-      case state.record_fun.(op, pod_id, reason, reg_opts) do
-        :recorded ->
-          Logger.info(
-            "IncidentConsumer: #{op}.failed #{pod_id} → incident recorded (#{inspect(reason)})"
-          )
-
-        {:escalated, _} ->
-          Logger.warning(
-            "IncidentConsumer: #{op}.failed #{pod_id} RECURRENT → escalated (#{inspect(reason)})"
-          )
-
-          maybe_brake(state, op, reason, payload)
-
-        {:escalation_failed, e} ->
-          Logger.error(
-            "IncidentConsumer: #{op}.failed #{pod_id} RECURRENT but escalation FAILED — NO sysadmin " <>
-              "issue created (forge down?): #{inspect(e)}"
-          )
-
-        {:recorded_volatile, e} ->
-          Logger.error(
-            "IncidentConsumer: #{op}.failed #{pod_id}: incident in MEMORY only — WAL write FAILED " <>
-              "(#{inspect(e)}): NOT durable cross-session until the async forge sync absorbs it " <>
-              "(a crash before the sync would lose the recurrence)"
-          )
-
-        {:record_failed, e} ->
-          Logger.error(
-            "IncidentConsumer: #{op}.failed #{pod_id}: incident NOT recorded (registry unavailable): #{inspect(e)}"
-          )
-
-        {:escalation_suppressed, issue} ->
-          # Count/last_seen still advance under cooldown; log repeats at debug level.
-          Logger.debug(
-            "IncidentConsumer: #{op}.failed #{pod_id} recurrent under cooldown — noted, " <>
-              "existing issue #{inspect(issue)} carries the alarm"
-          )
-
-          # Cooldown suppresses sysadmin issue creation, not the work-ticket brake.
-          maybe_brake(state, op, reason, payload)
-
-        other ->
-          Logger.warning(
-            "IncidentConsumer: #{op}.failed #{pod_id} → unexpected outcome #{inspect(other)}"
-          )
+      try do
+        log_outcome(state.record_fun.(op, pod_id, reason, reg_opts), op, pod_id, reason)
+      after
+        run_brake(state, brake)
       end
     end
 
     (state.runner || (&run_sync/1)).(exec)
   end
 
-  # Restrict braking to pod result timeouts: other recurrent failures may be
-  # recoverable through rework. A sysadmin issue alone does not stop redispatch.
-  defp maybe_brake(state, "pod", reason, payload) when is_map(payload) do
-    with true <- timeout_reason?(reason),
-         repo when is_binary(repo) <- payload["repo"],
-         {:ok, number} <- Fleet.Pilot.IssueId.parse(payload["issue_id"] || "") do
-      state.brake_fun.(repo, number, reason)
-    else
-      _ -> :ok
+  defp log_outcome(outcome, op, pod_id, reason) do
+    case outcome do
+      :recorded ->
+        Logger.info(
+          "IncidentConsumer: #{op}.failed #{pod_id} → incident recorded (#{inspect(reason)})"
+        )
+
+      {:escalated, _} ->
+        Logger.warning(
+          "IncidentConsumer: #{op}.failed #{pod_id} RECURRENT → escalated (#{inspect(reason)})"
+        )
+
+      {:escalation_failed, e} ->
+        Logger.error(
+          "IncidentConsumer: #{op}.failed #{pod_id} RECURRENT but escalation FAILED — NO sysadmin " <>
+            "issue created (forge down?): #{inspect(e)}"
+        )
+
+      {:recorded_volatile, e} ->
+        Logger.error(
+          "IncidentConsumer: #{op}.failed #{pod_id}: incident in MEMORY only — WAL write FAILED " <>
+            "(#{inspect(e)}): NOT durable cross-session until the async forge sync absorbs it " <>
+            "(a crash before the sync would lose the recurrence)"
+        )
+
+      {:record_failed, e} ->
+        Logger.error(
+          "IncidentConsumer: #{op}.failed #{pod_id}: incident NOT recorded (registry unavailable): #{inspect(e)}"
+        )
+
+      {:escalation_suppressed, issue} ->
+        # Count/last_seen still advance under cooldown; log repeats at debug level.
+        Logger.debug(
+          "IncidentConsumer: #{op}.failed #{pod_id} recurrent under cooldown — noted, " <>
+            "existing issue #{inspect(issue)} carries the alarm"
+        )
+
+      other ->
+        Logger.warning(
+          "IncidentConsumer: #{op}.failed #{pod_id} → unexpected outcome #{inspect(other)}"
+        )
     end
   end
 
-  defp maybe_brake(_state, _op, _reason, _payload), do: :ok
+  defp run_brake(_state, nil), do: :ok
+
+  defp run_brake(state, {repo, number, detail}), do: state.brake_fun.(repo, number, detail)
+
+  # Restrict braking to pod result timeouts: other recurrent failures may be
+  # recoverable through rework. A sysadmin issue alone does not stop redispatch.
+  # Counted here, in the GenServer, before the work closure: concurrent closures
+  # must not lose increments, and the brake must not wait on the registry.
+  defp count_timeout(state, "pod", payload) do
+    with true <- timeout_reason?(payload["reason"]),
+         {:ok, {repo, number, role} = key} <- ticket_key(payload) do
+      count = Map.get(state.timeouts, key, 0) + 1
+
+      if count >= @brake_threshold do
+        detail = %{
+          reason: to_string(payload["reason"]),
+          role: role,
+          count: count,
+          pod_id: payload["pod_id"]
+        }
+
+        {{repo, number, detail}, %{state | timeouts: Map.delete(state.timeouts, key)}}
+      else
+        Logger.info(
+          "IncidentConsumer: result_timeout #{repo}##{number} (#{role}) " <>
+            "#{count}/#{@brake_threshold} avant frein"
+        )
+
+        {nil, %{state | timeouts: Map.put(state.timeouts, key, count)}}
+      end
+    else
+      _ -> {nil, state}
+    end
+  end
+
+  defp count_timeout(state, _op, _payload), do: {nil, state}
+
+  # A result rendered by a pod of that ticket and role ends the streak. The completion
+  # payload names its repository under `repository.full_name` (CompletedPayload).
+  defp reset_on_completion(state, %Fleet.Event{type: :"pod.completed", payload: p})
+       when is_map(p) do
+    repo =
+      case p do
+        %{"repository" => %{"full_name" => full_name}} -> full_name
+        _ -> p["repo"]
+      end
+
+    case ticket_key(Map.put(p, "repo", repo)) do
+      {:ok, key} -> %{state | timeouts: Map.delete(state.timeouts, key)}
+      :error -> state
+    end
+  end
+
+  defp reset_on_completion(state, _ev), do: state
+
+  # An issue number needs its repository, and the role comes from the pod id.
+  defp ticket_key(payload) do
+    with repo when is_binary(repo) <- payload["repo"],
+         pod_id when is_binary(pod_id) <- payload["pod_id"],
+         issue_id when is_binary(issue_id) <- payload["issue_id"],
+         {:ok, number} <- Fleet.Pilot.IssueId.parse(issue_id),
+         {:ok, role} <- Fleet.PodId.parse_role(pod_id, repo) do
+      {:ok, {repo, number, role}}
+    else
+      _ -> :error
+    end
+  end
 
   # Match the bus reason's textual category by substring.
-  defp timeout_reason?(reason), do: to_string(reason) =~ "result_timeout"
+  defp timeout_reason?(reason) when is_binary(reason) or is_atom(reason),
+    do: to_string(reason) =~ "result_timeout"
+
+  defp timeout_reason?(_), do: false
 
   @doc false
   # Returned errors and exceptions are logged; throws and exits are not caught.
-  @spec default_brake(String.t(), integer(), term()) :: :ok
+  @spec default_brake(String.t(), integer(), brake_detail()) :: :ok
+  @spec default_brake(String.t(), integer(), brake_detail(), module()) :: :ok
   # The brake callback is injectable at the consumer; its default uses Forge.Client.
   # Unlike MCP boundary indirection, another configurable client adds no boundary here.
-  def default_brake(repo, number, reason) do
-    forge = Fleet.Forge.Client
-
+  # The fourth argument, the forge client module, is a test seam.
+  def default_brake(repo, number, detail, forge \\ Fleet.Forge.Client) do
     case forge.add_label(repo, number, Fleet.Labels.awaits_arch(), []) do
       {:ok, _} ->
         Logger.warning(
-          "IncidentConsumer: FREIN — #{repo}##{number} sort du dispatch (#{inspect(reason)} " <>
-            "recurrent) : `#{Fleet.Labels.awaits_arch()}` pose, l'arch tranche"
+          "IncidentConsumer: FREIN — #{repo}##{number} sort du dispatch (#{detail.reason} " <>
+            "x#{detail.count}, role #{detail.role}, dernier pod #{detail.pod_id}) : " <>
+            "`#{Fleet.Labels.awaits_arch()}` pose, l'arch tranche"
         )
 
+        post_brake_comment(forge, repo, number, detail)
         clear_in_flight(forge, repo, number)
         :ok
 
@@ -252,6 +351,39 @@ defmodule Fleet.Pilot.IncidentConsumer do
     e ->
       Logger.error("IncidentConsumer: FREIN a leve sur #{repo}##{number} : #{inspect(e)}")
       :ok
+  end
+
+  @doc false
+  # The arch inbox shows this body as the ticket's verdict (`escalation_verdict/3`).
+  @spec brake_comment(integer(), brake_detail()) :: String.t()
+  def brake_comment(number, detail) do
+    "**Système** — ⚠ Frein `#{detail.reason}` : les pods `#{detail.role}` de ce ticket ont " <>
+      "dépassé leur délai de résultat #{detail.count} fois de suite (dernier pod : " <>
+      "`#{detail.pod_id}`). Le ticket sort du dispatch : `#{Fleet.Labels.awaits_arch()}` est " <>
+      "posé. Un délai dépassé peut venir du ticket (le pod tourne en rond) comme de l'hôte " <>
+      "(mémoire saturée, pods tués) : lis le journal du dernier pod avant de relancer. Lever " <>
+      "`#{Fleet.Labels.awaits_arch()}` remet le ticket au dispatch, compteur à zéro.\n\n" <>
+      Fleet.Forge.Protocol.result_timeout_brake_marker(number, detail.role)
+  end
+
+  # System-authored: the incident has no role identity. Best effort, after the label.
+  defp post_brake_comment(forge, repo, number, detail) do
+    case forge.post_comment(repo, number, brake_comment(number, detail), []) do
+      {:ok, _} ->
+        :ok
+
+      {:error, e} ->
+        Logger.error(
+          "IncidentConsumer: FREIN pose mais commentaire NON poste sur #{repo}##{number} " <>
+            "(#{inspect(e)}) — l'arch verra le label sans sa cause"
+        )
+    end
+  rescue
+    e ->
+      Logger.error(
+        "IncidentConsumer: FREIN pose mais commentaire a leve sur #{repo}##{number} : " <>
+          "#{inspect(e)}"
+      )
   end
 
   # Clear in-flight after awaits-arch to avoid orphan-lock reconciliation.

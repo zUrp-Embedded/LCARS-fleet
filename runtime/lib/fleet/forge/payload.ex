@@ -26,6 +26,7 @@ defmodule Fleet.Forge.Payload do
     head_ref: ["head", "ref"],
     head_sha: ["head", "sha"],
     base_ref: ["base", "ref"],
+    base_sha: ["base", "sha"],
     labels: ["labels"],
     label_names: ["labels"],
     assignee_login: ["assignee", "login"],
@@ -94,6 +95,11 @@ defmodule Fleet.Forge.Payload do
   @doc false
   @spec base_ref(t()) :: String.t() | nil
   def base_ref(p), do: get(p, :base_ref)
+
+  # The tip of the base branch when the PR was read, not the PR's merge base (`merge_base`).
+  @doc false
+  @spec base_sha(t()) :: String.t() | nil
+  def base_sha(p), do: get(p, :base_sha)
 
   # Liste brute pour les fonctions forge telles route_from_labels/1 ; entrees non validees.
   @doc false

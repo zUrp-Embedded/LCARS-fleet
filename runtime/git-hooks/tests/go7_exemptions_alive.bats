@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/git-hooks/tests/go7_exemptions_alive.bats
-# AUTHOR: drdree
-# STARDATE: 2026-08-14
-# STATUS: bats tests for pre-commit GO-7 exemptions — aucune clause d'exemption ne survit a son sujet
+# bats tests for pre-commit GO-7 exemptions — aucune clause d'exemption ne survit a son sujet
 #
 # CE QUE CE MUR GARDE. `is_ipc_exception` porte les clauses qui exemptent un fichier de l'en-tete
 # GO-7. Une clause qui ne matche AUCUN fichier suivi n'exempte rien : elle se lit comme couvrant une

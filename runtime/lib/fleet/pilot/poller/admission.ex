@@ -84,6 +84,17 @@ defmodule Fleet.Pilot.Poller.Admission do
     admit(fn -> {:skipped, reason} end, opts, issue_number, current_wait, acc)
   end
 
+  @doc """
+  Accounts a refusal like refuse/5 and leaves the ticket's wait label untouched: the
+  caller knows the refusal's reason but keeps a diagnosis it chose not to re-read.
+  """
+  @spec refuse_keeping_wait(atom() | tuple(), keyword(), Lease.tally()) ::
+          {Lease.tally(), boolean()}
+  def refuse_keeping_wait(reason, opts, acc) do
+    # A nil issue number is the documented no-write path of admit/5.
+    refuse(reason, opts, nil, nil, acc)
+  end
+
   # Count all successful result shapes, including PR merge/adoption, in one place.
   defp account({:ok, _}, acc), do: %{acc | dispatched: acc.dispatched + 1}
   defp account({:skipped, _reason}, acc), do: %{acc | skipped: acc.skipped + 1}

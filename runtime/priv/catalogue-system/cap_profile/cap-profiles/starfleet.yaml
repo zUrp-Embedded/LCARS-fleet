@@ -2,8 +2,9 @@
 # Contract: this file + Fleet.CapProfile (@moduledoc, current SSoT).
 # Schema: ../../schema/cap-profile.json
 #
-# starfleet = the GLOBAL fleet orchestrator (front-desk + project organizer) — the user-facing
-# FLEET-LEVEL controller. SANDBOXED (bwrap) like a briefing role: it reads project code to frame and
+# starfleet = the GLOBAL fleet orchestrator (front-desk + project organizer + fleet operator: it
+# reads any project's tickets, CI and logs and nudges them through named, traced gestures) — the
+# user-facing FLEET-LEVEL controller. SANDBOXED (bwrap) like a briefing role: it reads project code to frame and
 # organizes repos, so it belongs INSIDE the sanctuary (the world is protected from it, and its doctrine
 # is protected from the human's ~/.claude). NO root / NO host-native — the machine-tending concern
 # (systemd/ACL/provisioning) belongs to `admiral`, the host-native seat; starfleet is a plain bwrap pod.
@@ -20,15 +21,18 @@ metadata:
   # ⚖ ARBITRAGE USER 2026-09-05, et le critere est nomme : PEU DE FRICTION POUR L'HUMAIN. Une liste
   # d'hotes ne supprime pas la friction, elle la deplace — un hote manquant fait echouer le pod en
   # SILENCE, et c'est l'humain qui doit lire un warning pour decouvrir lequel, puis revenir. Sur une
-  # boite auto-hebergee ou ce siege ne sert qu'une personne, l'arbitrage est de retirer le mur
+  # machine auto-hebergee ou ce siege ne sert qu'une personne, l'arbitrage est de retirer le mur
   # d'hotes plutot que d'entretenir une liste que personne ne peut finir.
   #
   # Ce que ca NE retire PAS : le pod reste scelle (aucun namespace reseau), sort par son proxy
   # CONNECT, ne resout aucun nom lui-meme, et une requete hors tunnel reste refusee. Le proxy passe
   # de mur a point d'observation, et `Egress.provision/3` en trace une ligne par vie de pod.
   #
-  # Tous les autres roles restent au defaut `vendor-only` : leur matiere de reference arrive par
-  # leur brief, leur lot, ou la face montee. C'est une DECLARATION, pas une derivation.
+  # ⚠ CETTE PHRASE DISAIT « tous les autres roles restent au defaut vendor-only » : ce n'est plus
+  # vrai depuis le 2026-09-17 (⚖ user). TOUS les roles spawnables declarent `open`, chacun dans son
+  # fichier, et la mecanique d'egress reste entiere derriere. Ce qui ne change pas, c'est la forme :
+  # une DECLARATION par profil, pas une derivation : refermer un role, c'est une ligne dans SON
+  # fichier, et personne n'a a deviner ce que la fleet autorise.
   network: open
   # Role identity (the metadata IS the single source of the WHAT): role_index = role slot in the
   # UUID — and 0 IS starfleet, the ONLY fleet-scoped pod (repo 0000 in its UUID, kill_class 0 →
@@ -38,7 +42,7 @@ metadata:
   # NO forge identity (the EXPLICIT declaration of the one asymmetry, BL-6-45): starfleet holds
   # no forge account and no role token — every forge write it causes goes through the SYSTEM
   # (its MCP tools delegate; zero as_role("starfleet") site, measured). The four-list equality
-  # check (catalogue == forge.tf == ROLES == PROV_ROLES) excludes it on THIS field — the
+  # check (catalogue == forge.tf == ROLES) excludes it on THIS field — the
   # asymmetry lives here, in the data, never as an exception coded into the control.
   forge_identity: false
   # Large focal length (cf. DESIGN-carte-des-roles §2/§5): starfleet sees the WHOLE project space.
@@ -88,7 +92,7 @@ spec:
       - WebFetch       # PascalCase: native Claude Code tool, allowed pod-side
       - WebSearch
       - ToolSearch     # loads the deferred tools (Monitor, mcp__fleet__*)
-      - Monitor        # wake-by-flag (watch.sh) — wake without content send-keys
+      - Monitor        # watches a background process (the wake is a harness hook)
       # 6-136 — MÊME RAISON QUE POUR L'ARCHITECT, ET C'EST LE MÊME MODOP. `brainstorming` est en
       # `modop_set.optional` ici aussi et ordonne un `TodoWrite` que ce rôle n'avait pas. Sous
       # `--permission-mode default`, l'absence ne fait pas éviter l'outil : elle fait PROMPTER, et
@@ -117,7 +121,12 @@ spec:
       - mcp__fleet__project_revise_card  # BL-6-29: revise an engraved card (human chooses, future tickets only)
       - mcp__fleet__project_close        # BL-6-30: park a project (marker issue; running brick finishes, next never starts)
       - mcp__fleet__project_adopt        # BL-6-32: publish a disk-only project (inverse of import; local content never overwritten)
-      - mcp__fleet__project_publish      # phase-2: publish a LINKED project OUT to its external forge (gh/glab, rolling PR/MR, async). Onboarder-gated; starfleet emits the request, the token stays host-side, never in a pod. Was UNREACHABLE (tool existed, no grant) — this line is the fix.
+      # ⚖ capitaine : l'architecte du projet publie et contribue (K1, 2026-11-09 : le capitaine approuve
+      # la contribution dans le sas, le systeme l'envoie), et lier reste au terminal de l'humain.
+      # Aucun de ces gestes n'est donc ici, ni la liaison ; starfleet garde les deux lectures, l'etat
+      # d'une publication et celui d'une contribution, sans pouvoir agir (voulu).
+      - mcp__fleet__publish_info         # read the binding + the LAST publication's outcome, on any project: starfleet reports it to the human, it does not act on it
+      - mcp__fleet__contribute_info      # read a project's correspondents + the LAST outcome + each sas, on any project: starfleet links the correspondents (console `contribute link|unlink`), it does not contribute
       # LES DEUX VERBES DU DEPOT, et leur absence ici etait un piege actif : le SP de ce role decrit
       # le flux depuis le 2026-08-11, et un outil hors `allowedTools` sous `--permission-mode
       # default` ne se contente pas d'etre absent — il PROMPTE, et le pod GELE en attendant une
@@ -131,8 +140,48 @@ spec:
       # projet qui n'a rien declare n'est pas un projet qui a choisi le defaut.
       - mcp__fleet__project_list        # BL : l'inventaire avec sa carte, sa source et son etat
       - mcp__fleet__project_import  # BL-6-31: repatriate from GitHub/GitLab (adoption gate: foreign .claude refused, CLAUDE.md filtered)
-      - mcp__fleet__forge_list          # les forges externes du pool de l'humain (read-only) — pour proposer un lien de publish
-      - mcp__fleet__forge_link        # lie un projet a une forge (ecrit le binding) — intention reversible, PAS un push (approve + merge restent les gates)
+      - mcp__fleet__forge_list          # les forges externes du pool de l'humain (read-only) — pour lui proposer ou publier, il lie a son terminal
+      # ⚖ USER 2026-10-10 — L'OPERATEUR DE LA FLEET. Sans eux, ce role ne voyait rien de ce qui
+      # casse (ni CI, ni logs, ni tickets bloques) et l'humain ouvrait un Claude nu dans son home
+      # pour le faire : sans sandbox, avec tous ses droits, sans trace. La friction ne protegeait
+      # rien, elle deplacait le travail vers l'agent le moins borne de la machine. LECTURE large ;
+      # GESTES nommes, etroits, executes cote runtime sous l'identite systeme et TRACES (log + un
+      # commentaire signe sur le ticket) — aucun ne reecrit, ne supprime, ne merge, ne publie.
+      - mcp__fleet__fleet_ticket_list       # lire : tickets / PR ouvertes de tout projet, filtre par etiquette
+      - mcp__fleet__fleet_ticket_get       # lire : un ticket ou une PR en entier (fil, etat de merge)
+      - mcp__fleet__fleet_ci_runs       # lire : les runs de CI d'un projet
+      - mcp__fleet__fleet_ci_log        # lire : les jobs d'un run et la fin de leurs logs
+      - mcp__fleet__fleet_pods          # lire : les pods vivants
+      - mcp__fleet__fleet_log           # lire : la fin du journal durable de la fleet
+      - mcp__fleet__fleet_ci_rerun      # geste : relancer un run termine
+      - mcp__fleet__fleet_release       # geste : lever lcars-in-flight orphelin ou lcars-awaits-arch
+      - mcp__fleet__fleet_comment       # geste : poster les mots de l'humain, signe, sans marqueur
+      - mcp__fleet__upstream_snapshot   # geste : copie de lecture d'une ref de l'amont dans la face workshop
+      # ⚖ USER 2026-10-10 — « starfleet GERE le systeme et les repos : il fait tout ce que le tool
+      # lcars fait, en appelant le tool ». La console de l'humain, lancee cote runtime sous son
+      # identite (gh/glab, ~/.lcars) : le jeton ne rentre jamais dans le pod. Seuls `admiral` (la
+      # porte hors sandbox) et `attach` (un terminal) restent a l'humain ; un geste exige sa raison
+      # et est refuse pendant un work-item (le texte d'un ticket n'actionne pas la console).
+      - mcp__fleet__lcars
+      # ⚖ USER 2026-10-10 — « arrete de me faire ouvrir chaque fonction a la main » : les deux outils
+      # onboarder qui manquaient a l'operateur. Le frein d'urgence (il FERME ce qui est en vol, ne
+      # tue rien) et la remise du rail CI d'un projet a l'etat du modele (une copie perimee de la
+      # sonde, par exemple). `project_delete` reste hors du profil : desarme par defaut, et une
+      # suppression ne se rattrape pas.
+      - mcp__fleet__emergency_stop
+      - mcp__fleet__project_reset_ci_rail
+      # ⚖ USER 2026-10-10 — LES ORGS SONT MENEES PAR CE ROLE, pas par l'architecte de leur site : il
+      # voit deja le code de tous les membres (ses montages), il parle deja a l'humain du portefeuille,
+      # et un architecte detourne de son projet unique faisait un mauvais chef d'org. Chaque outil
+      # refuse tant que son interrupteur est eteint (LCARS_ORG, _MANDATES, _ROUTING, _CAMPAIGNS).
+      - mcp__fleet__org_list             # lire : les orgs, leur charte, leurs membres, les interrupteurs
+      - mcp__fleet__org_issue_create     # un mandat dans un membre
+      - mcp__fleet__org_issue_get
+      - mcp__fleet__org_issue_comment    # signe de l'org, sans marqueur
+      - mcp__fleet__org_issue_retire
+      - mcp__fleet__org_campaign_open
+      - mcp__fleet__org_campaign_status
+      - mcp__fleet__org_campaign_close
     disallowedTools:
       - web_search
       - web_fetch
@@ -146,8 +195,9 @@ spec:
   knowledge:
     # Pruned 2026-08-02 (BL-6-22): memory-query/brainstorming/plan named skills that never
     # existed (cf. architect.yaml, same note). card-revision is the FIRST real one — the
-    # card-revision interview for revise_project_card (BL-6-29's skill half), mounted RO at
-    # ~/.claude/skills/card-revision by the launcher.
+    # card-revision interview for revise_project_card (BL-6-29's skill half). The launcher mounts
+    # it read-only in the pod's catalogue plugin (`--plugin-dir`), where the model sees it as
+    # `lcars-catalogue:card-revision`.
     skills:
       - card-revision
     monk_registry: null

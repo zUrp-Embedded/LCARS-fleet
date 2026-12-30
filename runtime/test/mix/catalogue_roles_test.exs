@@ -64,15 +64,17 @@ defmodule Mix.Tasks.Lcars.CatalogueRolesTest do
   end
 
   describe "le contrat de flux — RIEN QUE la charge utile sur stdout" do
-    test "les noms sortent sur stdout, un par ligne, et rien d'autre" do
+    test "les LOGINS de role sortent sur stdout, un par ligne, et rien d'autre" do
       sortie = ExUnit.CaptureIO.capture_io(fn -> Roles.run([@catalogue]) end)
 
       lignes = String.split(sortie, "\n", trim: true)
-      assert "engineer" in lignes
-      assert "architect" in lignes
+      assert "fleet_engineer" in lignes
+      assert "system_architect" in lignes
+      refute "engineer" in lignes, "un nom de role nu n'est pas un compte : #{inspect(lignes)}"
 
-      assert Enum.all?(lignes, &Regex.match?(~r/^[a-z][a-z0-9_]*$/, &1)),
-             "stdout doit ne porter QUE des noms de role : #{inspect(lignes)}"
+      # <catalogue>_<role>, chaque moitie en kebab-case : `web-demo_designer` est un login legal
+      assert Enum.all?(lignes, &Regex.match?(~r/^[a-z0-9][a-z0-9-]*_[a-z0-9][a-z0-9-]*$/, &1)),
+             "stdout doit ne porter QUE des logins de role : #{inspect(lignes)}"
     end
 
     test "--tfvars sort du JSON, et il PARSE" do
@@ -125,7 +127,7 @@ defmodule Mix.Tasks.Lcars.CatalogueRolesTest do
     @tag :tmp_dir
     test "catalogue LISIBLE mais sans role METIER → exit 1 : rien a enroller n'est pas un succes",
          %{tmp_dir: tmp} do
-      # Exercise empty business roles through tfvars; list/1 also includes system roles.
+      # Exercise empty business roles through tfvars; logins/1 also includes system roles.
       vide = Path.join(tmp, "vide")
       File.mkdir_p!(Path.join(vide, "cap_profile/cap-profiles"))
 

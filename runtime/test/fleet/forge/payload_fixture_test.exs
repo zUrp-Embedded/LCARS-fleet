@@ -22,6 +22,7 @@ defmodule Fleet.Forge.PayloadFixtureTest do
     head_ref: "lcars/issue-7-engineer",
     head_sha: String.duplicate("a", 40),
     base_ref: "main",
+    base_sha: String.duplicate("b", 40),
     label_names: ["lcars-in-flight", "stage/review"],
     assignee_login: "qualifier",
     author_login: "engineer",

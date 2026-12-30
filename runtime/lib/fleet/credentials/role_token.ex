@@ -10,12 +10,13 @@ defmodule Fleet.Credentials.RoleToken do
   @default_dir "/opt/lcars/var/tokens"
 
   @doc """
-  Returns an authority-issued role token, or nil for failed login/token resolution.
-  Errors are warning-logged; non-string input returns nil silently. No system fallback or
+  Returns an authority-issued role token, or nil for failed login/token resolution. The role is
+  a `Fleet.CapProfile.role_ref/0`: `{catalogue, role}`, or a bare name when unambiguous.
+  Errors are warning-logged; other input returns nil silently. No system fallback or
   token cache is supplied. Catalogue-map and Authority exceptions can propagate.
   """
-  @spec token(String.t() | nil) :: String.t() | nil
-  def token(role) when is_binary(role) do
+  @spec token(Fleet.CapProfile.role_ref() | nil) :: String.t() | nil
+  def token(role) when is_binary(role) or is_tuple(role) do
     case Fleet.CapProfile.forge_login(role) do
       {:ok, login} -> ask_authority(role, login)
       {:error, reason} -> no_login(role, reason)
@@ -30,9 +31,9 @@ defmodule Fleet.Credentials.RoleToken do
   distinguish provisioning defects from retryable authority/forge outages; success still
   contains a secret, and each call makes a fresh request rather than retrieving a past cause.
   """
-  @spec token_result(String.t() | nil) ::
+  @spec token_result(Fleet.CapProfile.role_ref() | nil) ::
           {:ok, String.t()} | {:error, Fleet.Credentials.Authority.cause() | :no_forge_login}
-  def token_result(role) when is_binary(role) do
+  def token_result(role) when is_binary(role) or is_tuple(role) do
     case Fleet.CapProfile.forge_login(role) do
       {:ok, login} -> Fleet.Credentials.Authority.token(login)
       {:error, _reason} -> {:error, :no_forge_login}
@@ -47,8 +48,8 @@ defmodule Fleet.Credentials.RoleToken do
   Account-prefixed filenames avoid collapsing different account identities onto a bare role path.
   Fixtures use this naming helper; runtime token requests leave file lookup to the authority.
   """
-  @spec path_for(String.t()) :: {:ok, Path.t()} | :error
-  def path_for(role) when is_binary(role) do
+  @spec path_for(Fleet.CapProfile.role_ref()) :: {:ok, Path.t()} | :error
+  def path_for(role) when is_binary(role) or is_tuple(role) do
     with {:ok, login} <- Fleet.CapProfile.forge_login(role),
          true <- path_safe?(login) do
       {:ok, Path.join(dir(), "#{login}.gitea_token")}

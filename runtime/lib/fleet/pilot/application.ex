@@ -6,7 +6,8 @@ defmodule Fleet.Pilot.Application do
   alias Fleet.Workflow.Loader
 
   @moduledoc """
-  Pilot supervisor. Always starts the Forge Finch pool and optionally OpsObjectSync;
+  Pilot supervisor. Always starts the Forge Finch pool and optionally OpsObjectSync, the
+  session cost writer that writes through it and the vendor contract probe (`VendorProbe`);
   step processes are enabled by :pilot_step_dispatch?. Step boot requires
   :pilot_forge[:base_url], publishes the workflow image and checks catalogue, signer
   and verdict-schema prerequisites before returning child specs.
@@ -29,7 +30,10 @@ defmodule Fleet.Pilot.Application do
   @impl Supervisor
   def init(_init_arg) do
     # CI-11: MCP brief writes require the ops serializer outside step mode too.
-    children = [forge_finch_spec()] ++ ops_object_sync_child() ++ step_children()
+    children =
+      [forge_finch_spec()] ++
+        ops_object_sync_child() ++
+        session_cost_writer_child() ++ vendor_probe_child() ++ step_children()
 
     # Children resolve collaborators by name, so one-for-one recovery is sufficient.
     opts = [
@@ -45,6 +49,22 @@ defmodule Fleet.Pilot.Application do
   defp ops_object_sync_child do
     if Application.get_env(:lcars_fleet, :pilot_start_ops_object_sync, true),
       do: [Fleet.Workflow.OpsObjectSync],
+      else: []
+  end
+
+  # Writes the session cost records into each project's ops (after the serializer it writes
+  # through) — always-on in prod, OFF in test like the serializer.
+  defp session_cost_writer_child do
+    if Application.get_env(:lcars_fleet, :pilot_start_session_cost_writer, true),
+      do: [Fleet.Workflow.SessionCostWriter],
+      else: []
+  end
+
+  # The vendor contract probe, played at boot and on each new binary, whether or not the step rail
+  # runs: pods launch outside it too. OFF in test, where the binary stands in as `true`.
+  defp vendor_probe_child do
+    if Application.get_env(:lcars_fleet, :pilot_start_vendor_probe, true),
+      do: [Fleet.Pilot.VendorProbe],
       else: []
   end
 
@@ -156,12 +176,19 @@ defmodule Fleet.Pilot.Application do
       poller: Fleet.Pilot.Poller,
       step_run_consumer: StepRunConsumer,
       step_run_task_supervisor: StepRunConsumer.task_supervisor(),
+      completions_in_flight: Fleet.Pilot.CompletionsInFlight,
       incident_registry: Fleet.Pilot.IncidentRegistry,
       incident_consumer: IncidentConsumer,
       incident_task_supervisor: IncidentConsumer.task_supervisor(),
       worktree_sync: Fleet.Project.WorktreeSync,
-      arch_feed: Fleet.Pilot.ArchFeed
-    ]
+      arch_feed: Fleet.Pilot.ArchFeed,
+      main_ci_watch: Fleet.Pilot.MainCiWatch
+    ] ++ arch_mail_processes()
+  end
+
+  # Probed when started, and started only when the fleet declares an exchange folder.
+  defp arch_mail_processes do
+    if Fleet.Pilot.ArchMail.enabled?(), do: [arch_mail: Fleet.Pilot.ArchMail], else: []
   end
 
   # Disabled step mode yields no step children; enabled mode must validate required configuration.
@@ -196,6 +223,7 @@ defmodule Fleet.Pilot.Application do
     require_signer_tokens!()
     validate_workshop_card!()
     validate_default_card_loads!()
+    validate_doc_bound!()
 
     # Resolve ingest schemas at boot so a broken artifact fails before the first verdict.
     Fleet.Pilot.StepRunConsumer.Verdict.load_schema!()
@@ -207,6 +235,9 @@ defmodule Fleet.Pilot.Application do
       Fleet.Pilot.PollerTelemetry,
       # Completion offload must exist before its consumer. Bound concurrent forge work;
       # saturation is handled by offload_async rather than blocking the singleton.
+      # The completions still publishing, by ticket and pod: started before the consumer that
+      # registers them and the poller that reads them (`Fleet.Pilot.CompletionsInFlight`).
+      Fleet.Pilot.CompletionsInFlight,
       {Task.Supervisor, name: StepRunConsumer.task_supervisor(), max_children: 16},
       # IncidentRegistry owns WAL and asynchronous forge synchronization/retry.
       Fleet.Pilot.IncidentRegistry,
@@ -217,10 +248,29 @@ defmodule Fleet.Pilot.Application do
       Fleet.Project.WorktreeSync,
       # Architect activity feed follows the step lifecycle.
       Fleet.Pilot.ArchFeed,
-      # Repos are discovered/per-run. Webhooks accelerate polling; forge state remains authoritative.
-      {Fleet.Pilot.Poller, interval_ms: interval, subscribe_gitea: true},
-      {StepRunConsumer, forge_opts: [], step_run_runner: &StepRunConsumer.offload_async/2}
-    ]
+      # The CI of each project's `main`, read on its own tick and told to the architect.
+      Fleet.Pilot.MainCiWatch
+    ] ++
+      arch_mail_children() ++
+      campaign_children() ++
+      [
+        # Repos are discovered/per-run. Webhooks accelerate polling; forge state remains authoritative.
+        {Fleet.Pilot.Poller, interval_ms: interval, subscribe_gitea: true},
+        {StepRunConsumer, forge_opts: [], step_run_runner: &StepRunConsumer.offload_async/2}
+      ]
+  end
+
+  # The architects' mail is watched only when the fleet declares an exchange folder: without one,
+  # nothing runs (`Fleet.Pilot.ArchMail`).
+  defp arch_mail_children do
+    if Fleet.Pilot.ArchMail.enabled?(), do: [Fleet.Pilot.ArchMail], else: []
+  end
+
+  # The org's campaigns are followed only while they are on at boot (lot 4).
+  defp campaign_children do
+    if Fleet.OrgMandate.campaigns?() and Fleet.Project.Org.enabled?(),
+      do: [Fleet.Pilot.OrgCampaigns],
+      else: []
   end
 
   @doc """
@@ -238,6 +288,7 @@ defmodule Fleet.Pilot.Application do
     validate_structural_roles!()
     validate_workshop_card!(opts)
     validate_default_card_loads!(opts)
+    validate_doc_bound!(opts)
     :ok
   end
 
@@ -251,6 +302,9 @@ defmodule Fleet.Pilot.Application do
   @doc false
   @spec validate_default_card_loads!(keyword()) :: :ok
   defdelegate validate_default_card_loads!(opts \\ []), to: Fleet.Workflow.CatalogueGuards
+  @doc false
+  @spec validate_doc_bound!(keyword()) :: :ok
+  defdelegate validate_doc_bound!(opts \\ []), to: Fleet.Workflow.CatalogueGuards
   @doc false
   @spec validate_card_steps!(keyword()) :: :ok
   defdelegate validate_card_steps!(opts \\ []), to: Fleet.Workflow.CatalogueGuards

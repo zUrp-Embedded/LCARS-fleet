@@ -8,6 +8,7 @@ defmodule Fleet.Pilot.PollerGiteaKickTest do
 
   alias Fleet.Forge.PayloadFixture
   alias Fleet.Pilot.Poller
+  alias Fleet.Test.Barrier
 
   defmodule EmptyOrgForge do
     # Empty org: the poll "successfully does nothing" — we ONLY test the kick mechanics.
@@ -45,6 +46,7 @@ defmodule Fleet.Pilot.PollerGiteaKickTest do
 
     for _ <- 1..5, do: send(pid, gitea_event(:"gitea.issue"))
     Process.sleep(@debounce_wait)
+    Barrier.settle(pid)
 
     # A burst consumes one kick count without advancing regular observations.
     assert %{poll_count: 0, kick_count: 1} = Poller.stats(pid)
@@ -52,6 +54,7 @@ defmodule Fleet.Pilot.PollerGiteaKickTest do
     # next burst → the kick fires again (the flag did not stay stuck)
     send(pid, gitea_event(:"gitea.pull_request"))
     Process.sleep(@debounce_wait)
+    Barrier.settle(pid)
     assert %{poll_count: 0, kick_count: 2} = Poller.stats(pid)
   end
 
@@ -125,12 +128,49 @@ defmodule Fleet.Pilot.PollerGiteaKickTest do
     # observations. Verify both the write spy and the separate counters.
     for _ <- 1..3, do: send(pid, gitea_event(:"gitea.push"))
     Process.sleep(@debounce_wait)
+    Barrier.settle(pid)
     refute_received {:remove_label, _, _}
     assert %{poll_count: 1, kick_count: 1} = Poller.stats(pid)
 
     # The kick must also preserve the earlier suspicion for the next full observation.
     Poller.force_poll(name)
     assert_received {:remove_label, 8, "lcars-in-flight"}
+
+    GenServer.stop(pid)
+  end
+
+  # ── The workshop face follows the forge: a deposit lands there without any merge ──
+
+  test "a REGULAR tick asks each repo's workshop face to follow the forge; a kick does not" do
+    name = :"workshop_refresh_#{System.unique_integer([:positive])}"
+    test_pid = self()
+
+    {:ok, pid} =
+      Poller.start_link(
+        name: name,
+        human: "test-human",
+        start_tick?: false,
+        protection_reconciler: fn _repo, _opts -> :ok end,
+        architect_keeper: fn _repo, _opts -> {:ok, :stub} end,
+        workshop_refresher: fn repo, branch -> send(test_pid, {:refresh, repo, branch}) end,
+        code_refresher: fn repo -> send(test_pid, {:refresh_code, repo}) end,
+        step_dispatch?: true,
+        forge_client: OneOrphanForge,
+        forge_opts: [],
+        spawner: NoPodsSpawner,
+        task_queue: NoEvalsTaskQueue
+      )
+
+    Poller.force_poll(name)
+    assert_received {:refresh, "o/r", "workshop"}
+    # A code face refused at a merge is retried at the tick: nothing else would ever align it.
+    assert_received {:refresh_code, "o/r"}
+
+    # A webhook kick is a dispatch accelerator: it must not add a second pass over the faces.
+    send(pid, gitea_event(:"gitea.push"))
+    Process.sleep(@debounce_wait)
+    refute_received {:refresh, _, _}
+    refute_received {:refresh_code, _}
 
     GenServer.stop(pid)
   end

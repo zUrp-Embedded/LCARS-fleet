@@ -9,7 +9,9 @@ import { u } from '../lib/href.js';
 // l'identicon »). L'existence est verifiee au build sur la source `assets/avatars/<name>.svg`.
 // Le src passe par u() : sous une base (/doc/ dans le deck) il DOIT se composer comme tout lien
 // interne, sinon il part a la racine et 404 — le deck ne sert que /doc/... et /static/...
-const { name, role, color, ghost = false } = Astro.props;
+// `lang` : la langue du libelle et du texte, quand elle differe de celle de la page — une page
+// anglaise cite la presentation du siege telle que le catalogue l'ecrit, en francais.
+const { name, role, color, ghost = false, lang } = Astro.props;
 const here = dirname(fileURLToPath(import.meta.url));
 const hasAvatar = existsSync(join(here, '..', '..', '..', 'avatars', `${name}.svg`));
 ---
@@ -19,5 +21,5 @@ const hasAvatar = existsSync(join(here, '..', '..', '..', 'avatars', `${name}.sv
       ? <img alt="" src={u(`/avatars/${name}.svg`)} />
       : <span class="identicon">{name.charAt(0).toUpperCase()}</span>}
   </div>
-  <div class="who"><b>{name.charAt(0).toUpperCase() + name.slice(1)}</b><i>{role}</i><span><slot /></span></div>
+  <div class="who" lang={lang}><b>{name.charAt(0).toUpperCase() + name.slice(1)}</b><i>{role}</i><span><slot /></span></div>
 </div>

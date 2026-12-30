@@ -21,6 +21,7 @@ defmodule Fleet.Pilot.StepDispatcherGateOrderTest do
     def start_stopwatch(_r, _n, _o), do: :ok
     def stop_stopwatch(_r, _n, _o), do: :ok
     def get_route(_repo, _n, opts), do: Keyword.get(opts, :_test_route, :none)
+    def system_route(repo, n, opts), do: get_route(repo, n, opts)
   end
 
   # Pipe profile uses project scope and requires readiness information before reuse.

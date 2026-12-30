@@ -9,6 +9,14 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
 
   alias Fleet.CapProfile
   alias Fleet.Credentials.Shell
+  alias Fleet.PodRepo.Fetch
+  alias Fleet.Spawner.Pod.OutputCompression
+
+  # Where a sandboxed pod without a project slug sees its workspace: on the tmpfs /home, outside
+  # every bind the pod can write.
+  @sandbox_workspace "/home/.workspace"
+  # Where a bwrap-contained pod sees its home, whatever its pod directory on the host.
+  @sandbox_home "/home/.pod"
 
   @doc """
   Returns opts[:project], then the profile’s static project, then an empty map.
@@ -43,24 +51,33 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   @doc """
   Returns the cwd visible to the agent.
 
-  Project workers use `/home/<project>`, orchestrators use their first RW mount, and other pods use
-  their workspace path relocated under the sandbox home when applicable.
+  Sandboxed project workers use `/home/<project>`, a bind; on the host a project pod has no such
+  path and takes its first RW mount, as orchestrators do. Other pods use their home, or, with a
+  repository, `/home/.workspace` in a sandbox and the workspace itself on the host.
+
+  In a sandbox the workspace is mounted on the tmpfs `/home`, never under the pod home: a mount
+  point inside the pod directory would be created in it, where the pod can plant a symlink that
+  redirects the mount (onto its `.claude`, say).
   """
   @spec pod_cwd(keyword(), CapProfile.t(), Path.t()) :: String.t()
   def pod_cwd(opts, cap_profile, pod_dir) do
     cond do
-      project = rc_project(opts, cap_profile) ->
+      project = sandboxed_project(opts, cap_profile) ->
         "/home/#{project}"
 
       rw = first_rw_mount(cap_profile, opts) ->
         rw
 
       true ->
-        String.replace_prefix(
-          pod_cwd_real(opts, cap_profile, pod_dir),
-          pod_dir,
-          sandbox_home(cap_profile, pod_dir)
-        )
+        unnamed_pod_cwd(pod_cwd_real(opts, cap_profile, pod_dir), cap_profile, pod_dir)
+    end
+  end
+
+  defp unnamed_pod_cwd(real, cap_profile, pod_dir) do
+    cond do
+      real == pod_dir -> sandbox_home(cap_profile, pod_dir)
+      CapProfile.bwrap?(cap_profile) -> @sandbox_workspace
+      true -> real
     end
   end
 
@@ -69,8 +86,12 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   """
   @spec sandbox_home(CapProfile.t(), Path.t()) :: String.t()
   def sandbox_home(cap_profile, pod_dir) do
-    if CapProfile.bwrap?(cap_profile), do: "/home/.pod", else: pod_dir
+    if CapProfile.bwrap?(cap_profile), do: @sandbox_home, else: pod_dir
   end
+
+  # `/home/<project>` exists only inside bwrap, where the launcher binds it.
+  defp sandboxed_project(opts, cap_profile),
+    do: CapProfile.bwrap?(cap_profile) && rc_project(opts, cap_profile)
 
   defp first_rw_mount(cap_profile, opts) do
     (opts_mounts(opts) ++ cap_profile_mounts(cap_profile))
@@ -85,15 +106,32 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   end
 
   @doc """
-  Adds the agent-visible cwd and, for project workers, its real bind source to the launch environment.
+  Adds the agent-visible cwd and, when that cwd is a bind of something else (a project worker's
+  workspace or pod directory, a sandboxed pod's workspace), its real source to the launch
+  environment. An orchestrator's cwd is its own RW mount, a host pod's is the real path: no source.
   """
   @spec maybe_put_pod_cwd(map(), keyword(), CapProfile.t(), Path.t()) :: map()
   def maybe_put_pod_cwd(env, opts, cap_profile, pod_dir) do
     env = Map.put(env, "LCARS_POD_CWD", pod_cwd(opts, cap_profile, pod_dir))
 
-    if rc_project(opts, cap_profile),
+    if cwd_is_a_bind?(opts, cap_profile, pod_dir),
       do: Map.put(env, "LCARS_POD_CWD_SRC", pod_cwd_real(opts, cap_profile, pod_dir)),
       else: env
+  end
+
+  # Same order as pod_cwd/3: the branch that names the cwd decides whether it is a bind.
+  defp cwd_is_a_bind?(opts, cap_profile, pod_dir) do
+    cond do
+      sandboxed_project(opts, cap_profile) ->
+        true
+
+      first_rw_mount(cap_profile, opts) ->
+        false
+
+      true ->
+        unnamed_pod_cwd(pod_cwd_real(opts, cap_profile, pod_dir), cap_profile, pod_dir) ==
+          @sandbox_workspace
+    end
   end
 
   @doc """
@@ -106,12 +144,151 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
       else: env
   end
 
+  # Where the launcher mounts the role's hooks directory in the pod (`bwrap_launch.sh`).
+  @pod_hooks "/lcars/hooks"
+
   @doc """
-  Returns the native human home for host containment and the pod directory otherwise.
+  Adds `LCARS_POD_HOOKS_DIR` for a bwrap pod that WRITES a workshop face (the architect): a
+  directory of the engine holding the role's `prepare-commit-msg`
+  (`Fleet.Credentials.ForgeIdentity.trailer_hook/1`) and a global Git config whose
+  `includeIf "gitdir:<face>/"` names it as `core.hooksPath` in those faces only. The launcher
+  mounts it read-only at `#{@pod_hooks}` and points `GIT_CONFIG_GLOBAL` at that config, in place
+  of `/dev/null`. The face is a repository the engine never writes: no clone hook there, and its
+  commits carry the role's trailer this way. Every other repository the pod touches keeps its own
+  hooks (a clone's, a project's husky, the tests' repositories); a repository nested in the face
+  gets the trailer too. A `core.hooksPath` in the face's own config wins over this one: the
+  trailer is then gone, silently — a cooperative mark, like the clone's hook the pod can rewrite.
+
+  The directory is among the engine's own files, never in the pod_dir; its files are replaced
+  whole at each launch (a running incarnation of the same pod never reads half a hook). A failure
+  is logged and leaves the variable out: the trailer is a cooperative mark, the delivery gate the
+  barrier. Options: `:mounts` (the pod's, beside its cap-profile's), `:workshop_root`.
   """
-  @spec launch_home(String.t(), Path.t(), Path.t()) :: Path.t()
-  def launch_home("none", _pod_dir, claude_dir), do: Path.dirname(claude_dir)
-  def launch_home(_containment, pod_dir, _claude_dir), do: pod_dir
+  @spec maybe_put_role_hooks(map(), CapProfile.t(), keyword(), String.t(), String.t()) :: map()
+  def maybe_put_role_hooks(env, cap_profile, opts, pod_id, role) do
+    faces = writable_workshop_faces(cap_profile, opts)
+
+    with true <- CapProfile.bwrap?(cap_profile) and faces != [],
+         {:ok, dir} <- write_role_hooks(pod_id, role, faces) do
+      Map.put(env, "LCARS_POD_HOOKS_DIR", dir)
+    else
+      false ->
+        env
+
+      {:error, reason} ->
+        Logger.warning(
+          "LaunchSpec: role hooks NOT prepared for pod #{pod_id} (#{inspect(reason)}) — its " <>
+            "commits in its workshop face carry no role trailer"
+        )
+
+        env
+    end
+  end
+
+  # The faces as the pod sees them: the mount's destination when it has one, normalised — a
+  # trailing slash or a `..` would make a `gitdir:` pattern that never matches.
+  defp writable_workshop_faces(cap_profile, opts) do
+    root = Path.expand(Keyword.get(opts || [], :workshop_root, Fleet.Layout.workshop_root()))
+
+    for mount <- cap_profile_mounts(cap_profile) ++ opts_mounts(opts),
+        (mount["mode"] || mount[:mode]) == "rw",
+        path = mount["path"] || mount[:path],
+        is_binary(path),
+        source = Path.expand(path),
+        source != root and pod_writable?(source, root),
+        uniq: true,
+        do: Path.expand(mount["dst"] || mount[:dst] || path)
+  end
+
+  defp write_role_hooks(pod_id, role, faces) do
+    hooks = Path.join(Fetch.scratch_root(), "hooks")
+    dir = Path.join(hooks, pod_id)
+
+    with :ok <- valid_pod_id(pod_id),
+         :ok <- Enum.find_value(faces, :ok, &unsafe_face/1),
+         {:ok, hook} <- role_hook(role),
+         :ok <- File.mkdir_p(dir),
+         :ok <- File.chmod(hooks, 0o700),
+         :ok <- replace(Path.join(dir, "prepare-commit-msg"), hook, 0o755),
+         :ok <- replace(Path.join(dir, "face.gitconfig"), face_config(), 0o644),
+         :ok <- replace(Path.join(dir, "global.gitconfig"), global_config(faces), 0o644) do
+      {:ok, dir}
+    end
+  end
+
+  # A role that cleans to nothing raises in `coauthor_trailer/1`: said, never a failed launch.
+  defp role_hook(role) do
+    {:ok, Fleet.Credentials.ForgeIdentity.trailer_hook(role)}
+  rescue
+    e in [ArgumentError, FunctionClauseError] ->
+      {:error, {:invalid_role, role, Exception.message(e)}}
+  end
+
+  defp face_config, do: "[core]\n\thooksPath = #{@pod_hooks}\n"
+
+  defp global_config(faces) do
+    Enum.map_join(faces, fn face ->
+      "[includeIf \"gitdir:#{face}/\"]\n\tpath = #{@pod_hooks}/face.gitconfig\n"
+    end)
+  end
+
+  # A face's path goes into a quoted config subsection and a gitdir glob: a quote, a backslash, a
+  # line break or a glob character there would change what the section says or matches.
+  defp unsafe_face(face) do
+    if String.contains?(face, ["\"", "\\", "\n", "\r", "*", "?", "[", <<0>>]),
+      do: {:error, {:unsafe_face_path, face}}
+  end
+
+  # Written aside, then renamed over: a running incarnation of the same pod reads the old file or
+  # the new one, never a truncated one.
+  defp replace(path, content, mode) do
+    tmp = path <> ".new-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    with :ok <- File.write(tmp, content, [:exclusive]),
+         :ok <- File.chmod(tmp, mode),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      err ->
+        _ = File.rm(tmp)
+        err
+    end
+  end
+
+  # A pod id names one directory under the engine's hooks, never a path.
+  defp valid_pod_id(pod_id) when pod_id in ["", ".", ".."],
+    do: {:error, {:invalid_pod_id, pod_id}}
+
+  defp valid_pod_id(pod_id) do
+    if String.contains?(pod_id, ["/", <<0>>]),
+      do: {:error, {:invalid_pod_id, pod_id}},
+      else: :ok
+  end
+
+  @doc """
+  Returns the native human home for host containment and the pod directory otherwise. The
+  fleet's own seat (`CapProfile.as_system_seat/1`) is on the host with a home of its own, its pod
+  directory: its conversation lives where every transcript reader looks, and it resumes.
+  """
+  @spec launch_home(CapProfile.t(), String.t(), Path.t(), Path.t()) :: Path.t()
+  def launch_home(cap_profile, containment, pod_dir, claude_dir) do
+    if containment == "none" and not CapProfile.system_seat?(cap_profile),
+      do: Path.dirname(claude_dir),
+      else: pod_dir
+  end
+
+  @doc """
+  Adds `LCARS_POD_OWN_HOME=1` for a host pod whose home is its pod directory: the host launcher
+  links into it what bwrap would bind (the human's credentials file, plugins, skills). The same pod,
+  the fleet's own seat, gets `LCARS_SYSTEM_SEAT=1`: the vendor launcher keeps its slash commands,
+  though its cwd is a repository — the fleet's own, not a project's.
+  """
+  @spec maybe_put_own_home(map(), CapProfile.t(), String.t()) :: map()
+  def maybe_put_own_home(env, cap_profile, containment) do
+    if containment == "none" and CapProfile.system_seat?(cap_profile),
+      do: env |> Map.put("LCARS_POD_OWN_HOME", "1") |> Map.put("LCARS_SYSTEM_SEAT", "1"),
+      else: env
+  end
 
   @permission_modes ~w(default acceptEdits bypassPermissions plan)
 
@@ -141,10 +318,12 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   Returns profile compression AND the fleet compression setting; either can disable it.
   Neither may force lossy output on the other.
 
-  This verdict is currently unused by production launch code: declaring output_compression
-  has no effect on running pods. The shipped token_saver uses a PreToolUse hook, while pod
-  projection excludes human hooks and writes no hook configuration. Connecting the verdict
-  requires designing a supported hook delivery path, not merely enabling the existing flag.
+  This is what a pod's CARD and the fleet allow, not whether the pod is compressed:
+  `Pod.OutputCompression.enabled?/2` adds the two conditions that decide it — the role is the
+  engineer, and the administrator named the pod's project in `/etc/lcars/fleet.json`
+  (`output_compression_projects`). Without that naming no pod is compressed. When all hold, the
+  pod's settings carry token_saver's PreToolUse hook on Bash (`Pod.Assets.pod_settings_json/4`)
+  and the brick is mounted read-only (`pod_mounts_env/4`).
   """
   @spec output_compression?(term()) :: boolean()
   def output_compression?(cap_profile) do
@@ -231,6 +410,11 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
 
   The ops ledger is not mounted implicitly for producers: briefs and criteria arrive through
   work items or pinned files. An architect can receive ops through explicit spawn mounts.
+
+  The token_saver brick of a pod activated for Bash output compression
+  (`Pod.OutputCompression.mounts/3`) comes LAST, outside the first-wins rule: read-only, mounted
+  after everything else, so no writable mount of an enclosing tree can cover it. A pod that is not
+  activated gets no entry.
   """
   @spec pod_mounts_env(CapProfile.t(), keyword(), String.t(), Path.t() | nil) :: String.t()
   def pod_mounts_env(cap_profile, opts, claude_launch_path, pod_dir \\ nil) do
@@ -240,7 +424,28 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
        opts_mounts(opts) ++
        other_face_reference_mount(opts, cap_profile, pod_dir))
     |> Enum.uniq_by(fn m -> m["path"] || m[:path] end)
+    |> Kernel.++(OutputCompression.mounts(cap_profile, opts, claude_launch_path))
     |> mounts_env()
+  end
+
+  @doc """
+  The paths a pod of `cap_profile` is given whatever its spawn mounts say: the launcher's
+  directory, the store, the profile's mounts (source and destination) and, under bwrap, the
+  sandbox home. bwrap applies spawn mounts after them, so a writable spawn mount on one of these
+  paths, an ancestor or a descendant would cover or replace what they give.
+  """
+  @spec implicit_mount_paths(CapProfile.t(), String.t()) :: [Path.t()]
+  def implicit_mount_paths(cap_profile, claude_launch_path) do
+    mounts =
+      system_mounts(claude_launch_path) ++ store_mounts() ++ cap_profile_mounts(cap_profile)
+
+    home = if CapProfile.bwrap?(cap_profile), do: [@sandbox_home], else: []
+
+    mounts
+    |> Enum.flat_map(fn m -> [m["path"] || m[:path], m["dst"] || m[:dst]] end)
+    |> Enum.filter(&is_binary/1)
+    |> Kernel.++(home)
+    |> Enum.uniq()
   end
 
   # Mount the store RO, then its cache RW so pip/npm/cargo can write without changing tools.
@@ -275,12 +480,39 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   No store/directory/declarations yields an empty string. Read failures log and omit the
   unreadable input; malformed declarations raise. Universal build variables are logged
   and dropped. Values are data passed to --setenv, never shell to source in the launcher.
+
+  When the declarations carry `RUSTUP_HOME` (the shared rustup tree), the result also carries
+  `RUSTUP_AUTO_INSTALL=0`, replacing any value a declaration gave it: rustup must never try to
+  install into that read-only tree.
   """
   @spec toolchain_env() :: String.t()
   def toolchain_env do
     case store_root() do
-      nil -> ""
-      root -> root |> Path.join("state/env.d") |> read_env_dir() |> Enum.join("\n")
+      nil ->
+        ""
+
+      root ->
+        root
+        |> Path.join("state/env.d")
+        |> read_env_dir()
+        |> no_rustup_install()
+        |> Enum.join("\n")
+    end
+  end
+
+  # The shared rustup tree is read-only in the pod. A `rust-toolchain.toml` naming components or
+  # a version the tree lacks (`cargo +1.85`, clippy under a minimal profile) makes rustup try to
+  # install them into that tree on EVERY `cargo` call: a download, then `could not create temp
+  # file`, and the command fails. With auto-install off, the toolchain present answers and a
+  # missing component says it is not installed. Added here, at composition, not by the converger:
+  # `env.d` is regenerated only when its manifest changes, so an existing `rust.env` would never
+  # receive it. Without `RUSTUP_HOME`, the pod has no shared rustup, and gets nothing.
+  defp no_rustup_install(pairs) do
+    if Enum.any?(pairs, &String.starts_with?(&1, "RUSTUP_HOME=")) do
+      Enum.reject(pairs, &String.starts_with?(&1, "RUSTUP_AUTO_INSTALL=")) ++
+        ["RUSTUP_AUTO_INSTALL=0"]
+    else
+      pairs
     end
   end
 
@@ -381,53 +613,73 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
          {:ok, pinned} <- pin_reference_face(path, dir) do
       [%{"mode" => "ro", "path" => pinned, "dst" => path}]
     else
-      # Missing reference or pod_dir returns no mount; a failed pin logs and falls back to
-      # a live RO bind, so reference availability is favored over snapshot consistency.
-      nil -> []
-      _no_pod_dir_or_failed -> live_reference_mount(opts, cap_profile)
+      # Missing reference or pod_dir returns no mount; a failed pin logs and falls back to a live
+      # RO bind of the code face, so reference availability is favored over snapshot consistency.
+      # Never of the workshop face: see live_reference_mount/2.
+      nil ->
+        []
+
+      # A refused face is NOT mounted at all: a live mount would hand its planted .git to another
+      # pod, whose own Git would then obey it. The pod starts without the reference, and says so.
+      {:error, {:untrusted_repo, _, _} = refused} ->
+        Logger.error(
+          "LaunchSpec: reference face REFUSED (#{inspect(refused)}) — NOT mounted, the pod starts " <>
+            "without it"
+        )
+
+        []
+
+      _no_pod_dir_or_failed ->
+        live_reference_mount(opts, cap_profile)
     end
   end
 
+  # The workshop face is a pod's repository: whatever made its pin fail (a .git changed after the
+  # admission, objects the sandbox refused to read), a live bind would hand that .git to another
+  # pod, whose own Git would obey it. Pinned or not mounted.
   defp live_reference_mount(opts, cap_profile) do
     case other_face_reference_path(opts, cap_profile) do
-      nil -> []
-      path -> [%{"mode" => "ro", "path" => path}]
+      nil ->
+        []
+
+      path ->
+        if pod_writable?(path, Fleet.Layout.workshop_root()) do
+          Logger.error(
+            "LaunchSpec: workshop face #{path} NOT pinned — NOT mounted live either, the pod " <>
+              "starts without its reference"
+          )
+
+          []
+        else
+          [%{"mode" => "ro", "path" => path}]
+        end
     end
   end
 
   @doc """
   Copies the reference face at its CURRENT head into `<pod_dir>/ref/<basename>` and returns that
   path. `git archive` + `tar`, so the copy carries no `.git` and no back-reference to the source:
-  after this call the pod's reference depends on nothing outside the pod.
+  after this call the pod's reference depends on nothing outside the pod. A face under the
+  workshop root (option `:workshop_root`, default `Fleet.Layout.workshop_root/0`) is a pod's
+  repository: read through the sandboxed upload-pack (option `:wrapper`, as for
+  `Fleet.PodRepo.Fetch.fetch/4`), archived in an engine quarantine.
   """
-  @spec pin_reference_face(Path.t(), Path.t()) :: {:ok, Path.t()} | {:error, term()}
-  def pin_reference_face(source, pod_dir) do
-    dest = Path.join([pod_dir, "ref", Path.basename(source)])
-    tarball = Path.join(pod_dir, "ref-#{Path.basename(source)}.tar")
+  @spec pin_reference_face(Path.t(), Path.t(), keyword()) :: {:ok, Path.t()} | {:error, term()}
+  def pin_reference_face(source, pod_dir, opts \\ []) do
+    tarball = engine_tarball()
 
-    with :ok <- require_repo_toplevel(source),
-         {:ok, {_, 0}} <-
-           Shell.git(
-             ["-C", source, "archive", "--format=tar", "-o", tarball, "HEAD"],
-             env: []
-           ),
-         :ok <- File.mkdir_p(dest),
-         {:ok, {_, 0}} <- Shell.run("tar", ["-xf", tarball, "-C", dest]) do
+    with :ok <- archive_reference(source, tarball, opts),
+         {:ok, dest} <- extract(tarball, pod_dir, Path.join("ref", Path.basename(source))) do
       _ = File.rm(tarball)
       {:ok, dest}
     else
-      other ->
+      {:error, reason} ->
         _ = File.rm(tarball)
-
-        reason =
-          case other do
-            {:error, r} -> r
-            r -> r
-          end
 
         Logger.warning(
           "LaunchSpec: reference face #{source} NOT pinned (#{inspect(reason)}) — the pod falls " <>
-            "back to the live bind, which moves under it"
+            "back to the live bind of a code face, which moves under it; a workshop face is not " <>
+            "mounted at all"
         )
 
         {:error, reason}
@@ -435,9 +687,13 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
   end
 
   @doc """
-  Archives the requested path at a pinned SHA into `<pod_dir>/obj/<safe>/<path>`.
+  Archives the requested path at a pinned SHA into `<pod_dir>/obj/<digest>/<path>`.
   For a file path this supplies only that version, without `.git` or other tickets’ files,
   so a mandate can be delivered without mounting the ops ledger.
+
+  `<digest>` is fixed-length, taken from `path`: the directory once spelled the path itself
+  (`gate-briefs_<name>.md`), so a file name the ops ledger held in 255 bytes overflowed one
+  component by its directory's prefix — `enametoolong`, a pod that never starts (beta, 2026-10-04).
 
   Requires a lowercase 40-hex reference and a repository toplevel. Git resolves the object
   and reports missing references/paths; errors are surfaced rather than yielding an empty mount.
@@ -446,30 +702,20 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
           {:ok, Path.t()} | {:error, term()}
   def pin_object(source, pod_dir, sha, path)
       when is_binary(source) and is_binary(pod_dir) and is_binary(sha) and is_binary(path) do
-    safe = String.replace(path, ~r"[^A-Za-z0-9._-]", "_")
-    dest = Path.join([pod_dir, "obj", safe])
-    tarball = Path.join(pod_dir, "obj-#{safe}.tar")
+    safe = :crypto.hash(:sha256, path) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+    tarball = engine_tarball()
 
+    # The mandate is read from the ops ledger, which no pod writes: a face a pod writes is never
+    # archived in place.
     with :ok <- require_commit_sha(sha),
-         :ok <- require_repo_toplevel(source),
-         {:ok, {_, 0}} <-
-           Shell.git(
-             ["-C", source, "archive", "--format=tar", "-o", tarball, sha, "--", path],
-             env: []
-           ),
-         :ok <- File.mkdir_p(dest),
-         {:ok, {_, 0}} <- Shell.run("tar", ["-xf", tarball, "-C", dest]) do
+         :ok <- refuse_pod_writable(source),
+         :ok <- archive_in_place(source, sha, tarball, ["--", path]),
+         {:ok, dest} <- extract(tarball, pod_dir, Path.join("obj", safe)) do
       _ = File.rm(tarball)
       {:ok, Path.join(dest, path)}
     else
-      other ->
+      {:error, reason} ->
         _ = File.rm(tarball)
-
-        reason =
-          case other do
-            {:error, r} -> r
-            r -> r
-          end
 
         Logger.warning(
           "LaunchSpec: object #{path}@#{String.slice(sha, 0, 7)} NOT pinned from #{source} " <>
@@ -487,8 +733,92 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
       else: {:error, {:not_a_commit_sha, sha}}
   end
 
+  # Only the workshop face is mounted read-write in a pod: the engine never runs Git in it. Its HEAD
+  # is read by the sandboxed upload-pack into an engine quarantine and archived there, with the
+  # engine's configuration only (no filter of the face runs). It is admitted first all the same: a
+  # refused face is not mounted at all, even live (a planted .git handed to another pod). The code
+  # face is the human's own working tree, with the remotes they choose: archived in place.
+  defp archive_reference(source, tarball, opts) do
+    workshop_root = Keyword.get(opts, :workshop_root, Fleet.Layout.workshop_root())
+
+    if pod_writable?(source, workshop_root),
+      do: archive_from_quarantine(source, tarball, Keyword.take(opts, [:wrapper])),
+      else: archive_in_place(source, "HEAD", tarball, [])
+  end
+
+  defp archive_from_quarantine(source, tarball, fetch_opts) do
+    with :ok <- Fleet.Credentials.UntrustedRepo.check(source, origin: :optional) do
+      Fetch.with_quarantine(
+        Fetch.scratch_root(),
+        &archive_in_quarantine(&1, source, tarball, fetch_opts)
+      )
+    end
+  end
+
+  defp archive_in_quarantine(q, source, tarball, fetch_opts) do
+    with {:ok, sha} <- Fetch.fetch(q, source, "HEAD", fetch_opts) do
+      archived(
+        Shell.git(
+          Shell.git_safe_config_args() ++ ["-C", q, "archive", "--format=tar", "-o", tarball, sha],
+          env: Fetch.engine_env()
+        )
+      )
+    end
+  end
+
   # git -C walks up to enclosing repositories. Require the source itself to be the toplevel
   # so a plain directory beneath this checkout cannot archive the runtime by accident.
+  defp archive_in_place(source, rev, tarball, paths) do
+    with :ok <- require_repo_toplevel(source) do
+      archived(
+        Shell.git(
+          Shell.git_safe_config_args() ++
+            ["-C", source, "archive", "--format=tar", "-o", tarball, rev] ++ paths,
+          env: []
+        )
+      )
+    end
+  end
+
+  # The pod_dir outlives its pod: the archive is written among the engine's own files, and
+  # extracted into a directory made anew, whose every level is a real directory — a link a
+  # previous run left as `ref`, `obj` or the destination would carry the extraction outside.
+  defp engine_tarball do
+    dir = Path.join(Fetch.scratch_root(), "pins")
+    _ = File.mkdir_p(dir)
+    _ = File.chmod(dir, 0o700)
+    Path.join(dir, "pin-#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}.tar")
+  end
+
+  # `ref` and `obj` are the engine's: a link a pod left as either is removed (never followed) and
+  # a real directory made in its place.
+  defp extract(tarball, pod_dir, rel) do
+    [top | _] = Path.split(rel)
+    top_path = Path.join(pod_dir, top)
+
+    _ =
+      if match?({:ok, %File.Stat{type: :symlink}}, File.lstat(top_path)),
+        do: File.rm(top_path)
+
+    with {:ok, dest} <- Fleet.NoFollow.fresh_dir(pod_dir, rel) do
+      case Shell.run("tar", ["-xf", tarball, "-C", dest]) do
+        {:ok, {_, 0}} -> {:ok, dest}
+        other -> {:error, {:extract_failed, other}}
+      end
+    end
+  end
+
+  defp archived({:ok, {_, 0}}), do: :ok
+  defp archived(other), do: {:error, {:archive_failed, other}}
+
+  defp refuse_pod_writable(source) do
+    if pod_writable?(source, Fleet.Layout.workshop_root()),
+      do: {:error, {:pod_writable_source, source}},
+      else: :ok
+  end
+
+  defp pod_writable?(source, root), do: source == root or String.starts_with?(source, root <> "/")
+
   defp require_repo_toplevel(source) do
     case Shell.git(["-C", source, "rev-parse", "--show-toplevel"], env: []) do
       {:ok, {out, 0}} ->
@@ -502,14 +832,15 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
 
   @doc """
   Returns the other production face’s existing worktree, using the explicit project slug:
-  code gets workshop and workshop gets code. Other branches (including ops and feature
-  branches), absent slugs and missing worktrees return nil.
+  code gets workshop and workshop gets code. A pod that cloned a face works on that face, judge or
+  producer. A producer that cloned another branch (a PR head, its delivery branch, a lot) works
+  for its PR's target face, `pr_base_branch`; a judge on such a branch has no reference. An ops
+  face, absent slugs and missing worktrees return nil.
   `roots` injects `%{"code" => path, "workshop" => path}`; defaults come from Fleet.Layout.
   """
   @spec other_face_reference_path(keyword(), CapProfile.t(), map()) :: String.t() | nil
   def other_face_reference_path(opts, cap_profile, roots \\ default_face_roots()) do
-    with face when face in ["code", "workshop"] <-
-           Fleet.Layout.face_of(effective_project(opts, cap_profile)["base_branch"]),
+    with face when face in ["code", "workshop"] <- working_face(opts, cap_profile),
          project when is_binary(project) <- rc_project(opts, cap_profile),
          path = Path.join(Map.fetch!(roots, other_face(face)), project),
          true <- File.dir?(path) do
@@ -517,6 +848,23 @@ defmodule Fleet.Spawner.Pod.LaunchSpec do
     else
       _ -> nil
     end
+  end
+
+  # `base_branch` stays the cloned branch whatever the dispatch: a resumption reads it to keep its
+  # work, so the face cannot be recovered from it alone.
+  defp working_face(opts, cap_profile) do
+    project = effective_project(opts, cap_profile)
+
+    case Fleet.Layout.face_of(project["base_branch"]) do
+      nil -> if producer?(opts, cap_profile), do: Fleet.Layout.face_of(project["pr_base_branch"])
+      face -> face
+    end
+  end
+
+  # The effective kind: the dispatch's stamp, which a step or a rework sets apart from the profile,
+  # else the profile's. `pr_base_branch` cannot tell them apart: a PR judge carries it too.
+  defp producer?(opts, cap_profile) do
+    (Keyword.get(opts || [], :brief_kind) || CapProfile.brief_kind(cap_profile)) == "worker"
   end
 
   defp other_face("code"), do: "workshop"

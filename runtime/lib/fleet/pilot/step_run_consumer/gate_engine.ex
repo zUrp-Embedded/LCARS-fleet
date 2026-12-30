@@ -2,8 +2,8 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
   @moduledoc """
   Resolves completion intent, a decoded judge verdict, or gatekeeper escalation.
 
-  Terminal producers enter review; terminal nonproducers can promote on a mapped
-  pass. Lifecycle stages absent from the map and routes owned by another role use
+  Terminal producers enter review — or close as an exploration on a card that delivers on its
+  branch; terminal nonproducers can promote on a mapped pass. Lifecycle stages absent from the map and routes owned by another role use
   the card-less path instead. Judge brief kinds decode verdicts rather than evaluate gates.
 
   A failed worker gate posts a signed-run marker before reading the issue-wide budget:
@@ -18,6 +18,8 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
   alias Fleet.Pilot.StepRunConsumer.GatekeeperEscalation
   alias Fleet.Pilot.StepRunConsumer.Verdict
   alias Fleet.Pilot.WorkflowMapNav
+  alias Fleet.Workflow.DocBound
+  alias Fleet.Workflow.StepOutputs
 
   defmodule Seams do
     @moduledoc """
@@ -115,13 +117,14 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
   def producer?(_role, _deliverable_mode_fun, _mode, _root), do: {:ok, false}
 
   @doc """
-  Advances in the workflow map. A terminal producer returns `:review`; a terminal judge returns
-  `:promote`.
+  Advances in the workflow map. A terminal producer returns `:review` — or `:explore` on a card
+  that delivers on the ticket's branch without a PR (`Fleet.Workflow.Loader.branch_delivery?/1`);
+  a terminal judge returns `:promote`.
   """
   @spec advance_intent(map(), String.t(), boolean()) ::
           {:ok, atom(), routing()} | {:error, term()}
   def advance_intent(workflow_map, step, producer?),
-    do: tag_advance(advance(workflow_map, step), producer?)
+    do: tag_advance(advance(workflow_map, step), producer?, workflow_map)
 
   defp inherited_route?(workflow_map, step, role) do
     case WorkflowMapNav.step_spec(workflow_map, step) do
@@ -192,13 +195,16 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
     if judge_kind?(payload, spec) do
       judge_verdict(workflow_map, step, spec, payload, n, result)
     else
+      # What the rules read is also what a gatekeeper is handed: never the pod's own output facts.
+      facts = system_over_declared(spec, result, payload)
+
       spec
-      |> Fleet.Workflow.Gates.evaluate(system_over_declared(spec, result, payload), %{})
-      |> gate_outcome(workflow_map, step, payload, n, seams, producer?, result)
+      |> Fleet.Workflow.Gates.evaluate(facts, %{})
+      |> gate_outcome(workflow_map, step, payload, n, seams, producer?, facts)
     end
   end
 
-  # Carry schema failure detail to VerdictCorrection instead of leaving it only in logs.
+  # Carry schema failure detail into the architect's notice instead of leaving it only in logs.
   defp judge_verdict(workflow_map, step, spec, payload, n, result) do
     {decision, invalid_reason} = Verdict.gate_decision_with_reason(result)
 
@@ -222,10 +228,13 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
     end
   end
 
-  defp gate_outcome({:fail, reason}, workflow_map, step, payload, n, seams, _producer?, _result) do
+  defp gate_outcome({:fail, reason}, workflow_map, step, payload, n, seams, _producer?, facts) do
     Logger.info("StepRunConsumer: gate FAIL repo=#{seams.repo}##{n} step=#{step}: #{reason}")
 
-    case sign_failed_run(seams, n, payload["role"], step, reason) do
+    remedy = bound_remedy(workflow_map, step, payload, facts)
+    outputs = outputs_refusal(workflow_map, step, payload, n, reason)
+
+    case sign_failed_run(seams, n, payload["role"], step, reason, {remedy, outputs}) do
       :ok -> tag(:rework, rebound(workflow_map, n, seams))
       {:error, err} -> {:error, {:gate_fail_unsigned, err}}
     end
@@ -268,32 +277,113 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
     end
   end
 
-  # Workspace-derived output facts override the pod's claims when derive returns data.
-  # With no derived facts (%{}), claims remain unchanged. Keep filesystem reads here
-  # so Gates.evaluate stays pure; other callers must supply system facts themselves.
+  # Output facts come from the system only: whatever the pod reports under those keys is dropped,
+  # then, when a rule reads them, the facts derived from the delivered commit (payload["delivered"],
+  # the consumer's view) are set. A step without `outputs` gets none, so a rule citing them fails
+  # instead of trusting the pod. Gates.evaluate stays pure.
   defp system_over_declared(spec, result, payload) do
-    case Fleet.Workflow.StepOutputs.derive(spec, payload["workspace"]) do
-      empty when empty == %{} ->
-        result
+    {claimed, own} = Map.split(result, StepOutputs.system_keys() ++ DocBound.system_keys())
 
-      system ->
-        claimed = Enum.filter(Fleet.Workflow.StepOutputs.system_keys(), &Map.has_key?(result, &1))
+    if claimed != %{} do
+      Logger.info(
+        "StepRunConsumer: pod self-declared system-owned gate facts " <>
+          "#{inspect(Map.keys(claimed))} (role=#{payload["role"]}) — dropped, only the check of " <>
+          "the delivered commit sets them"
+      )
+    end
 
-        if claimed != [] do
-          Logger.info(
-            "StepRunConsumer: pod self-declared system-owned gate facts #{inspect(claimed)} " <>
-              "(role=#{payload["role"]}) — overridden by the workspace check"
-          )
-        end
+    own =
+      case StepOutputs.judged_patterns(spec) do
+        :none -> own
+        _judged_or_refused -> Map.merge(own, StepOutputs.derive(spec, payload["delivered"]))
+      end
 
-        Map.merge(result, system)
+    # The doc bound, judged on the delivered commit (`Fleet.Workflow.DocBound.view/4`), never on
+    # what the pod says of it.
+    if DocBound.cited?(Map.get(spec, "gate")),
+      do: Map.merge(own, DocBound.derive(payload["delivered"])),
+      else: own
+  end
+
+  # A delivery refused by the doc bound carries its remedy to the producer's next order: the path
+  # or the size, in words (`Fleet.Workflow.DocBound.remedy/1`). Nil for any other failure.
+  defp bound_remedy(workflow_map, step, payload, facts) do
+    with {:ok, spec} <- WorkflowMapNav.step_spec(workflow_map, step),
+         true <- DocBound.cited?(Map.get(spec, "gate")),
+         false <- Map.get(facts, DocBound.fact()) == true do
+      DocBound.delivered_remedy(payload["delivered"])
+    else
+      _ -> nil
     end
   end
 
-  defp tag_advance({:ok, {nil, nil}}, true), do: {:ok, :review, {nil, nil}}
-  defp tag_advance({:ok, {nil, nil}}, false), do: {:ok, :promote, {nil, nil}}
-  defp tag_advance({:ok, routing}, _producer?), do: {:ok, :advance, routing}
-  defp tag_advance(other, _producer?), do: other
+  # A failed gate that reads the output facts names each declared output and what it saw of it
+  # (`Fleet.Workflow.StepOutputs.report/3`), for the thread and the producer's next order. Nil
+  # when no rule reads them.
+  defp outputs_refusal(workflow_map, step, payload, n, reason) do
+    with {:ok, spec} <- WorkflowMapNav.step_spec(workflow_map, step),
+         text when is_binary(text) <- StepOutputs.report(spec, payload["delivered"], n) do
+      "La porte du step `#{step}` a refusé la livraison (#{reason}). Outputs que la carte " <>
+        "déclare, tels que la porte les a jugés sur le commit livré :\n" <> text
+    else
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Whether the payload's step is a mapped worker step of its own role whose gate cites the doc bound's
+  fact (`Fleet.Workflow.DocBound.cited?/1`): the consumer then takes a view of the delivered commit
+  measured against the bound before the gate runs. A card that fails to load gives false here and
+  its error in resolve_next/4.
+  """
+  @spec judges_bound?(map(), Seams.t()) :: boolean()
+  def judges_bound?(payload, %Seams{} = seams) do
+    with {name, step} when is_binary(name) and is_binary(step) <-
+           {payload["workflow_map"], payload["step"]},
+         {:ok, workflow_map} <- load_workflow_map(seams, name, payload),
+         false <- lifecycle_stage?(workflow_map, step),
+         false <- inherited_route?(workflow_map, step, payload["role"]),
+         {:ok, spec} <- WorkflowMapNav.step_spec(workflow_map, step),
+         false <- judge_kind?(payload, spec) do
+      DocBound.cited?(Map.get(spec, "gate"))
+    else
+      _ -> false
+    end
+  end
+
+  @doc """
+  The output patterns the gate of the payload's step will judge — the step is a mapped worker step
+  of its own role, declares valid `outputs` and a rule of its gate reads the output facts — or
+  nil. The consumer takes a view of the
+  delivered commit only then; a card that fails to load gives nil here and its error in
+  resolve_next/4.
+  """
+  @spec judged_outputs(map(), Seams.t()) :: [String.t()] | nil
+  def judged_outputs(payload, %Seams{} = seams) do
+    with {name, step} when is_binary(name) and is_binary(step) <-
+           {payload["workflow_map"], payload["step"]},
+         {:ok, workflow_map} <- load_workflow_map(seams, name, payload),
+         false <- lifecycle_stage?(workflow_map, step),
+         false <- inherited_route?(workflow_map, step, payload["role"]),
+         {:ok, spec} <- WorkflowMapNav.step_spec(workflow_map, step),
+         false <- judge_kind?(payload, spec),
+         {:ok, patterns} <- StepOutputs.judged_patterns(spec) do
+      patterns
+    else
+      _ -> nil
+    end
+  end
+
+  # A card that delivers on its branch closes the ticket at its terminal producer: no PR, no jury.
+  defp tag_advance({:ok, {nil, nil}}, true, workflow_map) do
+    if Fleet.Workflow.Loader.branch_delivery?(workflow_map),
+      do: {:ok, :explore, {nil, nil}},
+      else: {:ok, :review, {nil, nil}}
+  end
+
+  defp tag_advance({:ok, {nil, nil}}, false, _wm), do: {:ok, :promote, {nil, nil}}
+  defp tag_advance({:ok, routing}, _producer?, _wm), do: {:ok, :advance, routing}
+  defp tag_advance(other, _producer?, _wm), do: other
 
   defp tag(intent, {:ok, routing}), do: {:ok, intent, routing}
   defp tag(_intent, other), do: other
@@ -335,13 +425,22 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
     forge.count_signed_step_runs(seams.repo, n, seams.forge_opts)
   end
 
-  @spec sign_failed_run(map(), pos_integer(), String.t() | nil, String.t(), term()) ::
+  @spec sign_failed_run(
+          map(),
+          pos_integer(),
+          String.t() | nil,
+          String.t(),
+          term(),
+          {String.t() | nil, String.t() | nil}
+        ) ::
           :ok | {:error, term()}
-  defp sign_failed_run(seams, n, role, step, reason) do
+  defp sign_failed_run(seams, n, role, step, reason, {remedy, outputs}) do
     forge = seams.forge_client || Fleet.Forge.Client
 
     body =
       "Gate en échec — step `#{step}` : #{reason}\n\n" <>
+        remedy_paragraph(n, remedy) <>
+        outputs_paragraph(n, outputs) <>
         Fleet.Forge.Protocol.step_run_marker(role || "unknown", "gate-fail")
 
     case forge.post_comment(seams.repo, n, body, seams.forge_opts) do
@@ -357,6 +456,21 @@ defmodule Fleet.Pilot.StepRunConsumer.GateEngine do
         {:error, err}
     end
   end
+
+  # The doc bound's remedy, under its own marker: the producer's next order reads it
+  # (`Fleet.Pilot.BriefBuilder`), as it reads a refused publication's.
+  defp remedy_paragraph(_n, nil), do: ""
+
+  defp remedy_paragraph(n, remedy),
+    do:
+      Fleet.Forge.Protocol.publish_fail_remedy_paragraph(remedy) <>
+        "\n\n" <> Fleet.Forge.Protocol.doc_bound_marker(n) <> "\n\n"
+
+  # After the doc bound's paragraph, under its own marker: the next order reads both.
+  defp outputs_paragraph(_n, nil), do: ""
+
+  defp outputs_paragraph(n, outputs),
+    do: Fleet.Forge.Protocol.gate_outputs_paragraph(n, outputs) <> "\n\n"
 
   # Resolve the engraved card name in the event's repository catalogue.
   defp load_workflow_map(seams, workflow_map_name, payload),

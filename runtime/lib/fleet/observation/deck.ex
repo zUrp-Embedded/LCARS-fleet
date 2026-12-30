@@ -11,6 +11,11 @@ defmodule Fleet.Observation.Deck do
 
   alias Fleet.Observation.Deck.View
 
+  # ⚠ LE DECK REPOND AVANT QUE SON LECTEUR NE RACCROCHE. Le landing coupe a 2 s ; un pod qui ne
+  # repond pas dans ce delai (en lancement) est rendu d'apres sa fiche, `unreachable`, et la page
+  # ne perd plus la fleet a chaque spawn.
+  @pod_answer_ms 500
+
   # Runtime CSS stays in priv; installed brand media use media_root.
   plug(Plug.Static,
     at: "/static",
@@ -60,7 +65,8 @@ defmodule Fleet.Observation.Deck do
   get "/table" do
     case dashboard_roles() do
       {:ok, roles} ->
-        by_role = Enum.group_by(Fleet.Spawner.list_pods(), &Map.get(&1, :role))
+        by_role =
+          Enum.group_by(Fleet.Spawner.list_pods(timeout_ms: @pod_answer_ms), &Map.get(&1, :role))
 
         conn
         |> put_resp_content_type("text/html")
@@ -89,7 +95,7 @@ defmodule Fleet.Observation.Deck do
     known = display_roles()
 
     {affichables, ecartes} =
-      Fleet.Spawner.list_pods()
+      Fleet.Spawner.list_pods(timeout_ms: @pod_answer_ms)
       |> Enum.split_with(&is_binary(Map.get(&1, :pod_id)))
 
     if ecartes != [] do
@@ -106,6 +112,42 @@ defmodule Fleet.Observation.Deck do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(200, body)
+  end
+
+  # Read by the human's own node: the landing runs under a service account that a `0750` home
+  # keeps out, and said « NON MESUREES » for every human (beta, 2026-10-04). Status, never a token.
+  get "/api/claude-login" do
+    json(conn, 200, Fleet.Spawner.claude_login_status())
+  end
+
+  # The human's quotas (weekly, five-hour) from the pods' statusLine snapshots: bounded numbers only,
+  # each window from the freshest snapshot carrying it (Fleet.Observation.ClaudeUsage).
+  get "/api/claude-usage" do
+    pods = Fleet.Spawner.list_pods(timeout_ms: @pod_answer_ms)
+    json(conn, 200, Fleet.Observation.ClaudeUsage.current(pods))
+  end
+
+  # The cost of each project, summed from the records of its `ops` registry (Fleet.Observation.Costs):
+  # read from that cache alone — a request never reads the forge nor sums anything.
+  get "/api/costs" do
+    json(conn, 200, Fleet.Observation.Costs.cached())
+  end
+
+  # The recent consumption of the seat's pods, minute by minute and half-hour by half-hour — dollars
+  # and tokens, with the quota read in each case — and what the deck's bars draw (`bars`: tokens or
+  # quota), from Fleet.Observation.UsageHistory: numbers only, read from the server's table.
+  get "/api/usage-history" do
+    case Fleet.Observation.UsageHistory.view() do
+      {:ok, view} -> json(conn, 200, view)
+      :unavailable -> json(conn, 503, %{error: "usage history not running"})
+    end
+  end
+
+  # The probes of this fleet (Fleet.Probe): a READ, like /api/pods. Writing to the list goes
+  # through the probe door (probe.sock), never through this socket.
+  get "/api/probes" do
+    probes = Fleet.Probe.list()
+    json(conn, 200, %{probes: probes, count: length(probes)})
   end
 
   get "/api/projection" do
@@ -145,7 +187,12 @@ defmodule Fleet.Observation.Deck do
       phase: info.phase,
       conditions: Map.get(info, :conditions, []),
       session_id: Map.get(info, :session_id),
-      tmux_session: Map.get(info, :tmux_session)
+      tmux_session: Map.get(info, :tmux_session),
+      # Busy (typically launching): read from its card, not from itself.
+      unreachable: Map.get(info, :unreachable, false),
+      # Its place in the fleet's own section (starfleet 0, the fleet's seat 1, its project's pods
+      # 2), or nil: the runtime decides, the console only orders.
+      fleet_rank: Map.get(info, :fleet_rank)
     }
   end
 

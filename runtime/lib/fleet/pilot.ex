@@ -37,11 +37,18 @@ defmodule Fleet.Pilot do
       # Shared with MCP; tooling vocabulary belongs below both domains.
       Fleet.Toolchain,
       Fleet.Slug,
+      # The architect's feed, written in its pod_dir without following a link.
+      Fleet.NoFollow,
       Fleet.PodId,
       Fleet.EnvParse,
+      # The tick loop of the CI reader of `main` (MainCiWatch).
+      Fleet.PeriodicCheck,
       Fleet.GitRef,
       Fleet.Opts,
       Fleet.Labels,
+      # The provenance of an org mandate: who arbitrates a waiting ticket (ArchWake), and whether
+      # a pod's work may change what the org holds (OffLimits).
+      Fleet.OrgMandate,
       Fleet.Layout,
       Fleet.Catalogue,
       Fleet.Event,
@@ -51,6 +58,8 @@ defmodule Fleet.Pilot do
       Fleet.FindingsWire,
       Fleet.EventRouter,
       Fleet.Workflow,
+      # The conflict ladder reads a PR's branches from the forge into an engine quarantine.
+      Fleet.PodRepo,
       Fleet.Spawner,
       Fleet.Credentials,
       Fleet.CapProfile,
@@ -65,7 +74,8 @@ defmodule Fleet.Pilot do
       # Project owns on-demand lifecycle operations separately from reactive coordination.
       Fleet.Project
     ],
-    exports: [Application]
+    # CompletionsInFlight: read by the tests that hold a completion open (`test/support`).
+    exports: [Application, CompletionsInFlight]
 
   @doc "Step-rail health (inactive/operational/degraded) — cf. `Fleet.Pilot.Application.step_status/0`."
   @spec step_status() :: {:operational | :degraded | :inactive, map()}
@@ -82,4 +92,13 @@ defmodule Fleet.Pilot do
   @doc "Onboarding of a fresh project (repo + its three faces + scaffold) — cf. `Fleet.Project.Onboard.onboard/2`."
   @spec onboard(String.t(), keyword()) :: {:ok, term()} | {:error, term()}
   defdelegate onboard(name, opts \\ []), to: Fleet.Project.Onboard
+
+  @doc """
+  Branch the incident registry writes to — cf. `Fleet.Pilot.IncidentRegistry.Store.branch/0`.
+
+  Exposed so the gesture that VERIFIES the system repository names the same branch as the writer:
+  a second writing of that name is a branch the registry writes and nothing checks.
+  """
+  @spec incident_registry_branch() :: String.t()
+  defdelegate incident_registry_branch, to: Fleet.Pilot.IncidentRegistry.Store, as: :branch
 end

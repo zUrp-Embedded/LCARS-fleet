@@ -1,7 +1,7 @@
 # Faire tourner ce catalogue, et en faire le vôtre
 
 **Date** : 2026-08-10
-**Dernière révision** : 2026-08-17
+**Dernière révision** : 2026-11-22
 **Statut** : actif — guide d'accompagnement du catalogue `web-demo`
 **Référencé par** : `catalogues/README.md`
 
@@ -73,6 +73,50 @@ Alors quand un résultat vous déçoit, l'ordre des questions est :
 (Le jour où un autre fournisseur de modèle est câblé, cette page gagnera une nuance. Elle n'en a pas
 besoin aujourd'hui.)
 
+## 2 ter. Fonction, agent, compte
+
+Trois mots qu'on emploie l'un pour l'autre, et que le runtime sépare.
+
+- **La fonction** est ce qu'une carte nomme : produire, relire la demande, relire le diff, décider
+  de la fusion. Dans un fichier, c'est un nom de rôle dans `steps` ou dans `jury`.
+- **L'agent** est ce qui tient la fonction : un profil (`cap-profiles/<rôle>.yaml`) lancé dans un
+  pod. Une fonction ne l'appelle pas toujours : le signataire des fusions et l'arbitre des blocages
+  travaillent d'abord mécaniquement, et leur agent n'est lancé que quand la mécanique ne sait pas
+  trancher.
+- **Le compte** est ce qui signe la fonction sur la forge. Chaque rôle a le sien :
+  `<catalogue>_<rôle>` pour les vôtres (`web-demo_dev`), `system_<rôle>` pour ceux du système — y
+  compris quand votre catalogue surcharge l'un d'eux (§8). L'accueil n'en a pas : ses gestes sont
+  ceux du système.
+
+**Le pod ne tient aucun compte** : dans son bac à sable, il ne porte aucun identifiant de forge. Ce
+sont les gestes du moteur qui portent le compte du rôle. La proposition de fusion s'ouvre sous le
+compte du producteur, un avis se rend sous celui du juge ; le signataire des fusions scelle la
+décision (commentaire de promotion, clôture du ticket) sous le sien, et la fusion elle-même
+s'exécute sous le compte de l'arbitre des blocages.
+
+Dans les commits d'un projet, trois champs, trois questions :
+
+| Champ | Répond à | Commit d'un pod | Commit créé par le moteur (conflit résolu mécaniquement, note d'atelier) |
+|---|---|---|---|
+| auteur | pour qui | l'humain de la flotte, sous son `user.email` git (à défaut, l'adresse de son compte forge) | le système |
+| committer | qui a créé l'objet | le pod, donc son humain | le système |
+| trailer | quelle fonction | `Co-authored-by: LCARS-<rôle> <<rôle>@lcars.local>`, posé par un hook que le moteur installe ; la garde de livraison refuse un commit sans le bon trailer | celui du rôle quand le moteur agit pour lui (note d'atelier), sinon aucun |
+
+Le commit de fusion, lui, est créé par la forge : auteur et committer sont le compte de l'arbitre
+des blocages, sous lequel la fusion s'exécute. Et le push est toujours fait par le système, après
+le plancher mécanique (§8).
+
+Ce que ça change pour vous :
+
+- **Vous nommez des fonctions, jamais des personnes.** Personne ne se loge dans `dev` : un humain
+  qui lance la flotte signe ses commits en son nom, et `dev` dit seulement à quel titre.
+- **Deux catalogues peuvent avoir chacun leur `dev`.** Ce sont deux comptes (`web-demo_dev`,
+  `mon-metier_dev`) et deux jurys, qui ne se croisent pas. Dans l'historique git, en revanche, le
+  trailer ne porte que le nom du rôle (`LCARS-dev`) : c'est le dépôt, rangé sous l'organisation de
+  son catalogue, qui dit lequel.
+- **Renommer un rôle, c'est un nouveau compte** à enrôler (§9). L'historique garde l'ancien nom
+  dans ses trailers, et c'est juste : c'est sous ce nom que le travail a été fait.
+
 ## 3. Le faire tourner
 
 Ce catalogue est **livré avec l'image et installé par personne**. C'est délibéré, et c'est la
@@ -83,15 +127,15 @@ Le déploiement la dépose sur la forge, dans l'espace personnel du compte maste
 ```bash
 lcars catalogue list                 # ce que la forge porte : installés, disponibles, à jour ou non
 lcars catalogue verify web-demo      # les contrôles du démarrage, sans démarrer
-sudo lcars catalogue install web-demo  # ADMIN : crée son org, ses comptes, et installe sa source
+lcars catalogue install web-demo     # ADMIN : crée son org, ses comptes, et installe sa source
 ```
 
 **Un seul verbe.** Installer, c'est aussi mettre à jour : rejouez la commande et le catalogue
 reconverge depuis sa source. Il n'y a pas d'activation à côté — installé veut dire servi, pour tout
 le monde. Et il n'y a **jamais de mise à jour automatique** : rien ne bouge sans cette commande.
 
-`install` est réservé aux **admins**, et la porte est une capacité, pas un drapeau : le geste lit le
-jeton master du conteneur (`0600 root`). Déposer un catalogue, en revanche, n'est réservé à personne
+`install` est réservé aux **admins de la forge** : le service des catalogues vérifie que votre compte
+l'est, puis joue le geste avec l'autorité de la machine. Déposer un catalogue, en revanche, n'est réservé à personne
 — c'est un `git push` vers votre espace personnel sur la forge.
 
 `install` **refuse** un catalogue que `verify` ne passe pas, et il refuse **avant** de toucher la
@@ -140,9 +184,25 @@ dépôt, sur un chemin quelconque :
 mix lcars.catalogue.verify /chemin/vers/le/catalogue
 ```
 
-Cette commande **rejoue tous les contrôles que le démarrage exécute**, sans démarrer de flotte : le
-manifeste, les images gelées, la preuve que chaque rôle peut être lancé, la cohérence des cartes et
-des rôles structurels, les politiques d'escalade. Elle rend `0` ou `1`.
+Cette commande **rejoue les contrôles de catalogue que le démarrage exécute**, sans démarrer de
+flotte. Ce sont, dans l'ordre, les étapes que son refus nomme (`x <étape>: <l'erreur>`) :
+
+<!-- catalogue-verify-stages : la liste des étapes de runtime/lib/fleet/application/catalogue_verify.ex,
+tenue égale à celle-ci par runtime/test/fleet/application/catalogue_verify_docs_test.exs -->
+- `catalogue manifest` — le manifeste, `catalogue.yaml`. S'il est refusé, rien d'autre ne tourne ;
+- `cap-profile image` — vos rôles, validés et gelés en image par-dessus ceux du système ;
+- `sp-builder image` — leurs prompts, gelés de même. Si l'une des deux images est refusée, les
+  étapes suivantes ne tournent pas ;
+- `canon spawn-proof` — la preuve que chaque rôle peut être lancé, et qu'il reçoit le socle de
+  posture sans qu'un fichier du catalogue le remplace ;
+- `cards + structural roles` — les cartes (jury et son seuil, chaîne d'étapes, carte d'atelier,
+  carte par défaut, borne doc) et les capacités à porteur unique du §6 ;
+- `cards -> roles` — chaque rôle qu'une carte nomme existe, dans ce catalogue ou dans le système ;
+- `business catalogue advice` — un avis, pas un refus : il prévient, dans le journal, quand aucun
+  de vos rôles n'est un juge. Il ne refuse qu'un dossier de rôles illisible.
+<!-- /catalogue-verify-stages -->
+
+Elle rend `0` ou `1`.
 
 C'est votre contrat de sortie. **Si elle passe, la flotte démarre dessus.** Lancez-la après chaque
 modification : elle est instantanée et elle vous évite de découvrir une faute de frappe trois heures
@@ -165,8 +225,8 @@ plus tard, dans un pod.
 |---|---|---|
 | `starfleet` | l'accueil : ouvre les projets, parle à l'humain | il doit exister **avant** tout dépôt — aucun projet ne peut le porter |
 | `architect` | le délégué d'un projet : arbitre, rédige les tickets | le runtime le crée par dépôt ; aucune carte ne le nomme |
-| `gatekeeper` | signe la fusion | **exactement un** par flotte, rien ne le sélectionne |
-| `chief` | tranche un blocage épuisé | **exactement un**, atteint par escalade |
+| `gatekeeper` | décide de la fusion et la scelle | **exactement un** par flotte, rien ne le sélectionne |
+| `chief` | tranche un blocage épuisé ; la fusion s'exécute sous son compte | **exactement un**, atteint par escalade |
 
 La règle qui les sépare des vôtres se teste seule : **est-ce qu'une carte le nomme ?** Un rôle qu'une
 carte nomme est du métier — c'est un producteur, c'est un juge. Un rôle que le runtime va chercher
@@ -192,8 +252,20 @@ second fichier.
 | `quick-fix` | `dev` | aucun | ignorée | ce qu'on refait sans regret |
 | `standard` | `spec-reviewer` → `dev` | `code-reviewer` | exigée | tout ce qui vit |
 
-**Le niveau d'exigence est le contenu de ces colonnes**, pas un réglage du runtime. Deux tickets du
-même projet peuvent être traités avec deux niveaux de soin différents.
+**Le niveau d'exigence est le contenu de ces colonnes**, pas un réglage du runtime. Un projet a une
+carte (`pipeline_default` de son `.lcars.json`) : c'est celle que ses tickets suivent **par défaut**.
+Changer le niveau de soin de tout le projet, c'est demander à l'accueil de changer cette carte.
+
+L'architecte du projet peut aussi choisir une autre carte **pour un ticket**, au moment où il le
+crée (`issue_create`, champ `card`) : n'importe quelle carte de ce catalogue, pourvu qu'elle soit de
+la face où le ticket atterrit — une carte de production pour un ticket de code, une carte d'atelier
+pour un ticket d'atelier. Deux bornes, posées par le code (`Fleet.Workflow.CardChoice`) :
+
+- **le choix ne contourne pas le jury.** La protection de `main` exige autant d'approbations que le
+  jury de la carte **du projet**. Un ticket `quick-fix` (aucun juge) sur un projet `standard` reste
+  donc bloqué à la fusion : le choix par ticket sert à durcir un ticket, pas à l'alléger ;
+- **seul l'architecte choisit.** Une ligne de choix écrite ou recopiée à la main sur la forge est
+  ignorée : le ticket prend sa carte par défaut, et il le dit.
 
 **La troisième carte ne se choisit pas** — elle s'atteint :
 
@@ -213,11 +285,41 @@ sur la branche d'atelier, sans jury, sans intégration continue, sans jamais att
 > démarrage. Deuxième leçon rentable de cette page : **ce qu'un auteur doit penser à écrire finit
 > par manquer** — quand la propriété existe déjà, c'est elle qui doit décider.
 
-Comparez `quick-fix` et `standard` : trois lignes changent, et rien d'autre.
+Comparez `quick-fix` et `standard` : quatre lignes changent, et rien d'autre.
+
+### Concevoir une carte : les règles
+
+Le démarrage (et `verify`) **refuse** une carte qui enfreint l'une des six premières, en la
+nommant :
+
+1. **Chaque rôle nommé existe** — dans votre catalogue ou dans le système, jamais dans un catalogue
+   voisin. Une faute de frappe bloquerait le ticket au moment de le distribuer : elle est refusée
+   avant.
+2. **Le jury ne contient que des juges.** Un rôle qui produit n'y a pas sa place.
+3. **Le producteur ne siège pas au jury de sa propre carte.** Son approbation compterait pour la
+   fusion, et rien en aval ne saurait la distinguer d'une vraie relecture.
+4. **Les étapes forment une chaîne** : une seule étape de départ, pas de cycle, pas d'étape
+   inatteignable, et pas d'embranchement — le moteur avance d'un successeur à la fois.
+5. **Une seule carte d'atelier par catalogue, et elle ne porte pas `scope: project`.** Elle
+   s'atteint par le genre du ticket (ci-dessus) ; un projet qui la déclarerait est refusé, lui, au
+   moment où il la déclare.
+6. **Une carte qui a un jury déclare son seuil, à `important` ou plus strict.** C'est
+   `verdict_policy.block_at` : un constat du juge au moins aussi sévère refuse la fusion, même quand
+   ce juge l'approuve (la proposition part en arbitrage). `minor` durcit ; `critical`, ou aucune
+   politique, est refusé — le plancher est celui de la flotte, pas un réglage du catalogue. Une
+   carte sans jury n'a pas de seuil à tenir.
+
+Et une règle que rien ne vérifie, parce que c'est une règle de conception :
+
+7. **Une carte, un producteur.** Un ticket a une branche et une seule proposition de fusion — le
+   moteur refuse de choisir entre deux propositions ouvertes pour le même ticket. Les étapes avant
+   le producteur jugent la demande, le jury juge ce qu'il a livré. Toutes les cartes livrées
+   suivent cette forme ; deux producteurs sur une carte ne sont pas refusés, mais c'est un chemin
+   que personne n'a éprouvé.
 
 ## 6. Les capacités — celle qui est à vous, et les quatre qui ne le sont pas
 
-Le runtime ne connaît aucun nom de rôle. Quand il a besoin de savoir qui produit ou qui signe, il
+Le runtime ne connaît aucun nom de rôle. Quand il a besoin de savoir qui produit ou qui décide, il
 cherche le rôle qui **déclare la capacité** correspondante. Il y en a cinq, et elles se répartissent
 exactement comme les rôles :
 
@@ -226,8 +328,8 @@ exactement comme les rôles :
 | `producer` | qui fabrique le livrable | **à vous** — au moins un, plusieurs est normal, les cartes choisissent |
 | `onboarder` | qui peut accueillir un projet | système |
 | `project_delegate` | qui arbitre pour un projet | système, **exactement un** |
-| `exception_judge` | qui signe la fusion | système, **exactement un** |
-| `conflict_resolver` | qui tranche un blocage épuisé | système, **exactement un** |
+| `exception_judge` | qui décide de la fusion | système, **exactement un** |
+| `conflict_resolver` | qui tranche un blocage épuisé, et exécute la fusion | système, **exactement un** |
 
 **`producer` est la seule capacité qu'une carte sélectionne. C'est ce qui en fait la seule qui vous
 appartienne.** Les quatre autres, le runtime les résout tout seul, à l'échelle de la flotte, et
@@ -242,31 +344,45 @@ Fleet.Project.Roles: 2 catalogue roles declare the gatekeeper capability
 (:exception_judge): ["code-reviewer", "gatekeeper"] — this one is unique BY DESIGN
 ```
 
-Même chose pour `role_index`, qui est l'emplacement du rôle dans l'identifiant de session — donc sa
-classe de kill. Deux rôles sur un même emplacement, et `pkill` en atteint deux :
+Même chose pour `role_index`, qui est l'emplacement du rôle dans l'identifiant de session : son
+dernier chiffre hexadécimal (`<R>`, `Fleet.Spawner.SessionId`). Deux rôles sur un même emplacement
+ne se distinguent plus dans cet identifiant, et le démarrage le refuse :
 
 ```
-CapProfile.Image: role_index 0 claimed by starfleet, vitrine — a slot is a kill class,
-and two roles sharing one make `pkill` reach both.
+CapProfile.Image: <catalogue>: role_index 0 claimed by starfleet, vitrine — a slot is a kill class,
+and two roles sharing one make `pkill` reach both. This is checked PER CATALOGUE (its own profiles
+over the system's), …
 ```
+
+> ⚠ Le message dit « a slot is a kill class » : c'est le texte du runtime, et il ne dit pas ce que
+> fait le code. L'emplacement n'est **pas** la classe de kill. La classe de kill est le **premier**
+> chiffre de l'identifiant — le `1` de `1badcafe` —, et le runtime la dérive à part
+> (`Fleet.CapProfile.kill_class/1`) : `0` pour `role_index: 0` et les sièges de la flotte, puis selon
+> la portée et la mission du rôle. Deux champs distincts ; ce guide décrit le comportement, le
+> message relève d'un ticket du runtime.
 
 ### Choisir un `role_index`
 
-Il en existe **seize, de 0 à 15, pour tout le déploiement** — pas seize par catalogue. Ce n'est pas
-un réglage : c'est la largeur du champ dans l'identifiant de session, celui qui rend
-`pkill -f 'claude.*1badcafe'` capable de viser une classe de pods sans en toucher une autre.
+Il en existe **seize, de 0 à 15, par catalogue** — vos rôles par-dessus ceux du catalogue système.
+Ce n'est pas un réglage : c'est la largeur du champ `<R>` dans l'identifiant de session.
 
-Le catalogue système en occupe quelques-uns, celui de LCARS aussi — il est toujours là. **Ne
-recopiez pas ici la liste de ce qui est pris** — elle sera fausse le jour où un rôle bouge. Posez
-un numéro, démarrez, et lisez le refus : il **nomme les deux rôles et le slot**, ce qui est plus
-fiable qu'une liste dans un guide.
+L'unicité est vérifiée **catalogue par catalogue** (`Fleet.CapProfile.Image`) : chaque catalogue
+installé est publié en une image à lui, faite de ses rôles et de ceux du système, et c'est dans
+cette image que deux rôles ne peuvent pas partager un emplacement. Le catalogue système en occupe
+quelques-uns, et ceux-là comptent pour vous. Ceux d'un catalogue **voisin** — celui de LCARS
+compris — ne comptent pas : ce catalogue-ci prend `3` à `6`, que le catalogue de LCARS prend
+aussi, et les deux passent. **Ne recopiez pas ici la liste de ce qui est pris** — elle sera fausse
+le jour où un rôle bouge. Posez un numéro, démarrez, et lisez le refus : il **nomme les deux rôles
+et le slot**, ce qui est plus fiable qu'une liste dans un guide.
 
 Deux conséquences pratiques :
 
-- un rôle de plus dans votre catalogue, c'est un slot de moins pour tout le monde. Si vous visez
-  une grosse équipe, retirez le catalogue de LCARS de la déclaration (§3) — il en libère six ;
+- un rôle de plus dans votre catalogue, c'est un slot de moins **dans votre catalogue**, et dans
+  lui seul. Ce que le système occupe reste pris : une très grosse équipe se heurte à cette limite,
+  pas aux catalogues voisins ;
 - `role_index: 0` n'est pas un numéro comme les autres : il **signifie** « niveau flotte, jamais
-  moissonné ». C'est le seul endroit où un chiffre de votre catalogue a un sens fixé par le code.
+  moissonné » (classe de kill `0`). C'est le seul endroit où un chiffre de votre catalogue a un sens
+  fixé par le code.
 
 La nuance a un usage, et c'est la porte de sortie si vous voulez vraiment votre propre signataire :
 vous ne l'**ajoutez** pas, vous **remplacez** le sien. Un fichier nommé `gatekeeper.yaml` dans
@@ -285,15 +401,19 @@ l'appellent — `verify` vous dira si vous en avez oublié.
 ## 7. Les gestes courants
 
 **Ajouter un juge sur une carte** — un nom dans `jury`. Le rôle doit exister ; le démarrage vérifie.
+Une carte qui n'avait pas de jury doit alors déclarer son seuil (règle 6 du §5) :
 
 ```yaml
 jury: [code-reviewer, securite]
+verdict_policy:
+  block_at: important
 ```
 
 **Durcir un projet** — changez la carte que ses tickets prennent, pas le runtime.
 
 **Renommer un rôle** — trois endroits : `metadata.name`, le nom du fichier de prompt
-(`agent-<nom>-base.md`), et les cartes qui le nomment. Puis `verify`.
+(`agent-<nom>-base.md`), et les cartes qui le nomment. Puis `verify`. Et, hors du catalogue, le
+nouveau compte forge du rôle à enrôler (§2 ter, §9).
 
 **Ajouter un mode opératoire** — deux fichiers, aucun code :
 `cap_profile/cap-profiles/modop/<nom>/profile.yaml` (contenant `{}`) et
@@ -306,16 +426,100 @@ deux premières manettes à bouger si le coût ou la qualité ne conviennent pas
 **Retirer une étape** — supprimez-la des `steps` et retirez-la des `needs` de ses successeurs. Le
 rôle reste dans le catalogue, simplement plus personne ne l'appelle. Rien à supprimer par ailleurs.
 
+## 7 bis. Modern Web Guidance — une skill qu'on n'a pas écrite
+
+`dev` et `code-reviewer` déclarent une skill, `modern-web-guidance` (`knowledge.skills`) : les
+bonnes pratiques actuelles du web — HTML, CSS, JS côté client —, maintenues par les équipes Chrome,
+Edge, Firefox et MDN. `dev` cherche le guide avant d'écrire ; `code-reviewer` relit le diff contre
+les mêmes guides. Dans le pod, elle s'appelle `lcars-catalogue:modern-web-guidance`.
+
+### Comment elle est installée
+
+**Telle quelle, épinglée, hors ligne.** On ne réinvente pas la roue, et un pod ne tire jamais le
+paquet du registre.
+
+- `skills/modern-web-guidance/` est le `package/skills/modern-web-guidance/` de l'archive npm
+  `modern-web-guidance` **1.0.0**, à l'octet. Trois fichiers s'y ajoutent : le `LICENSE` et le
+  `THIRD_PARTY_NOTICES` de `package/`, et un `.go7-exempt` vide (le hook d'en-têtes du dépôt ne
+  réécrit ni ne refuse le vendor). Son `SKILL.md` porte les modifications listées ci-dessous, et
+  aucune autre.
+- `vendor/modern-web-guidance/` porte ce que la copie reproduit : l'archive elle-même
+  (`modern-web-guidance-1.0.0.tgz`), son épingle (`pin` : le sha1 et l'intégrité sha512 du champ
+  `dist` du registre), les modifications du `SKILL.md` (`SKILL.md.diff`) et l'outil qui tient le
+  tout, `vendor.sh`.
+- `vendor.sh verify` refuse une archive qui ne porte pas l'épingle, et une copie qui n'est pas
+  l'archive — un octet, un fichier en plus ou en moins, un bit d'exécution, un lien, ou une
+  modification du `SKILL.md` que le `.diff` ne déclare pas. La CI le joue
+  (`runtime/test/crosscutting/web_demo_modern_web_guidance.bats`) : une copie altérée ne passe pas.
+- **Le binaire tourne par `node`, sans réseau.** Il n'a aucune dépendance, et ses guides sont dans
+  le dossier. Le `node` est celui des pods, `/usr/bin/node`, posé par le paquet `nodejs` du
+  déploiement (`deploy/modules.d/10-packages.sh`, dont la sonde exige node ≥ 22, l'`engines` du
+  paquet). Le `node` épinglé sous `/opt` n'est pas visible dans un pod.
+- **La télémétrie est coupée sur chaque appel, jamais sur le pod.** Active par défaut, elle
+  enverrait à Google (`play.googleapis.com`) le texte de chaque recherche. Chaque appel du
+  `SKILL.md` commence donc par `DISABLE_TELEMETRY=1`. Le pod, lui, n'en porte pas : Claude Code lit
+  la même variable, et la couper sur le pod couperait aussi la sienne.
+- Le paquet porte une seconde skill, `chrome-extensions`, qui n'est pas reprise.
+
+Poids : la copie fait 16,5 Mo, l'archive 8,8 Mo. L'archive reste là parce qu'elle est la preuve :
+sans elle, « la copie est le vendor » serait une affirmation, pas une vérification.
+
+### Les modifications du `SKILL.md`, ligne à ligne
+
+Les numéros sont ceux du `SKILL.md` de l'archive. Le chemin du binaire passe par
+`LCARS_SKILLS_PLUGIN_DIR`, que les deux lanceurs de pods posent sur le plugin où la skill est montée.
+
+| Ligne | Avant | Après | Pourquoi |
+|---|---|---|---|
+| après 7 | — | un commentaire `<!-- LCARS: modified from modern-web-guidance 1.0.0 … -->` | Apache-2.0 §4(b) : un fichier modifié le dit |
+| 17 | « Run … directly with `npx` » | « Run … with `node`, from the binary installed with this skill » | `npx` tirerait le paquet du registre |
+| 23 | `npx -y modern-web-guidance@latest search …` | `DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/modern-web.mjs" search …` | le binaire installé, et la télémétrie coupée sur l'appel |
+| 36 | `npx -y modern-web-guidance@latest retrieve "<id>"` | la même forme, `retrieve "<id>"` | idem |
+| 63 | `npx -y modern-web-guidance@latest legacy-scan <path> --json` | la même forme, `legacy-scan <path> --json` | idem, pour « Alternative flow » ; `legacy-scan` reste tel que le vendor le livre |
+| 72 | `## Using npx / pnpx` | `## Running the installed binary` | la section ne parle plus de `npx` |
+| 74 | préférer `pnpx`, mettre `npx -y modern-web-guidance@latest *` en liste blanche | lancer par `node`, jamais par `npx`/`pnpx` ; la liste blanche est la commande installée | la liste blanche doit nommer ce qui tourne vraiment |
+| 75 | demander l'accès réseau avant le premier appel | aucun accès réseau à demander | il n'en a pas besoin, et le pod n'en donne pas |
+| 76 | hors ligne, réessayer par `npx --offline` | garder `DISABLE_TELEMETRY=1` sur chaque appel, et pourquoi | sans la raison, un agent « simplifierait » le préfixe |
+
+### Changer de version
+
+1. Téléchargez la nouvelle archive dans `vendor/modern-web-guidance/`, et retirez l'ancienne :
+   `curl -fsSLO https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-<v>.tgz`.
+2. **La nouvelle épingle** : dans `pin`, `VERSION`, `TARBALL`, `ARCHIVE`, puis `SHA1` et
+   `INTEGRITY`, recopiés du registre (`curl -s https://registry.npmjs.org/modern-web-guidance/<v> | jq .dist`),
+   jamais calculés sur le fichier que vous venez de télécharger.
+3. `vendor/modern-web-guidance/vendor.sh install vendor/modern-web-guidance/modern-web-guidance-<v>.tgz`
+   pose la copie et rejoue les modifications. S'il dit qu'elles ne s'appliquent plus, la copie est
+   posée telle que le vendor la livre : **mettez à jour les lignes modifiées du `SKILL.md`** à la
+   main — les mêmes, pour les mêmes raisons —, puis
+   `vendor.sh edits > vendor/modern-web-guidance/SKILL.md.diff`.
+4. Si l'appel `search` du `SKILL.md` porte un `--skill-version`, il doit valoir le
+   `skill-version.txt` de la nouvelle copie. Mettez à jour le tableau ci-dessus, et la version
+   épinglée dans le témoin.
+5. `vendor.sh verify`, puis la CI.
+
+### La licence
+
+Le contenu de `skills/modern-web-guidance/` est sous **licence Apache-2.0** (le `license` du
+paquet ; le code porte « Copyright 2026 Google LLC »), pas sous celle de ce dépôt. Son `LICENSE` et
+son `THIRD_PARTY_NOTICES` voyagent avec lui, à l'octet, et le `SKILL.md` modifié le dit en tête. Le
+README du paquet précise qu'une partie de la documentation dérive de MDN Web Docs et des
+spécifications du W3C, du WHATWG et de l'IETF.
+
 ## 8. Ce qui n'est PAS à vous
 
-Trois choses restent au runtime et ne se remplacent pas :
+Quatre choses restent au runtime et ne se remplacent pas :
 
 - les **schémas** — les contrats contre lesquels votre catalogue est validé ;
 - la **base de sécurité** — les planchers qu'un catalogue ne peut pas abaisser ;
 - le **catalogue système** — les quatre rôles de la mécanique (§4) et les modes opératoires qu'ils
-  déclarent.
+  déclarent ;
+- le **socle de posture** — ce que tout prompt reçoit, quel que soit son catalogue : les blocs
+  `core/evidence` (tout rôle), `core/judge-verdict` (tout rôle qui juge) et `core/producer-output`
+  (tout rôle de capacité `producer`), et le mode opératoire `adresser-un-agent` (tout rôle). Le
+  catalogue système le déclare (`sp_builder/socle.yaml`).
 
-Même règle pour les trois : *ce qu'un opérateur ne doit pas pouvoir remplacer est un contrat, et un
+Même règle pour les quatre : *ce qu'un opérateur ne doit pas pouvoir remplacer est un contrat, et un
 contrat qu'on peut remplacer ne contraint rien.*
 
 Le catalogue système n'a **pas de variable** : il est embarqué, comme les schémas. Vous apportez
@@ -334,6 +538,22 @@ d'Apache, ou qu'un thème enfant WordPress. Il gagne en existant au même chemin
 écrit sur le disque du système, rien n'est effacé — la résolution se fait à la lecture, et si vous
 retirez votre fichier, le sien réapparaît intact.
 
+**Le socle de posture est l'exception, et elle est voulue.** Ses éléments ne sont pas sur le chemin
+de recherche : le runtime les lit dans le système, et nulle part ailleurs. Un fichier de votre
+catalogue au même chemin qu'eux (`sp_builder/sp_blocks/core/evidence.md`,
+`cap_profile/modop-bundles/adresser-un-agent/sp.md`…) n'est pas une surcharge : `verify` et le
+démarrage refusent le catalogue, et le message nomme le catalogue, le rôle et l'élément. Retirer le
+socle à un rôle est refusé de même : nommer `adresser-un-agent` dans un `incompatible:`, ou livrer un
+`sp_template.eex` qui ne rend plus `@modop_fragments` (c'est par là que le mode opératoire du socle
+entre dans le prompt).
+
+Vous n'avez rien à déclarer pour le recevoir. Vos quatre prompts sont écrits à la main et ne nomment
+aucun bloc, vos rôles ont `modop_set.default: []` : la composition de chaque prompt ajoute ce qui
+revient au rôle et qu'il ne porte pas — entre l'en-tête du gabarit et votre prompt pour un bloc,
+parmi les modes opératoires actifs pour `adresser-un-agent`. Qui juge et qui produit se lit sur vos
+profils (`brief_kind: judge`, la capacité `producer`) et sur vos cartes, jamais sur le nom d'un rôle.
+Vous ajoutez par-dessus ce que vous voulez ; le socle, lui, ne descend pas.
+
 Ce que ça vous ouvre : reprendre un prompt de la mécanique et le réécrire — dans votre langue, à
 votre ton — sans toucher à un octet du runtime. Ce que ça vous coûte : un nom recopié par erreur
 prend silencieusement la place du sien. Un nom doit vouloir dire une seule chose.
@@ -344,6 +564,17 @@ votre catalogue** sans que vous ayez à les recopier. Vous ajoutez les vôtres �
 De la même façon, une carte gouverne le **jugement** — combien de relecteurs, quelle exigence — mais
 jamais le **plancher mécanique** : identité de l'auteur, absence de secrets, la branche descend bien
 de sa base. `jury: []` ne désactive rien de tout ça.
+
+**Une consigne n'est pas une barrière.** `git_ops_denied: [push]` interdit à l'outil de l'agent les
+commandes qui commencent par `git push`. C'est une consigne : `git -C . push`, un script ou
+n'importe quel client HTTP font la même opération sans commencer par ces mots. Ce qui empêche
+réellement un pod d'écrire sur la forge, c'est que son bac à sable ne lui donne **aucun
+identifiant** ; et un rôle sans clé `network` n'atteint que les hôtes du fournisseur du modèle. Un
+rôle en `network: open` atteint tout hôte, forge comprise : pour lui, l'absence d'identifiant est la
+seule barrière. Gardez `git_ops_denied` — il dit la règle à l'agent —, mais ne donnez jamais un
+jeton de forge à un pod en comptant sur lui, et ne montez jamais dans un pod (`mounts:`) un chemin
+hors de votre projet dont vous ignorez le contenu — une socket de `/run/lcars/`, un répertoire
+personnel : c'est par là qu'un identifiant entrerait, même en lecture seule.
 
 ## 9. Les limites, aujourd'hui
 
@@ -371,14 +602,18 @@ mix lcars.sp.gen --catalogue /chemin/vers/mon-catalogue
 ```
 
 Il lit `sp_builder/sp_blocks/sp-map.yaml` (rôle → liste ordonnée de blocs) et écrit les
-`agent-<rôle>-base.md`. Et les sept blocs `core/` — ceux qui décrivent le contrat du runtime avec
-son pod — sont **livrés par le système** : vous ne les recopiez pas, vous les héritez. Pour en
-réécrire un, posez un fichier du même nom relatif dans votre catalogue ; le vôtre gagne, sans qu'un
-octet du système bouge.
+`agent-<rôle>-base.md`. Et les sept blocs `core/` sont **livrés par le système** : vous ne les
+recopiez pas, vous les héritez. Quatre décrivent le contrat du runtime avec son pod
+(`pod-sanctuary`, `runtime-contract`, `wake-longlived`, `judge-code-input`) : pour en réécrire un,
+posez un fichier du même nom relatif dans votre catalogue ; le vôtre gagne, sans qu'un octet du
+système bouge. Les trois autres (`evidence`, `judge-verdict`, `producer-output`) sont le **socle**
+(§8) : ils ne se réécrivent pas, et le composeur refuse un fichier du vôtre à leur chemin. Les
+lister dans `sp-map.yaml` choisit leur place dans le prompt généré ; ne pas les lister ne les retire
+pas.
 
 Ce catalogue-ci reste écrit à la main, et c'est légitime : **un catalogue sans `sp_blocks/` du tout
-est valide**, `verify` le dit. Le composeur est un outil, pas une obligation — mais il est là le
-jour où quatre copies deviennent huit.
+est valide**, `verify` le dit, et ses rôles reçoivent quand même le socle (§8). Le composeur est un
+outil, pas une obligation — mais il est là le jour où quatre copies deviennent huit.
 
 **Passer un rôle du prompt à la main aux blocs, concrètement** — et il y a une marche, que l'outil
 vous met sous le nez plutôt que de vous l'écraser :
@@ -409,15 +644,17 @@ le catalogue ne porte pas, et une entrée **plus** un prompt écrit à la main �
 et c'est la seule chose destructrice que cet outil pourrait faire.
 
 **Les comptes forge de vos rôles se dérivent, mais il faut le demander.** Vos rôles ont besoin d'un
-compte et d'un jeton sur la forge, sinon rien n'est commité à leur nom. La liste ne se devine pas
-au démarrage — elle se lit depuis votre catalogue, une fois, au provisionnement :
+compte et d'un jeton sur la forge, sinon rien ne s'ouvre ni ne se rend à leur nom (§2 ter). Les comptes se lisent
+depuis votre catalogue, pour la recette forge :
 
 ```bash
 deploy/lib/enroll-catalogue.sh --catalogue /chemin/vers/mon-catalogue --tofu-dir <recette-forge>
 ```
 
-Le script écrit les entrées de la recette forge (`roles.auto.tfvars.json`) et vous rend la ligne
-`PROV_ROLES` à poser avant la frappe des jetons. Vous pouvez aussi lire la liste seule :
+Le script écrit les entrées de la recette forge (`roles.auto.tfvars.json`). Les jetons, eux, n'ont
+pas de liste à poser : le minteur unit les rôles de la release et ceux de chaque catalogue installé,
+au démarrage du conteneur ou, sur un poste, à chaque `deploy/workstation up`.
+Vous pouvez aussi lire la liste seule :
 
 ```bash
 mix lcars.catalogue.roles /chemin/vers/mon-catalogue
@@ -449,9 +686,9 @@ sp_builder/sp_blocks/                       (facultatif) les blocs, si vous comp
 sp_builder/templates/                       les deux gabarits qui assemblent tout prompt
 workflow/workflow_maps/               les trois cartes
 workflow/brief_templates/                   ce qu'on remet aux agents et aux juges
-coord/config/coord-policies.yaml            que faire quand ça se passe mal
 project_template/{main,workshop,ops}        le squelette d'un projet accueilli
-skills/                               les procédures montées à la demande (vide ici)
+skills/                               les procédures montées à la demande (une ici, cf. §7 bis)
+vendor/                               ce qu'une skill vendorisée reproduit : archive, épingle, outil
 ```
 
 Et ce qui n'est **pas** ici, parce que ce n'est pas à vous — les quatre rôles de la mécanique, leurs

@@ -1,9 +1,5 @@
 #!/bin/bash
-#
-# SOURCE: test/integration/host_launch_test.sh
-# AUTHOR: starfleet
-# STARDATE: 2026-06-14
-# STATUS: PROTO-V2 — integration test for bin/host_launch.sh (LAUNCH-Q, containment: none)
+# PROTO-V2 — integration test for bin/host_launch.sh (LAUNCH-Q, containment: none)
 #
 # A REALITY datum for host_launch.sh: it actually runs it against tmux, rather than asserting on a
 # stubbed argv. The COMMAND is FAKE (no claude, no OAuth, no real agent), so it is safe in CI/dev. What

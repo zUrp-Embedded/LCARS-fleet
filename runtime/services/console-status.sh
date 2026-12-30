@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/console-status.sh
-# AUTHOR: consultant
-# STARDATE: 2026-07-31
-# STATUS: sonde une-ligne de l'etat fleet, pour la barre de statut tmux de la console
+# sonde une-ligne de l'etat fleet, pour la barre de statut tmux de la console
 #
 # CONTRAT : sort TOUJOURS 0 et TOUJOURS une ligne. tmux n'affiche rien d'un hook en echec, et
 # l'operateur lirait cette absence de barre comme une absence de probleme.

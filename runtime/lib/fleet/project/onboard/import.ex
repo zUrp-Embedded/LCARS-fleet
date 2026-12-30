@@ -7,6 +7,7 @@ defmodule Fleet.Project.Onboard.Import do
   """
 
   alias Fleet.Credentials.Shell
+  alias Fleet.Project.Declaration
   alias Fleet.Project.Onboard
   alias Fleet.Project.Onboard.Faces
   alias Fleet.Project.Onboard.Repo
@@ -168,17 +169,22 @@ defmodule Fleet.Project.Onboard.Import do
     end
   end
 
-  # User-defined external host perimeter; changing it is a deliberate scope change.
+  # External hosts admitted with no declaration; any other host is one the human declared in their
+  # forge pool. Both bounds are the human's: widening past them is a deliberate scope change.
   @external_hosts ~w(github.com gitlab.com)
 
   @doc """
   Copies an external repository into a new catalogue-org project; it is not a mirror.
 
-  The default URL gate accepts https on #{inspect(@external_hosts)}. Git clones without
-  recursive submodules into a scratch directory using inherited credential-helper setup;
-  clone_timeout_ms defaults to 120000. Adoption refuses .claude directories and scans
-  CLAUDE.md files with ReceptionFilter, excluding .git paths. This is a bounded material
-  check, not validation of the whole repository.
+  The default URL gate accepts https, on #{inspect(@external_hosts)} and on the forges the human
+  declared in their pool (the dest_host of ~/.lcars/forges/*.json, under the BEAM user's home): a
+  declared host and port count together, and a port-less declaration means 443. The pool is only
+  read; a file that does not read as a forge declaration admits nothing and does not stop the gate.
+
+  Git clones without recursive submodules into a scratch directory using inherited
+  credential-helper setup; clone_timeout_ms defaults to 120000. Adoption refuses .claude
+  directories and scans CLAUDE.md files with ReceptionFilter, excluding .git paths. This is a
+  bounded material check, not validation of the whole repository.
 
   Keeps main if it is current; otherwise renames the default branch unless origin/main
   already exists, which returns branch_collision. Publishes that main history, not all refs.
@@ -195,7 +201,7 @@ defmodule Fleet.Project.Onboard.Import do
   def import_external(url, name, opts \\ []) when is_binary(url) and is_binary(name) do
     dirs = Faces.face_dirs(name, opts)
     # Tests can override the URL gate for file:// fixtures.
-    url_gate = Keyword.get(opts, :url_gate, &default_external_url_gate/1)
+    url_gate = Keyword.get(opts, :url_gate, &default_external_url_gate(&1, opts))
 
     with {:ok, org} <- Onboard.required_org(opts),
          :ok <- Onboard.admit(org, name, opts),
@@ -218,13 +224,22 @@ defmodule Fleet.Project.Onboard.Import do
               h -> h
             end
 
+          # ⚖ capitaine, 2026-10-03 : « je veux qu'un projet importé de github garde son lien ».
+          # L'amont devient un fait du projet, dans sa declaration — sans les identifiants qu'une
+          # URL de clone peut porter.
+          finish_opts =
+            case Declaration.upstream_url(url) do
+              {:ok, upstream} -> Keyword.put(opts, :upstream, upstream)
+              :error -> opts
+            end
+
           case finish_external(
                  full_name,
                  forge_url,
                  scratch,
                  dirs,
                  name,
-                 Keyword.put(opts, :source_host, source_host)
+                 Keyword.put(finish_opts, :source_host, source_host)
                ) do
             {:ok, result} ->
               {:ok, result}
@@ -256,12 +271,14 @@ defmodule Fleet.Project.Onboard.Import do
          :ok <- Repo.seed_protocol_labels(full_name, opts),
          :ok <-
            Onboard.ensure_declaration(scratch, full_name, opts, declaration_commit_message(opts)),
+         :ok <- record_upstream(scratch, opts),
+         :ok <- drop_foreign_org(scratch),
          :ok <-
            Onboard.ensure_ci_workflows(
              scratch,
              name,
              Onboard.with_ci_stance(full_name, opts),
-             "ci(import): rail CI du depot (.gitea/workflows)"
+             "ci(import): rail CI du depot (.gitea/workflows, scripts/ci)"
            ),
          :ok <- Faces.set_origin(scratch, forge_url),
          :ok <- Faces.push(scratch, "main", true),
@@ -277,13 +294,123 @@ defmodule Fleet.Project.Onboard.Import do
     end
   end
 
-  defp default_external_url_gate(url) do
+  # A declaration written by this import already carries `upstream` (Declaration.write/2). One the
+  # imported repository brought (a project published by another fleet) gets it added, in its own
+  # commit. One that does not read as a map is left as it is: the import goes on, and the lost link
+  # is said — `lcars publish link` then asks for --forge/--as.
+  # A door without an external source (a personal-space deposit) drops an upstream the repository
+  # brought: it would name, as this project's own, a destination nobody here declared.
+  defp record_upstream(scratch, opts) do
+    case Keyword.get(opts, :upstream) do
+      nil ->
+        case Declaration.drop_upstream(scratch) do
+          :ok ->
+            Faces.commit(scratch, "chore(import-depot): amont étranger retiré (.lcars.json)")
+
+          :unchanged ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "ProjectOnboard: a foreign upstream in the imported declaration was NOT removed " <>
+                "(#{inspect(reason)}) — `lcars publish link` shows where it points before binding"
+            )
+
+            :ok
+        end
+
+      url ->
+        case Declaration.put_upstream(scratch, url) do
+          :unchanged ->
+            :ok
+
+          :ok ->
+            Faces.commit(scratch, "chore(import-externe): amont du projet (.lcars.json)")
+
+          {:error, reason} ->
+            Logger.warning(
+              "ProjectOnboard: upstream NOT recorded in the imported declaration " <>
+                "(#{inspect(reason)}) — `lcars publish link` will ask for --forge/--as"
+            )
+
+            :ok
+        end
+    end
+  end
+
+  # An org block the imported repository brought is another fleet's norm: it would hold paths in the
+  # projects of this machine. Dropped in its own commit, on both doors.
+  defp drop_foreign_org(scratch) do
+    case Declaration.drop_org(scratch) do
+      :ok ->
+        Faces.commit(scratch, "chore(import): bloc org étranger retiré (.lcars.json)")
+
+      :unchanged ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ProjectOnboard: a foreign org block in the imported declaration was NOT removed " <>
+            "(#{inspect(reason)}) — the human removes it before declaring any org"
+        )
+
+        :ok
+    end
+  end
+
+  defp default_external_url_gate(url, opts) do
     uri = URI.parse(url)
 
     cond do
       uri.scheme != "https" -> {:error, {:unsupported_forge, {:scheme, uri.scheme}}}
       uri.host in @external_hosts -> :ok
+      declared_in_pool?(url, opts) -> :ok
       true -> {:error, {:unsupported_forge, uri.host}}
+    end
+  end
+
+  # Both sides go through URI.new, which refuses what URI.parse lets by: URI.parse stops reading at
+  # the digits of a port, so `https://host:443.elsewhere.example/` would read as `host`.
+  defp declared_in_pool?(url, opts) do
+    case URI.new(url) do
+      {:ok, %URI{host: host, port: port}} when is_binary(host) ->
+        {String.downcase(host), port} in declared_authorities(opts)
+
+      _ ->
+        false
+    end
+  end
+
+  # `:forges_dir` is a test seam; the wire adapter builds its opts by name and never forwards it.
+  defp declared_authorities(opts) do
+    dir =
+      Keyword.get_lazy(opts, :forges_dir, fn ->
+        Path.join([System.user_home!(), ".lcars", "forges"])
+      end)
+
+    case File.ls(dir) do
+      {:ok, files} ->
+        files
+        |> Enum.filter(&String.ends_with?(&1, ".json"))
+        |> Enum.flat_map(&declared_authority(Path.join(dir, &1)))
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  # The format `lcars forge add` writes, whole: an entry missing part of it declares nothing, and
+  # neither does a dest_host that is more than an authority (a scheme, a path, an identity).
+  defp declared_authority(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, %{"host" => forge, "dest_host" => dest_host, "owner" => owner}}
+         when forge in ["github", "gitlab"] and is_binary(dest_host) and is_binary(owner) <-
+           Jason.decode(raw),
+         {:ok, %URI{host: host, port: port, userinfo: nil, path: nil, query: nil, fragment: nil}}
+         when is_binary(host) and host != "" <- URI.new("https://" <> dest_host) do
+      [{String.downcase(host), port}]
+    else
+      _ -> []
     end
   end
 
@@ -323,38 +450,49 @@ defmodule Fleet.Project.Onboard.Import do
   end
 
   # Scan instruction material only, to avoid broad code/README false positives.
-  # .gitmodules is not inspected; this clone does not fetch submodules. Any matched .claude
-  # directory is refused, even empty; a regular file named .claude is not covered.
+  # .gitmodules is not inspected; this clone does not fetch submodules. Any .claude entry
+  # (directory or symlink) is refused, even empty; a regular file named .claude is not covered.
+  # The walk never follows a link (HarnessMaterial): a foreign repository linking to `/` would
+  # otherwise have the host's files read as its own, or loop the scan.
   defp adoption_gate(scratch) do
-    case foreign_claude_dirs(scratch) do
-      [] -> scan_claude_mds(scratch)
+    case Fleet.HarnessMaterial.find(scratch) do
+      {:ok, found} ->
+        judge_material(found, scratch)
+
+      {:error, {:walk, path, reason}} ->
+        {:error, {:unreadable_material, Path.relative_to(path, scratch), reason}}
+    end
+  end
+
+  defp judge_material(found, scratch) do
+    case for({:claude_dir, path} <- found, do: Path.relative_to(path, scratch)) do
+      [] -> scan_claude_mds(found, scratch)
       dirs -> {:error, {:foreign_claude_dir, dirs}}
     end
   end
 
-  defp foreign_claude_dirs(scratch) do
-    scratch
-    |> Path.join("**/.claude")
-    |> Path.wildcard(match_dot: true)
-    |> Enum.reject(&(".git" in Path.split(Path.relative_to(&1, scratch))))
-    |> Enum.filter(&File.dir?/1)
-    |> Enum.map(&Path.relative_to(&1, scratch))
+  defp scan_claude_mds(found, scratch) do
+    found
+    |> Enum.filter(fn {kind, _} -> kind != :claude_dir end)
+    |> Enum.reduce_while(:ok, fn {_kind, path}, :ok -> scan_one_md(path, scratch) end)
   end
 
-  defp scan_claude_mds(scratch) do
-    scratch
-    |> Path.join("**/CLAUDE.md")
-    |> Path.wildcard(match_dot: true)
-    |> Enum.reject(&(".git" in Path.split(Path.relative_to(&1, scratch))))
-    |> Enum.reduce_while(:ok, &scan_one_md(&1, &2, scratch))
-  end
-
-  defp scan_one_md(path, :ok, scratch) do
+  # A symlinked document is refused, never read: its text would come from outside the repository.
+  defp scan_one_md(path, scratch) do
     rel = Path.relative_to(path, scratch)
 
-    case File.read(path) do
-      {:ok, content} -> filter_verdict(Fleet.ReceptionFilter.scan(content), rel)
-      {:error, reason} -> {:halt, {:error, {:unreadable_material, rel, reason}}}
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} ->
+        case File.read(path) do
+          {:ok, content} -> filter_verdict(Fleet.ReceptionFilter.scan(content), rel)
+          {:error, reason} -> {:halt, {:error, {:unreadable_material, rel, reason}}}
+        end
+
+      {:ok, %File.Stat{type: type}} ->
+        {:halt, {:error, {:unreadable_material, rel, {:not_a_file, type}}}}
+
+      {:error, reason} ->
+        {:halt, {:error, {:unreadable_material, rel, reason}}}
     end
   end
 

@@ -9,12 +9,16 @@ defmodule Fleet.MCP.PodTools.Delegation.Gate do
   Public functions are internal helpers shared across delegation modules.
   """
 
-  alias Fleet.MCP.PodTools.Delegation.{EscalationForge, ForgeClient, ProjectOnboard}
+  alias Fleet.MCP.PodTools.Delegation.{EscalationForge, ForgeClient, OpsForge, ProjectOnboard}
 
   # Runtime seams are duck-typed; resolve missing callbacks as a typed error before dispatch.
   @doc false
   @spec conforming_forge() :: {:ok, module()} | {:error, term()}
   def conforming_forge, do: conforming(ForgeClient, ForgeClient.resolved())
+
+  @doc false
+  @spec conforming_ops_forge() :: {:ok, module()} | {:error, term()}
+  def conforming_ops_forge, do: conforming(OpsForge, OpsForge.resolved())
 
   @doc false
   @spec conforming_onboard() :: {:ok, module()} | {:error, term()}
@@ -25,8 +29,12 @@ defmodule Fleet.MCP.PodTools.Delegation.Gate do
   def conforming(behaviour, impl) do
     _ = Code.ensure_loaded(impl)
 
+    # Optional callbacks are capabilities a caller checks before use, not part of conformity.
+    required =
+      behaviour.behaviour_info(:callbacks) -- behaviour.behaviour_info(:optional_callbacks)
+
     missing =
-      for {fun, arity} <- behaviour.behaviour_info(:callbacks),
+      for {fun, arity} <- required,
           not function_exported?(impl, fun, arity),
           do: {fun, arity}
 
@@ -64,9 +72,12 @@ defmodule Fleet.MCP.PodTools.Delegation.Gate do
   def require_architect(%{pod_id: pod_id}) when is_binary(pod_id) and pod_id != "" do
     case resolve_identity(pod_id) do
       {:ok, %{role: role} = identity} ->
-        # B-03: authorize the capability, never a role name.
-        if role_has_capability?(role, :project_delegate),
-          do: bound_repo(role, Map.get(identity, :repo)),
+        repo = Map.get(identity, :repo)
+
+        # B-03: authorize the capability, never a role name — read in the bound project's
+        # catalogue, where the role's profile lives.
+        if role_has_capability?(role, :project_delegate, repo),
+          do: bound_repo(role, repo),
           else: {:error, :forbidden_not_architect}
 
       {:error, _reason} = err ->
@@ -102,11 +113,13 @@ defmodule Fleet.MCP.PodTools.Delegation.Gate do
 
   # B-03: Spawner owns cap-profile lookup; unknown identities have no capability.
   @doc false
-  @spec role_has_capability?(term(), atom()) :: boolean()
-  def role_has_capability?(role, cap) when is_binary(role) and role != "",
-    do: Fleet.Spawner.role_has_capability?(role, cap)
+  @spec role_has_capability?(term(), atom(), String.t() | nil) :: boolean()
+  def role_has_capability?(role, cap, repo \\ nil)
 
-  def role_has_capability?(_role, _cap), do: false
+  def role_has_capability?(role, cap, repo) when is_binary(role) and role != "",
+    do: Fleet.Spawner.role_has_capability?(role, cap, repo)
+
+  def role_has_capability?(_role, _cap, _repo), do: false
 
   # Spawn-bound identity comes from Spawner; unknown identity fails closed.
   @doc false

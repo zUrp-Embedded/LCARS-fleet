@@ -1,16 +1,12 @@
 #!/usr/bin/env bats
 # bats file_tags=integration
-# SOURCE: deploy/tests/installer_gate.bats
-# AUTHOR: bob
-# STARDATE: 2026-09-12
-# STATUS: témoins de deploy/gate.sh — la porte se mesure elle-même : refus nommés, couches, copies qui s'accordent
+# témoins de deploy/gate.sh — la porte se mesure elle-même : refus nommés, couches, copies qui s'accordent
 
 load refute
 
 setup() {
   PORTE_SRC="$BATS_TEST_DIRNAME/../gate.sh"
   [ -f "$PORTE_SRC" ]
-  SHELL_GATE="$BATS_TEST_DIRNAME/../../runtime/test/shell_gate.sh"
 
   DECOR="$BATS_TEST_TMPDIR/decor"
   mkdir -p "$DECOR/tests"
@@ -47,13 +43,6 @@ path_sans() { # path_sans <outil> → un dossier
   [ ! -e "$sans/$1" ]
   [ -x "$sans/bash" ]
   printf '%s' "$sans"
-}
-
-@test "LCARS header: SOURCE/AUTHOR/STARDATE/STATUS present" {
-  grep -q "^# SOURCE:" "$PORTE_SRC"
-  grep -q "^# AUTHOR:" "$PORTE_SRC"
-  grep -q "^# STARDATE:" "$PORTE_SRC"
-  grep -q "^# STATUS:" "$PORTE_SRC"
 }
 
 @test "corpus vide = échec — zéro test joué ne se lit pas comme zéro test rouge" {
@@ -99,6 +88,26 @@ path_sans() { # path_sans <outil> → un dossier
   [[ "$output" == *"OK"* ]]
 }
 
+@test "l'installeur à la racine du dépôt est dans le plancher shellcheck de la porte" {
+  command -v shellcheck >/dev/null || skip "shellcheck absent"
+  temoin x.bats unit '@test "a" { true; }'
+  printf '#!/usr/bin/env bash\n# install.sh — the installer\nset -eu\ninutile=1\n' > "$BATS_TEST_TMPDIR/install.sh"
+  stub_bats 0
+  run bash "$DECOR/gate.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"install.sh"*"SC2034"* ]]
+}
+
+@test "l'installeur à la racine du dépôt tient la même règle : aucun en-tête de code" {
+  command -v shellcheck >/dev/null || skip "shellcheck absent"
+  temoin x.bats unit '@test "a" { true; }'
+  printf '#!/usr/bin/env bash\n# SOURCE: install.sh\n# AUTHOR: DrDree\nset -eu\necho ok\n' > "$BATS_TEST_TMPDIR/install.sh"
+  stub_bats 0
+  run bash "$DECOR/gate.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"GO-7"*"install.sh"* ]]
+}
+
 @test "le compte de cas est réel, pas le nombre de fichiers" {
   temoin x.bats unit $'@test "a" { true; }\n@test "b" { true; }'
   temoin y.bats unit '@test "c" { true; }'
@@ -120,7 +129,7 @@ path_sans() { # path_sans <outil> → un dossier
 
 @test "la couche se lit en deuxième ligne, jamais dans un décor écrit plus bas" {
   temoin x.bats unit '@test "a" { true; }'
-  printf '#!/usr/bin/env bats\n# SOURCE: decor\n@test "b" {\n  cat <<EOF > x\n# bats file_tags=structure\nEOF\n}\n' > "$DECOR/tests/tard.bats"
+  printf '#!/usr/bin/env bats\n# un decor\n@test "b" {\n  cat <<EOF > x\n# bats file_tags=structure\nEOF\n}\n' > "$DECOR/tests/tard.bats"
   stub_bats 0
   run bash "$DECOR/gate.sh"
   [ "$status" -ne 0 ]
@@ -176,24 +185,13 @@ path_sans() { # path_sans <outil> → un dossier
   [ "$output" = "decor/tests" ]
 }
 
-@test "l'environnement du lanceur est neutralisé, et le dire fait partie du geste" {
+@test "l'environnement du lanceur est neutralisé pour bats, et la ligne compte et nomme chaque variable une fois" {
   temoin x.bats unit '@test "faux" { true; }'
-  stub_bats 0
-  run env PROV_FLEET_GROUP=piege LCARS_SEAT_UID_FILE=/x bash "$DECOR/gate.sh"
+  printf '#!/usr/bin/env bash\nenv | grep -E "^(LCARS_|PROV_|FORGE_)" | sed "s/^/VU: /"\nexit 0\n' > "$BIN/bats"; chmod 0755 "$BIN/bats"
+  run env -i PATH="$PATH" HOME="$HOME" PROV_FLEET_GROUP=piege LCARS_DECOR_ROOT=/x bash "$DECOR/gate.sh"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"neutralisée"* ]]
-  [[ "$output" == *"PROV_FLEET_GROUP"* ]]
-  [[ "$output" == *"LCARS_SEAT_UID_FILE"* ]]
-}
-
-@test "la seconde copie du bloc de neutralisation s'accorde avec celle de shell_gate.sh" {
-  [ -f "$SHELL_GATE" ] || skip "shell_gate.sh absent de cet arbre (contexte installeur seul)"
-  local a b
-  a="$(grep -oE "\\^\\(LCARS_\\|PROV_\\|FORGE_\\)" "$PORTE_SRC" | head -1)"
-  b="$(grep -oE "\\^\\(LCARS_\\|PROV_\\|FORGE_\\)" "$SHELL_GATE" | head -1)"
-  [ -n "$a" ]
-  [ -n "$b" ]
-  [ "$a" = "$b" ]
+  [[ "$output" == *"--- 2 variable(s) du lanceur neutralisée(s) : LCARS_DECOR_ROOT PROV_FLEET_GROUP"$'\n'* ]]
+  refute_out '^VU: ' <<<"$output"
 }
 
 go7_shape() { # go7_shape <fichier> <fonction> — la forme d'un prédicat : fenêtre lue, drapeaux triés, motifs
@@ -214,7 +212,7 @@ go7_shape() { # go7_shape <fichier> <fonction> — la forme d'un prédicat : fen
   local hook="$BATS_TEST_DIRNAME/../../runtime/git-hooks/pre-commit"
   [ -f "$hook" ] || skip "pre-commit absent de cet arbre (contexte installeur seul)"
   local pair a b
-  for pair in go7_md_header:check_md_header go7_source_header:check_source_header; do
+  for pair in go7_md_header:check_md_header go7_code_header:check_code_header; do
     a="$(go7_shape "$PORTE_SRC" "${pair%%:*}")"
     b="$(go7_shape "$hook" "${pair##*:}")"
     [ -n "$a" ]
@@ -226,9 +224,9 @@ go7_shape() { # go7_shape <fichier> <fonction> — la forme d'un prédicat : fen
   [[ "$a" == *'**Date**'* ]]
   [[ "$a" == *'^\s+date:'* ]]
   [[ "$a" == *'<!--\s*Date\s*:'* ]]
-  a="$(go7_shape "$PORTE_SRC" go7_source_header)"
+  a="$(go7_shape "$PORTE_SRC" go7_code_header)"
   [[ "$a" == *'head -20'* ]]
-  [[ "$a" == *'SOURCE:|AUTHOR:|STARDATE:'* ]]
+  [[ "$a" == *'(SOURCE|AUTHOR|STARDATE|DATE|Date|REVISED):'* ]]
 }
 
 @test "shellcheck absent = échec nommé — la porte ne joue pas un plancher qu'elle ne peut pas mesurer" {
@@ -243,19 +241,87 @@ go7_shape() { # go7_shape <fichier> <fonction> — la forme d'un prédicat : fen
 @test "le plancher shellcheck refuse un avertissement dans un script du corpus" {
   stub_bats 0
   temoin un.bats unit '@test "un" { true; }'
-  printf '%s\n' '#!/usr/bin/env bash' '# SOURCE: deploy/tests/warn.sh' 'echo $(ls)' > "$DECOR/tests/warn.sh"
+  printf '%s\n' '#!/usr/bin/env bash' '# warn.sh — a warning for the floor' 'echo $(ls)' > "$DECOR/tests/warn.sh"
   run bash "$DECOR/gate.sh"
   [ "$status" -ne 0 ]
   [[ "$output" == *"shellcheck plancher"* ]]
   [[ "$output" == *"warn.sh"* ]]
 }
 
-@test "GO-7 refuse un script sans en-tête déclaratif, et le nomme" {
+@test "GO-7 refuse un script qui porte un en-tête de code, et le nomme" {
   stub_bats 0
   temoin un.bats unit '@test "un" { true; }'
-  printf '%s\n' '#!/usr/bin/env bash' 'echo ok' > "$DECOR/tests/nohead.sh"
+  printf '%s\n' '#!/usr/bin/env bash' '# SOURCE: deploy/tests/head.sh' '# STARDATE: 2026-10-23' 'echo ok' \
+    > "$DECOR/tests/head.sh"
   run bash "$DECOR/gate.sh"
   [ "$status" -ne 0 ]
   [[ "$output" == *"GO-7"* ]]
-  [[ "$output" == *"nohead.sh"* ]]
+  [[ "$output" == *"head.sh  ← en-tête de code"* ]]
+}
+
+@test "GO-7 laisse passer un script sans en-tête, et un témoin bats qui n'en porte pas" {
+  stub_bats 0
+  temoin un.bats unit '@test "un" { true; }'
+  printf '%s\n' '#!/usr/bin/env bash' '# nohead.sh — ce que le script fait, une fois' 'echo ok' \
+    > "$DECOR/tests/nohead.sh"
+  run bash "$DECOR/gate.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"GO-7"*"OK"* ]]
+}
+
+# l'entrée d'une portée de la CI (.gitea/ci/portees) : des témoins nommés, et rien que bats
+stub_shellcheck() { # une doublure qui écrit ce qu'on lui donne à lire — la porte garde sa sortie pour elle
+  SC_LOG="$BATS_TEST_TMPDIR/shellcheck.log"
+  : > "$SC_LOG"
+  printf '#!/usr/bin/env bash\necho "SHELLCHECK APPELE: $*" >> "%s"\n' "$SC_LOG" > "$BIN/shellcheck"
+  chmod 0755 "$BIN/shellcheck"
+}
+
+@test "sans --suites, rien ne change : bats reçoit tout le corpus, le plancher et GO-7 lisent tout l'arbre" {
+  stub_bats 0
+  stub_shellcheck
+  temoin b.bats unit '@test "b" { true; }'
+  temoin a.bats structure '@test "a" { true; }'
+  run bash "$DECOR/gate.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"BATS APPELE: $DECOR/tests/a.bats $DECOR/tests/b.bats"$'\n'* ]]
+  [ "$(cat "$SC_LOG")" = "SHELLCHECK APPELE: -x --source-path=SCRIPTDIR -S warning -f gcc $DECOR/gate.sh $DECOR/tests/a.bats $DECOR/tests/b.bats" ]
+  [[ "$output" == *"--- GO-7 : en-têtes (3 fichier(s)"* ]]
+  refute_out 'non joué' <<<"$output"
+}
+
+@test "--suites ne joue que les témoins nommés, par bats, sans le plancher shellcheck ni GO-7" {
+  stub_bats 0
+  stub_shellcheck
+  temoin a.bats unit '@test "a" { true; }'
+  temoin b.bats structure $'@test "b" { true; }\n@test "c" { true; }'
+  mkdir -p "$DECOR/tests/sous"
+  temoin sous/c.bats integration '@test "d" { true; }'
+  run bash "$DECOR/gate.sh" --suites tests/sous/c.bats tests/b.bats
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"BATS APPELE: $DECOR/tests/b.bats $DECOR/tests/sous/c.bats"$'\n'* ]]
+  [[ "$output" == *"--- bats : 2 fichier(s), 3 cas ---"* ]]
+  [[ "$output" == *"--- shellcheck plancher : non joué (--suites"* ]]
+  [[ "$output" == *"--- GO-7 : non joué (--suites"* ]]
+  [ ! -s "$SC_LOG" ]
+}
+
+@test "--suites refuse ce qui n'est pas un témoin de la porte, et un témoin nommé passe les mêmes refus" {
+  stub_bats 0
+  temoin a.bats unit '@test "a" { true; }'
+  local s
+  for s in tests/absent.bats a.bats ../tests/a.bats tests/../tests/a.bats gate.sh; do
+    run bash "$DECOR/gate.sh" --suites "$s"
+    [ "$status" -eq 1 ] || { echo "$s : $output"; return 1; }
+    [[ "$output" == *"n'est pas un témoin"* ]]
+    refute_out 'BATS APPELE' <<<"$output"
+  done
+  run bash "$DECOR/gate.sh" --suites
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--suites sans témoin"* ]]
+  printf '#!/usr/bin/env bats\n@test "b" { true; }\n' > "$DECOR/tests/nu.bats"
+  run bash "$DECOR/gate.sh" --suites tests/nu.bats
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"sans couche déclarée"* ]]
+  refute_out 'BATS APPELE' <<<"$output"
 }

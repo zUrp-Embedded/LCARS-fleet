@@ -4,9 +4,11 @@ defmodule Fleet.Spawner.Pod.Kick do
   `engage` bootstraps the agent; `wake` is a fallback for an undelivered brief. The brief itself
   stays in TaskQueue and is pulled through MCP, never injected as terminal input.
 
-  `Pod` owns timers, task probes, Monitor delivery/arming checks and the readiness gate.
+  `Pod` owns timers, task probes, hook delivery checks and the readiness gate.
   It waits for both MCP connection and live tmux before sending, because tmux buffers input
   during cold start. Waiting still consumes attempts. A pod without tmux skips the loop.
+  Besides a poll or a pull, the loop stops once the session has taken an input it typed
+  (`Fleet.Spawner.Pod.InputTaken`): typed again during the turn it started, it is only queued.
   Settings below are read from `:lcars_fleet` when called.
   """
 
@@ -21,7 +23,7 @@ defmodule Fleet.Spawner.Pod.Kick do
 
   @doc """
   First wake fallback delay in ms: `:spawner_wake_first_delay_ms`, default 15000.
-  Allow time for flag polling (1s), Monitor batching, turn start and get_work_item delivery;
+  Allow time for the harness file watch, the hook, turn start and get_work_item delivery;
   an early fallback can type a duplicate wake during normal delivery.
   """
   @spec wake_first_delay_ms() :: non_neg_integer()
@@ -35,7 +37,7 @@ defmodule Fleet.Spawner.Pod.Kick do
   @spec kick_retry_ms() :: non_neg_integer()
   def kick_retry_ms, do: Application.get_env(:lcars_fleet, :spawner_kick_retry_ms, 2_500)
 
-  @doc "Wake retry delay after the first poll: `:spawner_wake_retry_ms`, default 10000 ms, allowing Monitor delivery time."
+  @doc "Wake retry delay after the first poll: `:spawner_wake_retry_ms`, default 10000 ms, allowing hook delivery time."
   @spec wake_retry_ms() :: non_neg_integer()
   def wake_retry_ms, do: Application.get_env(:lcars_fleet, :spawner_wake_retry_ms, 10_000)
 
@@ -63,19 +65,27 @@ defmodule Fleet.Spawner.Pod.Kick do
 
   @doc """
   Sends `engage` before the first get_work_item poll, otherwise `wake`.
-  Global `:spawner_wake_send_keys` gates only wake fallback, allowing Monitor-only validation
+  Global `:spawner_wake_send_keys` gates only wake fallback, allowing hook-only validation
   without disabling worker bootstrap. Profile `invocation.wake_send_keys: false` gates both
   keywords: human terminals are armed by the human/bridge, and injected input creates stray turns.
   The different keywords distinguish startup from fallback in logs. Send failures are logged.
   """
   @spec kick_send(map(), boolean()) :: :ok
   def kick_send(state, polled) do
-    fallback_on? = Application.get_env(:lcars_fleet, :spawner_wake_send_keys, true)
-
-    case kick_keyword(polled, fallback_on?, profile_send_keys?(state)) do
+    case keyword(state, polled) do
       nil -> :ok
       key -> do_send_keys(state, key)
     end
+  end
+
+  @doc """
+  The keyword `kick_send/2` would type for this state, or nil when it types nothing. Pod marks
+  the session with it before the send (`Fleet.Spawner.Pod.InputTaken`).
+  """
+  @spec keyword(map(), boolean()) :: String.t() | nil
+  def keyword(state, polled) do
+    fallback_on? = Application.get_env(:lcars_fleet, :spawner_wake_send_keys, true)
+    kick_keyword(polled, fallback_on?, profile_send_keys?(state))
   end
 
   @doc """
@@ -86,10 +96,11 @@ defmodule Fleet.Spawner.Pod.Kick do
     do: Fleet.CapProfile.wake_send_keys?(Map.get(state, :cap_profile))
 
   @doc false
-  # Resume alone must not suppress engage: launch resets .seen, so the new Monitor needs arming.
-  # Otherwise a resumed worker can hold capacity indefinitely with a pending flag and no Monitor.
-  # Broker poll history also disappears on fleet restart; human terminals are protected by profile,
-  # not by resume status. Pod cancels bootstrap once the new Monitor is armed.
+  # Resume alone must not suppress engage: launch resets .seen, and the hook only watches the flag
+  # from SessionStart on — a token written before it is never delivered. Otherwise a resumed worker
+  # can hold capacity indefinitely with a pending flag nobody reads. Broker poll history also
+  # disappears on fleet restart; human terminals are protected by profile, not by resume status.
+  # Pod cancels bootstrap once a wake of this life has been delivered.
   @spec kick_keyword(boolean(), boolean(), boolean()) :: String.t() | nil
   def kick_keyword(polled, fallback_on?, profile_allows?) do
     cond do

@@ -147,19 +147,32 @@ defmodule Fleet.ProjectBootstrap.TrailerHookTest do
       # into one paragraph. The hook must supply the blank separator itself.
       ws = clone(tmp, "engineer")
 
-      assert commit_from_file(ws, "feat: x\nSome prose") =~ "LCARS-engineer"
+      assert commit_from_file(ws, "feat: x\nSome prose") ==
+               "LCARS-engineer <engineer@lcars.local>"
     end
 
     test "a message already ending with a newline yields it too", %{tmp_dir: tmp} do
       ws = clone(tmp, "engineer")
 
-      assert commit_from_file(ws, "feat: y\n") =~ "LCARS-engineer"
+      assert commit_from_file(ws, "feat: y\n") == "LCARS-engineer <engineer@lcars.local>"
     end
 
     test "a message with several paragraphs yields it too", %{tmp_dir: tmp} do
       ws = clone(tmp, "engineer")
 
-      assert commit_from_file(ws, "feat: z\n\ndu texte\n") =~ "LCARS-engineer"
+      assert commit_from_file(ws, "feat: z\n\ndu texte\n") ==
+               "LCARS-engineer <engineer@lcars.local>"
+    end
+
+    test "what the hook writes is what the delivery gate demands, to the character", %{
+      tmp_dir: tmp
+    } do
+      # The gate compares the whole value: a hook that drifts by a space refuses every delivery.
+      ws = clone(tmp, "engineer")
+      base = ws |> git!(["rev-parse", "HEAD"]) |> String.trim()
+      commit_message(ws, "feat: through the real hook")
+
+      assert :ok = Fleet.Workflow.DeliverableGate.check_coauthor_trailer(ws, base, "engineer")
     end
 
     test "INVERSE TWIN — git reads exactly ONE trailer, never a doubled block", %{tmp_dir: tmp} do

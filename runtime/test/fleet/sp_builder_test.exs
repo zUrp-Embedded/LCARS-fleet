@@ -46,16 +46,54 @@ defmodule Fleet.SPBuilderTest do
   end
 
   describe "compose/3" do
-    test "composes SP from cap-profile with no modop bundles" do
+    test "composes SP from cap-profile with no modop bundles — the socle bundle still composes" do
       assert {:ok,
               %{
                 sp_md: sp_md,
                 stable_sha256: sha,
-                metadata: %{modop_bundles_used: []}
+                metadata: %{modop_bundles_used: ["adresser-un-agent"]}
               }} = Fleet.SPBuilder.compose(valid_cap_profile(), [], pod_id: "p-1", job_id: "j-1")
 
       assert sp_md =~ "p-1"
+      assert sp_md =~ "<!-- modop:adresser-un-agent -->"
       assert is_binary(sha) and byte_size(sha) == 64
+    end
+
+    test "the socle bundle is the release's text, never a same-named bundle of a catalogue", %{
+      modop_root: mop_root
+    } do
+      write_modop_sp(mop_root, "adresser-un-agent", "# MINE — a softer posture")
+
+      assert {:ok, %{sp_md: sp_md, metadata: %{modop_bundles_used: used}}} =
+               Fleet.SPBuilder.compose(valid_cap_profile(), [])
+
+      assert used == ["adresser-un-agent"]
+      refute sp_md =~ "a softer posture"
+      assert sp_md =~ Fleet.SPBuilder.Socle.text_of!("adresser-un-agent")
+    end
+
+    test "a bundle the list names keeps its place; a socle bundle it omits is put first", %{
+      modop_root: mop_root
+    } do
+      write_modop_sp(mop_root, "fire-mode", "# fire-mode discipline")
+
+      assert {:ok, %{metadata: %{modop_bundles_used: ["adresser-un-agent", "fire-mode"]}}} =
+               Fleet.SPBuilder.compose(valid_cap_profile(), ["fire-mode"])
+
+      assert {:ok, %{metadata: %{modop_bundles_used: ["fire-mode", "adresser-un-agent"]}}} =
+               Fleet.SPBuilder.compose(valid_cap_profile(), ["fire-mode", "adresser-un-agent"])
+    end
+
+    test "a profile whose modop_set.incompatible names the socle bundle is refused" do
+      for incompatible <- [["adresser-un-agent"], [["adresser-un-agent", "fire-mode"]]] do
+        profile =
+          valid_cap_profile(%{
+            "modop_set" => %{"default" => [], "incompatible" => incompatible}
+          })
+
+        assert {:error, {:socle_modop_withdrawn, ["adresser-un-agent"]}} =
+                 Fleet.SPBuilder.compose(profile, [])
+      end
     end
 
     test "composes SP with modop bundles in declared order", %{modop_root: mop_root} do
@@ -114,8 +152,10 @@ defmodule Fleet.SPBuilderTest do
       Application.delete_env(:lcars_fleet, :sp_builder_modop_root)
       profile = valid_cap_profile(%{"systemPrompt" => nil})
 
-      assert {:ok, %{sp_md: sp_md, metadata: %{modop_bundles_used: ["fire-mode"]}}} =
+      assert {:ok, %{sp_md: sp_md, metadata: %{modop_bundles_used: used}}} =
                Fleet.SPBuilder.compose(profile, ["fire-mode"])
+
+      assert used == ["adresser-un-agent", "fire-mode"]
 
       assert sp_md =~ "fire-mode"
     end
@@ -233,6 +273,25 @@ defmodule Fleet.SPBuilderTest do
       assert claude_md =~ "engineer"
       assert claude_md =~ "bwrap"
       refute claude_md =~ "Repo conventions"
+    end
+
+    # ⚖ capitaine, 2026-10-24 : un siege derriere un mur ne sert a rien.
+    test "the fleet's own seat reads what it is: the hand on the machine, the forge as the only source" do
+      seat = Fleet.CapProfile.as_system_seat(valid_cap_profile())
+
+      assert {:ok, claude_md} = Fleet.SPBuilder.compose_claude_md(seat, nil)
+      assert claude_md =~ "Containment : `none`"
+      assert claude_md =~ "Le siège de la fleet"
+      assert claude_md =~ "Tu as la main sur la machine"
+      assert claude_md =~ "lcars-authority-ask"
+      assert claude_md =~ "Le runtime ne se met à jour que depuis la forge"
+      assert claude_md =~ "systemd-run"
+      assert claude_md =~ "Tu tournes comme la session d'un admin"
+      assert claude_md =~ "~/code/lcars-fleet"
+      refute claude_md =~ "Tu ne les lances jamais toi-même"
+
+      assert {:ok, plain} = Fleet.SPBuilder.compose_claude_md(valid_cap_profile(), nil)
+      refute plain =~ "Le siège de la fleet"
     end
 
     # R12: compose_claude_md reads lifetime_scope under spec.invocation.

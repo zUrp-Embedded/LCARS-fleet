@@ -1,5 +1,6 @@
 <!-- Date: 2026-08-10 — Gabarit de brief. Remis TEL QUEL a l'agent. Jetons {{...}} remplis par le runtime.
-     Celui-ci sert aux juges dont l'etape porte `judge_target: brief` — ils jugent une DEMANDE. -->
+     Celui-ci sert aux juges dont l'etape porte `judge_target: brief` — ils jugent une DEMANDE.
+     Le runtime y ajoute son contrat (enveloppe, effet de chaque decision) : ne le redites pas ici. -->
 # Relecture de la demande — décision
 
 ⚠ **Ton rôle est de JUGER, pas de produire.** Ne crée aucun fichier, ne commite rien, ne lance
@@ -27,33 +28,3 @@ Si oui : `continue`. Sinon : renvoi, escalade, ou abandon.
 ```
 {{gate_rules}}
 ```
-
-## La forme de ta réponse — JSON strict
-
-```
-{"decision": "<...>", "reason": "<motif structuré>", "details": {...}, "chain": [...]}
-```
-
-L'enveloppe est **validée** : un champ mal typé arrête l'étape, il n'est pas corrigé en silence.
-`decision` et `reason` sont obligatoires.
-
-- `details` — un objet **plat** de valeurs simples. Exemple :
-  `{"critere_manquant": "comment on sait que c'est fini", "taille": "3 ecrans"}`
-- `chain` — un tableau de **chaînes**, une étape de raisonnement par entrée. Un tableau d'objets est
-  refusé. Exemple : `["la demande nomme un resultat", "aucun critere d'acceptation", "→ renvoi"]`
-
-`decision` ∈ {{decisions}}
-
-- `continue` — la demande est exécutable telle quelle
-- `redirect` — renvoi à l'auteur de la demande (trop large, ambiguë, à découper)
-- `abandon` — le ticket n'est pas récupérable
-- `escalate_user` — la question dépasse le cadre : un humain décide
-- `halt_wait_input` — il manque une information, on s'arrête et on attend
-
-## Comment tu rends
-
-Appelle `mcp__fleet__submit_result` avec, comme résultat, l'objet JSON ci-dessus. Le champ
-`decision` est **obligatoire** et doit être l'une des valeurs listées — sans lui, le système remonte
-à un humain plutôt que de deviner.
-
-Exemple minimal : `{"decision": "continue", "reason": "..."}`

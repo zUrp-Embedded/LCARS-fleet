@@ -54,6 +54,18 @@ defmodule Fleet.Spawner.Pod.CompletedPayloadTest do
     end
   end
 
+  describe "build/2 — the dispatched ticket's title" do
+    test "a project pod carries the issue_title its dispatch gave it; a blank one is left out" do
+      proj = %{"repo_path" => "https://forge/x.git", "base_sha" => "sha-base"}
+
+      payload = CompletedPayload.build(data(project: proj, issue_title: "Pied de page"), %{})
+      assert payload["issue_title"] == "Pied de page"
+
+      payload = CompletedPayload.build(data(project: proj, issue_title: ""), %{})
+      refute Map.has_key?(payload, "issue_title")
+    end
+  end
+
   describe "build/2 — project pod (repo_path present)" do
     test "project with repo_path → workspace + base_sha + gate_base_sha + role, without repo/workflow_map" do
       proj = %{"repo_path" => "https://forge/x.git", "base_sha" => "sha-base"}
@@ -62,7 +74,7 @@ defmodule Fleet.Spawner.Pod.CompletedPayloadTest do
       assert payload["pod_id"] == "pod-abc"
       assert payload["issue_id"] == "issue-42"
       assert payload["result"] == %{"summary" => "ok"}
-      assert payload["workspace"] == "/home/human/pods/pod_pod-abc/workspace"
+      assert payload["workspace"] == "/home/human/pods/.workspaces/pod_pod-abc/tree"
       assert payload["base_sha"] == "sha-base"
       assert payload["role"] == "engineer"
 

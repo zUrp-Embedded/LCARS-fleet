@@ -1,8 +1,8 @@
 defmodule Fleet.Pilot.ConflictProbe do
   @moduledoc """
-  Tier-0 diagnosis using fetched refs, raw blobs and temporary merge files.
-  Blob/merge/parser failures become conservative residual reports; fetch and diff
-  errors propagate. Temporary-file operations can raise. This is a same-path probe,
+  Tier-0 diagnosis using refs read from the forge into an engine quarantine, raw blobs and
+  temporary merge files. Blob/merge/parser failures become conservative residual reports; fetch
+  and diff errors propagate. Temporary-file operations can raise. This is a same-path probe,
   not a complete prediction of Git's repository-level merge result.
   """
 
@@ -15,6 +15,7 @@ defmodule Fleet.Pilot.ConflictProbe do
   alias Fleet.Conflict
   alias Fleet.Conflict.Report
   alias Fleet.Credentials.Shell
+  alias Fleet.PodRepo.Fetch
   alias Fleet.Project.GitOps
 
   @type totals :: %{
@@ -57,37 +58,52 @@ defmodule Fleet.Pilot.ConflictProbe do
   end
 
   @doc """
-  Fetches the base and `feature_ref`, then diagnoses their merge. Requires `:dir`
-  and `:base_branch` for the PR's face; `:auth` defaults to true. `repo` is unused.
-  The clone check requires a `.git` directory. Fetches are separate snapshots;
-  the sanitized probe ref is shared by concurrent calls for the same ref.
+  Reads the PR's base branch and `feature_ref` from the forge repository of `repo` into an
+  engine quarantine, then diagnoses their merge there: no face is touched (the workshop face is
+  a pod's repository, the code face the human's working tree). Requires `:base_branch` (a branch
+  name). Options: `:auth` (default true), `:base_url` (as for `Fleet.Project.Onboard.repo_url/2`),
+  `:scratch_root`.
   """
   @spec probe(String.t(), String.t(), keyword()) :: {:ok, diagnosis()} | {:error, term()}
-  def probe(_repo, feature_ref, opts) do
+  def probe(repo, feature_ref, opts) do
     base_branch = Keyword.fetch!(opts, :base_branch)
-    dir = Keyword.fetch!(opts, :dir)
-    auth = Keyword.get(opts, :auth, true)
-    probe_ref = "refs/lcars/conflict-probe/" <> sanitize(feature_ref)
 
-    if File.dir?(Path.join(dir, ".git")) do
-      # Fetch origin separately: an explicit feature refspec replaces the default refspec
-      # and would leave origin/<base> stale.
-      result =
-        with :ok <- GitOps.run(["-C", dir, "fetch", "origin"], auth: auth),
-             :ok <-
-               GitOps.run(["-C", dir, "fetch", "origin", "+#{feature_ref}:#{probe_ref}"],
-                 auth: auth
-               ),
-             {:ok, base} <- GitOps.read(["-C", dir, "merge-base", base_branch, probe_ref]) do
-          diagnose_refs(dir, base, base_branch, probe_ref)
-        end
-
-      # Cleanup is attempted after returned results, but exceptions bypass it.
-      _ = GitOps.run(["-C", dir, "update-ref", "-d", probe_ref], auth: false)
-      result
-    else
-      {:error, :no_local_clone}
+    with {:ok, url} <- Fleet.Project.Onboard.repo_url(repo, Keyword.take(opts, [:base_url])) do
+      opts
+      |> Fetch.scratch_root()
+      |> Fetch.with_quarantine(&probe_in(&1, url, base_branch, feature_ref, opts))
     end
+  end
+
+  defp probe_in(q, url, base_branch, feature_ref, opts) do
+    base_ref = "refs/forge/" <> base_branch
+    feature = "refs/forge/" <> feature_ref
+
+    with :ok <- forge_branches(q, url, [base_branch, feature_ref], opts),
+         {:ok, base} <- GitOps.read(["-C", q, "merge-base", base_ref, feature]) do
+      diagnose_refs(q, base, base_ref, feature)
+    end
+  end
+
+  @doc false
+  # The branches the probe and the apply read, each into the quarantine as `refs/forge/<branch>`,
+  # under a bounded read each: a hung forge falls through to the producer's rework, it does not
+  # hold the review for the forge's default budget. Objects are checked on reception (fsck): a
+  # branch whose history carries a malformed object leaves tier 0 unavailable for it.
+  @forge_read_ms 120_000
+
+  @spec forge_branches(Path.t(), String.t(), [String.t()], keyword()) :: :ok | {:error, term()}
+  def forge_branches(q, url, branches, opts) do
+    Enum.reduce_while(branches, :ok, fn branch, :ok ->
+      case Fetch.fetch_forge(q, url,
+             branch: branch,
+             auth: Keyword.get(opts, :auth, true),
+             timeout_ms: @forge_read_ms
+           ) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:forge, branch, reason}}}
+      end
+    end)
   end
 
   @doc """
@@ -134,7 +150,7 @@ defmodule Fleet.Pilot.ConflictProbe do
 
   # Untrimmed blob read (preserve trailing newline) -- `GitOps.read` would trim it.
   defp show(dir, ref, path) do
-    case Shell.git(["-C", dir, "show", "#{ref}:#{path}"], env: []) do
+    case Shell.git(Shell.git_safe_config_args() ++ ["-C", dir, "show", "#{ref}:#{path}"], env: []) do
       {:ok, {out, 0}} -> {:ok, out}
       _ -> :missing
     end
@@ -193,6 +209,4 @@ defmodule Fleet.Pilot.ConflictProbe do
   # totals record one non-writable conflict, without inventing a hunk or a cause.
   defp residual_report,
     do: %Report{merged: nil, hunks: [], stats: %{trivial: 0, complex: 1, total: 1}}
-
-  defp sanitize(ref), do: String.replace(ref, ~r/[^A-Za-z0-9._-]/, "_")
 end

@@ -1,0 +1,133 @@
+---
+import Site from '../../layouts/Site.astro';
+import SectionHead from '../../components/SectionHead.astro';
+const sections = [{ id: 'brief', label: 'Writing a brief' }, { id: 'jugement', label: 'The judgement, and after' }, { id: 'sas', label: 'When it calls you' }, { id: 'voir', label: 'Watching it run' }];
+---
+<Site title="LCARS — Working with it" current="/en/working-with/" sections={sections}>
+
+    <header class="head">
+      <div class="elbow" aria-hidden="true"></div>
+      <div>
+        <div class="caps" aria-hidden="true"><i></i><i></i><i></i></div>
+        <p class="eyebrow">Using it</p>
+        <h1>Your work comes down<br>to <em>two moves</em>.</h1>
+        <p class="lede">Writing what you want, and answering when you are called. The rest of the
+        time, there is nothing to watch for it to move forward — and above all, nothing to watch
+        for it to stay honest. This page says how to do both well, and how to read what happens in
+        between.</p>
+        <p class="sig">a brief is the only thing the fleet cannot produce in your place · it is
+        also <b>the only thing that decides the quality of the rest</b></p>
+      </div>
+    </header>
+
+    <section id="brief">
+      <SectionHead id="brief" title="Writing a brief" cap="the move with the most leverage" />
+      <p class="intro">A brief is not a specification. It is a short contract that says what is
+      wanted, how far, and how we will know it is done. You do not have to write it yourself: you
+      dictate it, the architect writes it. But what you tell it decides everything that follows.</p>
+      <div class="two">
+        <div class="tile g"><b>Give the stopping criterion</b>
+          <span>“It is done when…”. Without it, an agent stops at random — too early, or well after
+          redoing half the project because it seemed related.</span></div>
+        <div class="tile g"><b>Give the scope</b>
+          <span>What is touched, and above all what is not. It is the sentence that spares you
+          discovering a rewrite nobody had asked for.</span></div>
+        <div class="tile s"><b>Do not decide in its place</b>
+          <span>Saying “do it with such-and-such library” without saying why deprives you of the
+          one thing an agent does well: exploring. State the constraint, not the solution.</span></div>
+        <div class="tile s"><b>Do not stack two missions</b>
+          <span>One ticket, one deliverable. Two intentions in one brief make a PR no judge can
+          decide — and it will come back to you whole.</span></div>
+      </div>
+      <p class="note">A brief the scoper sends back costs you only a few minutes. The same brief
+      accepted out of complacency costs you a whole PR to read and throw away.</p>
+    </section>
+
+    <section id="jugement">
+      <SectionHead id="jugement" title="The judgement, and after" cap="what you read on the PR" />
+      <p class="intro">The verdicts are not in a separate report: they are your forge's reviews,
+      written by distinct agents under their own identity. You read them as you would read a
+      colleague's, with the same interface and the same conventions.</p>
+      <div class="ladder">
+        <div class="step"><div class="k" style="background:var(--green)"><b>All agree</b><i>it passes</i></div>
+          <div class="t"><b>The seal falls and the PR is merged</b>
+            <span>The jury is unanimous, not a majority: an average is not enough. If everyone
+            approves, provenance is checked and the merge happens.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--salmon)"><b>A single no</b><i>it goes back</i></div>
+          <div class="t"><b>The producer fixes it, on the same branch</b>
+            <span>Nothing is thrown away. It receives the verdict, picks its work up again, pushes
+            again — and the jury votes again on the new state. The earlier opinions stay in the
+            history, dated and signed, but they no longer bear on the present code.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--mauve)"><b>Too many rounds</b><i>you are called</i></div>
+          <div class="t"><b>The loop is bounded by the project's policy</b>
+            <span>Beyond it, it does not go round forever: the ticket stops and comes up to you. A
+            fleet that keeps at it costs more than a fleet that asks.</span></div></div>
+      </div>
+      <p class="note">You can of course step into the PR as you would any other — comment, request
+      changes. You are one more reviewer, not a special case.</p>
+    </section>
+
+    <section id="sas">
+      <SectionHead id="sas" title="When it calls you" cap="escalation, and what it is worth" />
+      <p class="intro">Three situations bring a ticket up to you: a brief that cannot be executed,
+      a judgement that does not decide, a number of rework rounds exceeded. In all three cases the
+      ticket <b>stops</b> — it does not start again on its own — and it carries the reason.</p>
+      <div class="two">
+        <div class="tile m"><b>It is visible</b>
+          <span>The ticket is marked and no longer moves. You do not have to watch a stream of
+          events to find out you are being waited on.</span></div>
+        <div class="tile m"><b>It is targeted</b>
+          <span>You know which agent, which step, and on what argument. Not “it failed”: the exact
+          place and the written reason.</span></div>
+        <div class="tile m"><b>It is bounded</b>
+          <span>A blocked ticket does not contaminate the others. The rest of the fleet carries on
+          — the stop is local to the mission at fault.</span></div>
+      </div>
+      <p class="note">Nothing goes to a third-party forge without a move from you. Publishing the
+      project on GitHub or GitLab requires a link you make yourself, at your terminal; each
+      publication is then a commit, under your public identity, after the secrets guard.
+      Contributing to someone else's repository — a change, a comment, a series of commits, a fork
+      — goes through an airlock: a PR on your forge, which you read. Nothing reaches the third
+      party before your yes.</p>
+      <blockquote style="margin-top:18px">
+        <p class="q">“A fleet that never disturbs you has learned to manage without you.”</p>
+        <p class="a">It is not a compliment. A system of agents that brings nothing up has
+        necessarily filled the gaps on its own, and you will find out which ones later, in the
+        code. LCARS's escalations are an accepted cost: they are the proof that the system would
+        rather stop than invent.</p>
+      </blockquote>
+    </section>
+
+    <section id="voir">
+      <SectionHead id="voir" title="Watching it run" cap="and the vocabulary for what we do not know" />
+      <p class="intro">You can follow everything from your forge — it is the default mode, and it
+      is enough. To look under the hood, web consoles give the state of the agents and access to
+      their terminal. But the essential is not the display: it is what the system allows itself to
+      say when it does not know.</p>
+      <div class="ladder">
+        <div class="step"><div class="k" style="background:var(--green)"><b>compliant</b></div>
+          <div class="t"><b>Measurement taken, result good</b>
+            <span>The only state that allows moving on without reservation.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--faint)"><b>off</b></div>
+          <div class="t"><b>Nothing declared to reach</b>
+            <span>A legitimate absence — you have not configured that piece. It is not a failure,
+            and it must not be painted red.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--yellow)"><b>degraded</b></div>
+          <div class="t"><b>Measurement taken, result bad</b>
+            <span>An observed, nameable fact. It is the most actionable state of the set.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--salmon)"><b>blind</b></div>
+          <div class="t"><b>The instrument is broken</b>
+            <span>No finding on the target. It is not the system that is unwell: it is a hole in
+            what we see, and it invalidates any reasoning built on that silence.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--mauve)"><b>ambiguous</b></div>
+          <div class="t"><b>The measurement happened and does not decide</b>
+            <span>A declared ambiguity is an honest result. It does not fail, it says so.</span></div></div>
+      </div>
+      <blockquote style="margin-top:18px">
+        <p class="q">“Blind is not degraded.”</p>
+        <p class="a">Confusing the two produces two opposite lies. Painting a normal absence red
+        teaches you to ignore red; painting green what could not be looked at teaches you to trust
+        the void. That is why these five words exist separately.</p>
+      </blockquote>
+    </section>
+</Site>

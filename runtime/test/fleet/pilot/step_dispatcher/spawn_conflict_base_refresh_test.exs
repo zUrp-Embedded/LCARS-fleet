@@ -68,7 +68,9 @@ defmodule Fleet.Pilot.StepDispatcher.SpawnConflictBaseRefreshTest do
     tmp_dir: dir
   } do
     origin = Path.join(dir, "origin")
-    ws = Path.join(dir, "ws")
+    # A workspace is the `tree` of its engine home (Fleet.Layout.pod_workspace_path/1).
+    ws = Path.join([dir, "home", "tree"])
+    File.mkdir_p!(Path.dirname(ws))
     g = fn d, args -> {_, 0} = System.cmd("git", ["-C", d | args], stderr_to_stdout: true) end
 
     File.mkdir_p!(origin)
@@ -89,9 +91,12 @@ defmodule Fleet.Pilot.StepDispatcher.SpawnConflictBaseRefreshTest do
     g.(origin, ["commit", "-qm", "v2"])
     {tip, 0} = System.cmd("git", ["-C", origin, "rev-parse", "HEAD"], [])
 
+    # The base comes from the engine's copy of the project's repository, never from the pod's
+    # own origin: the refresh names that repository.
     assert {:ok, :refreshed} =
              Fleet.ProjectBootstrap.Phase.Clone.refresh_work_base(ws, %{
-               "pr_base_branch" => "main"
+               "pr_base_branch" => "main",
+               "repo_path" => origin
              })
 
     {now, 0} = System.cmd("git", ["-C", ws, "rev-parse", "refs/lcars/base"], [])

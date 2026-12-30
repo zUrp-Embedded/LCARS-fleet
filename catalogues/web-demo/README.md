@@ -1,6 +1,7 @@
 # web-demo — le catalogue métier de démonstration
 
 **Date** : 2026-08-16
+**Dernière révision** : 2026-11-19
 **Statut** : actif — livré avec l'image, déposé sur la forge, **jamais installé par défaut**
 **Référencé par** : `GUIDE.md` (même dossier), `catalogues/README.md`
 
@@ -20,9 +21,9 @@ le geste que ce catalogue existe pour enseigner.
 ## Ce qu'il est
 
 Un catalogue **complet et simple** : quatre rôles (`dev`, `writer`, `code-reviewer`,
-`spec-reviewer`), trois cartes de pipeline, un modèle de projet, une politique d'escalade, et les
-avatars des quatre rôles. Il passe les mêmes contrôles que le catalogue de référence — c'est un
-autre métier, pas un exemple réduit.
+`spec-reviewer`), trois cartes de pipeline, un modèle de projet, et les avatars des quatre rôles.
+Il passe les mêmes contrôles que le catalogue de référence — c'est un autre métier, pas un exemple
+réduit.
 
 Il s'appelle `web-demo` et non `web` pour une raison précise : `web` est le nom qu'un vrai
 catalogue métier voudra prendre, et un dépôt de démonstration reposé à chaque apply entrerait en

@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-# SOURCE: runtime/services/privileged-executor.py
-# AUTHOR: bob
-# STARDATE: 2026-08-25
-# STATUS: PROTO-V2 — l'UNIQUE process root de cette machine, et il ne detient RIEN
+# PROTO-V2 — l'UNIQUE process root de cette machine, et il ne detient RIEN
 #
 # PAS DE `%fleet ALL=(root) NOPASSWD:` : un chemin `groupe -> root` direct, sur un groupe que
 # `human-converger` remplit depuis la forge toutes les trente secondes, donne au droit d'executer du
@@ -28,6 +25,7 @@
 import json
 import os
 import pwd
+import re
 import socket
 import struct
 import subprocess
@@ -40,19 +38,24 @@ import urllib.request
 # rails, et c'est ce qui rend l'import valide sans installation.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lcars_socket  # noqa: E402 -- apres le sys.path, c'est la condition de l'import
+import lcars_facts  # noqa: E402 -- meme raison : le lecteur des faits est pose a cote
 
 SOCKET_PATH = os.environ.get(
     "LCARS_TOOLCHAIN_SOCKET", "/run/lcars/privileged/toolchain.sock"
 )
 # ⚠ CETTE ACL BORNE QUI PEUT FRAPPER, ELLE N'AUTORISE RIEN : un membre du groupe ne gagne pas a
 # frapper ce qu'il n'obtiendrait en attendant le tick suivant du reconciliateur.
-SOCKET_GROUP = os.environ.get("LCARS_FLEET_GROUP", "fleet")
+SOCKET_GROUP = lcars_facts.get("LCARS_FLEET_GROUP")
 SOCKET_MODE = 0o660
 
 CONVERGE_BIN = os.environ.get(
     "LCARS_TOOLCHAIN_CONVERGE_BIN", "/usr/local/bin/lcars-toolchain-converge"
 )
-OPS_REPO = os.environ.get("LCARS_OPS_REPO", "fleet/lcars")
+# Le depot du systeme vit dans l'org systeme : une DERIVATION du fait, la meme des deux cotes du
+# rail — une org que l'installeur a renommee emmene son depot, sans qu'on la reecrive ici.
+OPS_REPO = os.environ.get(
+    "LCARS_OPS_REPO", "%s/_ops" % lcars_facts.get("LCARS_FORGE_ORG")
+)
 # ⚠ Nom GELE, autorite `Fleet.Toolchain.branch/0`, recopie tenue par le contrat
 # `toolchain.branch_single_source` : reglable ici seulement, il ferait converger le conteneur sur une
 # branche pendant que les demandes atterrissent dans une autre.
@@ -111,13 +114,100 @@ def head_of_branch():
     return sha
 
 
+# ─── CE QU'UNE CONVERGENCE REFUSEE LAISSE AU JOURNAL ─────────────────────────────────────────────
+#
+# ⚠ PAS « LA DERNIERE LIGNE ». Le convergeur ecrit ses hotes d'egress sur stdout APRES la boucle,
+# meme en rc 3 : la derniere ligne d'une passe en echec est presque toujours un succes, et la cause
+# (l'`error:` d'un installeur, le `A ECHOUE` du convergeur) part sur stderr, plus haut. Garder la
+# derniere ligne de stdout a oblige a rejouer le convergeur en root pour lire pourquoi (24/11).
+#
+# Ce qui est retenu, par flux : les lignes qui disent un echec (FAILURE_LINE), et les dernieres
+# lignes du flux, dans leur ordre. ⚠ BORNE, ET C'EST LE BUT : un installeur qui compile (cargo)
+# ecrit des Mo ; le journal recoit au plus EXCERPT_STDERR_LINES + EXCERPT_STDOUT_LINES lignes de
+# EXCERPT_LINE_MAX caracteres par convergence, les plus recentes quand il y en a plus.
+EXCERPT_STDERR_LINES = 30
+EXCERPT_STDOUT_LINES = 10
+EXCERPT_TAIL = 5
+EXCERPT_LINE_MAX = 400
+FAILURE_LINE = re.compile(r"error|erreur|fatal|panic|failed|ECHOU|REFUSE", re.IGNORECASE)
+
+# ⚠ UN JETON PEUT ARRIVER DANS LA SORTIE, ET IL NE PASSE PAS AU JOURNAL. Ce service n'OUVRE aucun
+# secret, mais l'unite peut lui poser `FORGE_TOKEN`, et `subprocess.run` sans `env=` le transmet au
+# convergeur et aux installeurs qu'il lance : un installeur bavard peut l'imprimer, dans une URL ou
+# tel quel. Avant d'etre tronquee puis journalisee, chaque ligne retenue perd donc la valeur exacte
+# de `FORGE_TOKEN`, l'identite d'une URL (`scheme://user:secret@`), la valeur des parametres qui
+# portent un secret (`token=`, `password=`, ...) et celle d'un en-tete `Authorization:`.
+# Masquer AVANT de tronquer : une coupe au milieu d'un jeton laisserait sa moitie que le motif ne
+# reconnait plus.
+#
+# ⚠ LES MOTIFS NE VOIENT QU'UNE FENETRE, ET LEURS QUANTIFICATEURS SONT BORNES. Une ligne de 3 Mo sans
+# `://` faisait d'un schema en `*` un balayage quadratique : l'executeur ne repondait plus (plus de
+# deux minutes mesurees avant interruption). La valeur exacte de `FORGE_TOKEN` est retiree de la
+# ligne ENTIERE (un `replace`, lineaire) ; les motifs ne lisent que les REDACT_WINDOW premiers
+# caracteres, dont le journal ne garde que EXCERPT_LINE_MAX — un secret qui commence dans la
+# partie gardee y est reconnu tant qu'il fait moins de REDACT_WINDOW - EXCERPT_LINE_MAX caracteres.
+REDACT_WINDOW = EXCERPT_LINE_MAX + 1024
+_REDACTIONS = (
+    (re.compile(r"\b([a-z][a-z0-9+.-]{0,31}://)[^/\s@]{1,1024}@", re.IGNORECASE), r"\1***@"),
+    (re.compile(r"\b((?:access_|private_|auth_)?token|password|passwd|secret|api[_-]?key|"
+                r"signature|sig)=[^&\s\"']+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(authorization:\s*(?:(?:token|bearer|basic)\s+)?)\S+", re.IGNORECASE), r"\1***"),
+)
+
+
+def redact(line):
+    """
+    The first REDACT_WINDOW characters of a line of converger output, every secret this module
+    can name masked.
+    """
+    if FORGE_TOKEN:
+        line = line.replace(FORGE_TOKEN, "***")
+    cut = len(line) > REDACT_WINDOW
+    line = line[:REDACT_WINDOW]
+    for pattern, repl in _REDACTIONS:
+        line = pattern.sub(repl, line)
+    return line, cut
+
+
+def _pick(text, cap):
+    """The failure lines and the last EXCERPT_TAIL lines of one stream, in order, at most `cap`."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    tail_from = len(lines) - EXCERPT_TAIL
+    picked = [ln for i, ln in enumerate(lines) if i >= tail_from or FAILURE_LINE.search(ln)]
+    return picked[-cap:], len(lines)
+
+
+def failure_excerpt(stdout, stderr):
+    """
+    What a refused convergence leaves in the journal: (lines, kept, total).
+
+    Each line is tagged with its stream, redacted, then cut to EXCERPT_LINE_MAX characters.
+    """
+    err, n_err = _pick(stderr, EXCERPT_STDERR_LINES)
+    out, n_out = _pick(stdout, EXCERPT_STDOUT_LINES)
+    lines = []
+    for stream, picked in (("stderr", err), ("stdout", out)):
+        for ln in picked:
+            ln, cut = redact(ln.rstrip())
+            if cut or len(ln) > EXCERPT_LINE_MAX:
+                ln = ln[:EXCERPT_LINE_MAX] + " [... ligne tronquee]"
+            lines.append(f"{stream}| {ln}")
+    return lines, len(lines), n_err + n_out
+
+
 def serve_converge(conn):
     """
     Un geste, aucun argument.
 
         -> (la connexion suffit ; rien n'est lu sur le fil)
         <- "OK:<sha applique>"
-        <- "FAIL:<cause>"
+        <- "FAIL:<cause>"                    (refus du service : no_forge, forge_unreachable, busy,
+                                              converger_absent)
+        <- "FAIL:converger_failed:<code>"   (code de sortie du convergeur ; 2 = manifeste refuse,
+                                              que le reconciliateur gele jusqu'au merge suivant)
+
+    ⚠ LA FORME DE LA LIGNE EST UN CONTRAT : `Fleet.Admiral.ToolchainReconciler` lit le code apres
+    `converger_failed:`, et son temoin rejoue la ligne ecrite ici.
 
     ⚠ RIEN N'EST LU SUR LE FIL, ET C'EST DELIBERE. La socket dit le verbe, la forge dit le contenu.
     Un `readline` ici rouvrirait la seule surface par laquelle un appelant pourrait influer sur ce
@@ -158,6 +248,10 @@ def serve_converge(conn):
             [CONVERGE_BIN, sha],
             capture_output=True,
             text=True,
+            # ⚠ LA SORTIE N'EST PAS GARANTIE UTF-8 : un installeur, un `sh` qui lit un binaire. En
+            # strict, le decodage levait et la requete partait sans verdict — le reconciliateur
+            # redemandait au tick suivant, a l'infini (beta : 718 convergences par jour).
+            errors="replace",
             timeout=None,
             check=False,
         )
@@ -168,9 +262,11 @@ def serve_converge(conn):
         _gesture_lock.release()
 
     if proc.returncode != 0:
-        tail = (proc.stdout or proc.stderr or "").strip().splitlines()
-        tail = tail[-1] if tail else "(aucune sortie)"
-        log(f"convergence REFUSEE pour {login} (code {proc.returncode}) : {tail}")
+        excerpt, kept, total = failure_excerpt(proc.stdout, proc.stderr)
+        log(f"convergence REFUSEE pour {login} (code {proc.returncode}) — "
+            f"{kept} ligne(s) de sortie retenue(s) sur {total} :")
+        for line in excerpt or ["(aucune sortie)"]:
+            log(f"  {line}")
         return done(f"FAIL:converger_failed:{proc.returncode}")
 
     log(f"convergence appliquee pour {login} — {sha}")

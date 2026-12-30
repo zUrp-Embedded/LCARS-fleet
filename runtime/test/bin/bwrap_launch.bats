@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/bin/bwrap_launch.bats
-# AUTHOR: engineer
-# STARDATE: 2026-06-01
-# STATUS: bats tests for bin/bwrap_launch.sh (ADR-G sanctuary)
+# bats tests for bin/bwrap_launch.sh (ADR-G sanctuary)
 #
 # The model is ASYNC and detached (bwrap → tmux new-session -d → command; bwrap returns 0, the exit
 # code is not propagated). So we stub bwrap (echoing its invocation) and assert the ASSEMBLY of the
@@ -23,7 +20,9 @@ setup() {
   # the file MUST exist host-side or the launcher fails at the boundary. Empty fixture — the bwrap stub
   # does not read it, we only test the assembly.
   : > "$CLAUDE_DIR/.credentials.json"
-  export LCARS_GIT_MIRROR="$TMP_BASE/git-mirror"; mkdir -p "$LCARS_GIT_MIRROR"
+  # The login dedicated to the pods: this is the file the launcher binds, never the one above.
+  export LCARS_PODS_LOGIN_DIR="$TMP_BASE/claude-pods"; mkdir -p "$LCARS_PODS_LOGIN_DIR"
+  : > "$LCARS_PODS_LOGIN_DIR/.credentials.json"
   export LCARS_TMUX_SOCK_BASE="$TMP_BASE/sock"; mkdir -p "$LCARS_TMUX_SOCK_BASE"
 
   # Per-pod MCP socket: central provisions it BEFORE the launch (the dir MUST pre-exist — bwrap MOUNTS
@@ -93,7 +92,7 @@ teardown() { rm -rf "$TMP_BASE"; }
 # 6-069 — LE TRAP EMPORTAIT $POD_DIR SUR N'IMPORTE QUEL ECHEC DE SETUP, et toutes ces
 # verifications-la sont posees APRES lui. A cet instant le repertoire a deja ete entierement projete
 # par la fleet : clone AVEC son historique git, CLAUDE.md, prompt systeme, brief, settings.json,
-# watch.sh, hook de trailer. Un socat manquant faisait recloner le depot au prochain essai.
+# wake_hook.sh, hook de trailer. Un socat manquant faisait recloner le depot au prochain essai.
 #
 # Le script declare lui-meme `pod_dir … (caller responsibility)` quatre lignes plus bas, et le
 # proprietaire a son propre teardown garde, exerce sur un pod TERMINAL. « On n'a pas pu demarrer »
@@ -127,10 +126,6 @@ teardown() { rm -rf "$TMP_BASE"; }
 
   # 4. claudeDir absent
   ( export CLAUDE_DIR="/nonexistent/claudedir"; run_setup_failure )
-  [[ -f "$temoin" ]]
-
-  # 5. miroir git demande mais absent
-  ( export LCARS_GIT_MIRROR="/nonexistent/mirror"; run_setup_failure )
   [[ -f "$temoin" ]]
 
   # Le contenu est intact, pas seulement le chemin.
@@ -168,19 +163,19 @@ teardown() { rm -rf "$TMP_BASE"; }
   export CLAUDE_DIR="/nonexistent/claudedir"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$status" -eq 1 ]]; [[ "$output" == *"claudeDir"* ]]
 }
-@test "DR-023: git mirror DORMANT (LCARS_GIT_MIRROR unset) → INERT: no exit 1, no mirror bind" {
-  # DR-023: a disabled feature is not a precondition any more. The old default pointed at the
-  # /var/lib/lcars/git-mirror fossil, which killed the first spawn on a fresh home install.
-  unset LCARS_GIT_MIRROR
+@test "DR-023 retired: LCARS_GIT_MIRROR is read no more — set, it binds nothing and stops nothing" {
+  # The pod's repository is made by the engine (Fleet.PodRepo.Workspace): no host directory of Git
+  # objects is mounted into a pod any more.
+  mkdir -p "$TMP_BASE/git-mirror"
+  export LCARS_GIT_MIRROR="$TMP_BASE/git-mirror"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
-  [[ "$status" -eq 0 ]]                    # dormant is not fatal
-  [[ "$output" == *"BWRAP_ARGS:"* ]]       # the launch reaches the bwrap exec
-  [[ "$output" != *"ERR: git mirror"* ]]   # no mirror error
-  [[ "$output" != *"git-mirror"* ]]        # NO mirror bind projected into the sandbox
-}
-@test "DR-023: git mirror SET but missing (LCARS_GIT_MIRROR=<nonexistent dir>) → fatal (an explicit ask cannot be met)" {
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"BWRAP_ARGS:"* ]]
+  [[ "$output" != *"git-mirror"* ]]
+
   export LCARS_GIT_MIRROR="/nonexistent/mirror"
-  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$status" -eq 1 ]]; [[ "$output" == *"git mirror"* ]]
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
 }
 @test "mandat: issues/ est monte RO par-dessus le pod_dir (le mandat est immuable, le SP dit vrai)" {
   # Le mandat (issues/mandate.md) est adresse par contenu : le pod le lit, ne l'ecrit jamais. Le SP
@@ -199,6 +194,43 @@ teardown() { rm -rf "$TMP_BASE"; }
   [[ "$status" -eq 0 ]]
   [[ "$output" == *"BWRAP_ARGS:"* ]]
   [[ "$output" != *"--ro-bind $POD_DIR/issues"* ]]
+}
+
+@test "hook de role: le repertoire du moteur est monte RO et sa config devient la globale du pod" {
+  export LCARS_POD_HOOKS_DIR="$TMP_BASE/engine-hooks/pod-1"; mkdir -p "$LCARS_POD_HOOKS_DIR"
+  : > "$LCARS_POD_HOOKS_DIR/global.gitconfig"
+  run "$SCRIPT" architect pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--ro-bind $LCARS_POD_HOOKS_DIR /lcars/hooks"* ]]
+  # la DERNIERE occurrence est celle du hook (bwrap la garde), apres /dev/null
+  local tail="${output##*--setenv GIT_CONFIG_GLOBAL}"
+  [[ "$tail" == " /lcars/hooks/global.gitconfig "* ]]
+  # jamais en ecriture : le pod ne reecrit pas le hook de son role
+  [[ "$output" != *"--bind $LCARS_POD_HOOKS_DIR"* ]]
+  # jamais par la config de commande : elle vaudrait pour TOUS les depots du pod
+  [[ "$output" != *"GIT_CONFIG_COUNT"* ]]
+}
+
+@test "hook de role: sans LCARS_POD_HOOKS_DIR, ni montage ni config (la ligne d'hier)" {
+  unset LCARS_POD_HOOKS_DIR
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--setenv GIT_CONFIG_GLOBAL /dev/null"* ]]
+  [[ "$output" != *"/lcars/hooks"* ]]
+}
+
+@test "hook de role: un repertoire absent, un lien, ou sans sa config, est dit et laisse de cote — le pod part" {
+  mkdir -p "$TMP_BASE/ailleurs" "$TMP_BASE/sans-config"
+  : > "$TMP_BASE/ailleurs/global.gitconfig"
+  ln -s "$TMP_BASE/ailleurs" "$TMP_BASE/lien"
+  for dir in "$TMP_BASE/absent" "$TMP_BASE/lien" "$TMP_BASE/sans-config"; do
+    export LCARS_POD_HOOKS_DIR="$dir"
+    run "$SCRIPT" architect pod-1 "$POD_DIR" /bin/true
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"no role trailer hook"* ]]
+    [[ "$output" != *"/lcars/hooks"* ]]
+    [[ "$output" == *"--setenv GIT_CONFIG_GLOBAL /dev/null"* ]]
+  done
 }
 
 @test "outillage: LCARS_POD_TOOLCHAIN_ENV absent -> INERT, aucun --setenv de plus (DR-023)" {
@@ -291,6 +323,15 @@ teardown() { rm -rf "$TMP_BASE"; }
   export LCARS_TMUX_SOCK_BASE="/nonexistent/sock-base"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$status" -eq 1 ]]; [[ "$output" == *"sock parent"* ]]
 }
+@test "setup: sans LCARS_TMUX_SOCK_BASE le lanceur refuse en nommant la variable — aucun défaut recopié (RT-C-15)" {
+  # Le défaut d'origine, /run/lcars/tmux-sock, n'était pas la racine où l'hôte (PodTmux, lcars,
+  # consoles) cherche les sockets des pods : un lancement à la main posait un pod que personne ne voyait.
+  unset LCARS_TMUX_SOCK_BASE
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 1 ]]
+  [[ "$output" == *"LCARS_TMUX_SOCK_BASE: non posé"*"Fleet.Spawner.PodTmux"* ]]
+  [[ "$output" != *"/run/lcars/tmux-sock"* ]]
+}
 @test "setup: exit 1 when the per-pod MCP socket dir is missing (central's provisioning contract)" {
   rm -rf "$LCARS_FLEET_MCP_SOCK_BASE/pod-1"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$status" -eq 1 ]]; [[ "$output" == *"dir socket MCP"* ]]
@@ -364,14 +405,53 @@ teardown() { rm -rf "$TMP_BASE"; }
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$output" != *"--bind $TMP_BASE/egress $TMP_BASE/egress "* ]]
 }
-@test "asm: bind pod_dir + creds (single-file .credentials.json) + git-mirror RO" {
+@test "asm: bind pod_dir + creds (single-file .credentials.json)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$output" == *"--bind $POD_DIR $POD_DIR"* ]]
   # Auth :bind means ONLY `.credentials.json` is bound, NOT the human's whole `.claude` — otherwise
   # their hooks leak in as project settings and jam the boot. The native OAuth refresh writes in place
   # on this file. SANDBOX_HOME=$POD_DIR here (no LCARS_POD_HOME) → the target is under $POD_DIR/.claude/.
-  [[ "$output" == *"--bind $CLAUDE_DIR/.credentials.json $POD_DIR/.claude/.credentials.json"* ]]
-  [[ "$output" == *"--ro-bind $LCARS_GIT_MIRROR $LCARS_GIT_MIRROR"* ]]
+  [[ "$output" == *"--bind $LCARS_PODS_LOGIN_DIR/.credentials.json $POD_DIR/.claude/.credentials.json"* ]]
+}
+@test "login: the human's ~/.claude login absent, the dedicated one present → launched on the dedicated file" {
+  rm "$CLAUDE_DIR/.credentials.json"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--bind $LCARS_PODS_LOGIN_DIR/.credentials.json $POD_DIR/.claude/.credentials.json"* ]]
+}
+@test "login: no fallback — the human's login present, the dedicated one absent → refused, the gesture named" {
+  rm "$LCARS_PODS_LOGIN_DIR/.credentials.json"
+  echo '{"claudeAiOauth":{"accessToken":"human-tok"}}' > "$CLAUDE_DIR/.credentials.json"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ERR: creds $LCARS_PODS_LOGIN_DIR/.credentials.json missing"* ]]
+  [[ "$output" == *"CLAUDE_CONFIG_DIR=$LCARS_PODS_LOGIN_DIR claude auth login"* ]]
+  [[ "$output" == *"relaunch"* ]]
+  [[ "$output" != *"human-tok"* ]]
+  [[ "$output" != *"--bind $CLAUDE_DIR/.credentials.json"* ]]
+}
+@test "login: LCARS_PODS_LOGIN_DIR is required, CLAUDE_DIR is no stand-in for it" {
+  unset LCARS_PODS_LOGIN_DIR
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"LCARS_PODS_LOGIN_DIR required"* ]]
+  [[ "$output" != *"--bind $CLAUDE_DIR/.credentials.json"* ]]
+}
+@test "login: replacing ~/.claude/.credentials.json by rename leaves the dedicated file and its bind alone" {
+  echo 'old-human' > "$CLAUDE_DIR/.credentials.json"
+  echo 'dedicated' > "$LCARS_PODS_LOGIN_DIR/.credentials.json"
+  local inode; inode="$(stat -c %i "$LCARS_PODS_LOGIN_DIR/.credentials.json")"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [ "$status" -eq 0 ]
+  # What the host does: a new file renamed over the old one, a new inode (measured 09/11).
+  echo 'new-human' > "$CLAUDE_DIR/.credentials.json.tmp"
+  mv "$CLAUDE_DIR/.credentials.json.tmp" "$CLAUDE_DIR/.credentials.json"
+  [ "$(stat -c %i "$LCARS_PODS_LOGIN_DIR/.credentials.json")" = "$inode" ]
+  [ "$(cat "$LCARS_PODS_LOGIN_DIR/.credentials.json")" = "dedicated" ]
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--bind $LCARS_PODS_LOGIN_DIR/.credentials.json $POD_DIR/.claude/.credentials.json"* ]]
+  [[ "$output" != *"--bind $CLAUDE_DIR/.credentials.json"* ]]
 }
 @test "asm: vendor relocated → pod/.local/bin (per-user binary)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
@@ -393,6 +473,24 @@ teardown() { rm -rf "$TMP_BASE"; }
 @test "asm: --setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY 1 (pod stateless)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$output" == *"--setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY 1"* ]]
 }
+# ⚖ capitaine, 2026-11-29 : ni consigne « Bash d'abord » (CLAUDE_CODE_THRIFTY_SONIC=0), ni session en
+# arrière-plan (CLAUDE_CODE_DISABLE_AGENT_VIEW=1) dans aucune session que LCARS lance — à valeur fixe.
+@test "asm: --setenv CLAUDE_CODE_THRIFTY_SONIC 0 and CLAUDE_CODE_DISABLE_AGENT_VIEW 1 (vendor behaviours cut)" {
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--setenv CLAUDE_CODE_THRIFTY_SONIC 0 "* ]]
+  [[ "$output" == *"--setenv CLAUDE_CODE_DISABLE_AGENT_VIEW 1 "* ]]
+}
+@test "asm: the two vendor switches are fixed — neither the ambient env nor a toolchain key changes them" {
+  # bwrap keeps the LAST occurrence of a --setenv: the launcher's value must be the last one.
+  export CLAUDE_CODE_THRIFTY_SONIC=1 CLAUDE_CODE_DISABLE_AGENT_VIEW=0
+  export LCARS_POD_TOOLCHAIN_ENV=$'CLAUDE_CODE_THRIFTY_SONIC=1\nCLAUDE_CODE_DISABLE_AGENT_VIEW=0'
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  last_setenv() { grep -oE -- "--setenv $1 [^ ]+" <<< "$output" | tail -1; }
+  [[ "$(last_setenv CLAUDE_CODE_THRIFTY_SONIC)" == "--setenv CLAUDE_CODE_THRIFTY_SONIC 0" ]]
+  [[ "$(last_setenv CLAUDE_CODE_DISABLE_AGENT_VIEW)" == "--setenv CLAUDE_CODE_DISABLE_AGENT_VIEW 1" ]]
+}
 @test "asm: --setenv HOME = pod_dir" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$output" == *"--setenv HOME $POD_DIR"* ]]
 }
@@ -401,6 +499,19 @@ teardown() { rm -rf "$TMP_BASE"; }
   [[ "$output" == *"--setenv LCARS_POD_SESSION_ID test-session-uuid"* ]]
   [[ "$output" == *"--setenv LCARS_POD_RESUME 0"* ]]
   [[ "$output" == *"--setenv LCARS_POD_SESSION_NAME_PREFIX lordzurp_engineer"* ]]
+}
+
+# ⚖ capitaine, 2026-10-11 : la décision de visibilité du runtime n'entrait pas dans le bac à sable ;
+# le lanceur Claude retombait sur le profil, et tout pod muet devenait visible dans Claude Desktop.
+@test "env: the runtime's visibility and permission decisions are forwarded into the sandbox" {
+  LCARS_POD_REMOTE_CONTROL=false LCARS_PERMISSION_MODE=acceptEdits run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$output" == *"--setenv LCARS_POD_REMOTE_CONTROL false"* ]]
+  [[ "$output" == *"--setenv LCARS_PERMISSION_MODE acceptEdits"* ]]
+
+  # absent, invisible: never a visible pod by omission
+  unset LCARS_POD_REMOTE_CONTROL
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$output" == *"--setenv LCARS_POD_REMOTE_CONTROL false"* ]]
 }
 @test "asm: --setenv LCARS_CLAUDE_BIN = relocated vendor" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true; [[ "$output" == *"--setenv LCARS_CLAUDE_BIN $POD_DIR/.local/bin/claude"* ]]
@@ -426,6 +537,15 @@ teardown() { rm -rf "$TMP_BASE"; }
   [[ "$output" == *"has-session"* ]]
   [[ "$output" != *"sleep infinity"* ]]
 }
+# ⚖ capitaine, 2026-10-19 : la barre verte par defaut de tmux sous le terminal ambre du deck. La barre du
+# pod se pose dans claude_launch.sh, l'etage que les deux lanceurs partagent (2026-10-23) : celui-ci n'en
+# porte plus une copie, que host_launch.sh n'avait pas.
+@test "asm: the pod's tmux bar is not this launcher's — claude_launch.sh, shared with host_launch, sets it" {
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$output" == *"new-session -d -s"* ]]
+  [[ "$output" != *'status-style'* ]]
+  grep -q 'status-style "bg=colour234,fg=colour223"' "$BATS_TEST_DIRNAME/../../bin/claude_launch.sh"
+}
 @test "asm: session name + command passed as the holder's ARGS (argv preserved, lcars-pod-<id> + command)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$output" == *"lcars-pod-pod-1"* ]]
@@ -441,7 +561,7 @@ teardown() { rm -rf "$TMP_BASE"; }
 @test "trap: a setup error cleans up the pod SOCKET dir (what this script owns)" {
   local sock_dir="$LCARS_TMUX_SOCK_BASE/pod-1"
   mkdir -p "$sock_dir"
-  export LCARS_GIT_MIRROR="/nonexistent/mirror"   # triggers a PRE-exec exit 1
+  export CLAUDE_DIR="/nonexistent/claudedir"   # triggers a PRE-exec exit 1
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$status" -ne 0 ]]; [[ ! -d "$sock_dir" ]]
   # Et le pod_dir, lui, SURVIT — cf. le test 6-069 plus haut.
@@ -451,7 +571,7 @@ teardown() { rm -rf "$TMP_BASE"; }
   local sock_dir="$LCARS_TMUX_SOCK_BASE/pod-1"
   mkdir -p "$sock_dir"
   export LCARS_BWRAP_NO_CLEANUP=1
-  export LCARS_GIT_MIRROR="/nonexistent/mirror"
+  export CLAUDE_DIR="/nonexistent/claudedir"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$status" -ne 0 ]]; [[ -d "$POD_DIR" ]]; [[ -d "$sock_dir" ]]
 }
@@ -469,9 +589,17 @@ teardown() { rm -rf "$TMP_BASE"; }
   [[ "$status" -eq 0 ]]; [[ "$output" == *"/usr/bin/env FOO=bar"* ]]
 }
 
-# ==================== Fleet skills rail (BL-6-22) =================
+# ==================== Fleet skills rail: the catalogue plugin =================
+#
+# The skills reach the CLI through `--plugin-dir` (claude_launch.sh), never through
+# `~/.claude/skills`: that is the `user` tier the pod's `--setting-sources` excludes, and a skill
+# bound there was never loaded (card-revision, measured 2026-11-12). This launcher composes the
+# plugin: a tmpfs outside the pod's home, one read-only bind per skill, the tmpfs remounted
+# read-only, and the directory named to the vendor launcher.
 
-@test "skills: a name:path line binds RO into ~/.claude/skills/<name> — path spaces preserved, no host-side mkdir" {
+PLUGIN=/lcars/plugins/lcars-catalogue
+
+@test "skills: a name:path line is bound RO into the catalogue plugin — path spaces preserved, no host-side mkdir" {
   # Newline format, first `:` separates. The path CARRIES a space — the case a word-split loop
   # would shatter. NC3 invariant: bwrap CREATES the bind target inside the namespace (same as the
   # plugin loop) — the launcher must NOT pre-create it host-side.
@@ -479,8 +607,47 @@ teardown() { rm -rf "$TMP_BASE"; }
   export LCARS_SKILLS_PATHS="card-revision:$POD_DIR/sk root/card-revision"
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$status" -eq 0 ]]
-  [[ "$output" == *"--ro-bind $POD_DIR/sk root/card-revision"* ]]
-  [[ "$output" == *".claude/skills/card-revision"* ]]
+  [[ "$output" == *"--ro-bind $POD_DIR/sk root/card-revision $PLUGIN/skills/card-revision"* ]]
+  [[ "$output" == *"--setenv LCARS_SKILLS_PLUGIN_DIR $PLUGIN"* ]]
+  [[ ! -e "$POD_DIR/.claude/skills" ]]
+}
+
+@test "skills: never bound into ~/.claude/skills — the user tier the pod does not load" {
+  mkdir -p "$TMP_BASE/skills/card-revision"
+  export LCARS_SKILLS_PATHS="card-revision:$TMP_BASE/skills/card-revision"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" != *".claude/skills"* ]]
+}
+
+@test "skills: the plugin is a tmpfs, the skills bound in it, THEN it is remounted read-only — in that order" {
+  # bwrap runs its operations in argv order: a remount before the binds would leave nothing to bind
+  # into, a remount missing would leave the pod free to plant a skill of its own.
+  mkdir -p "$TMP_BASE/skills/card-revision" "$TMP_BASE/skills/brief-write"
+  export LCARS_SKILLS_PATHS="card-revision:$TMP_BASE/skills/card-revision
+brief-write:$TMP_BASE/skills/brief-write"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  local tmpfs_at bind1_at bind2_at remount_at
+  tmpfs_at=$(awk -v n="--tmpfs $PLUGIN " '{print index($0, n)}' <<< "$output" | head -1)
+  bind1_at=$(awk -v n="$PLUGIN/skills/card-revision" '{print index($0, n)}' <<< "$output" | head -1)
+  bind2_at=$(awk -v n="$PLUGIN/skills/brief-write" '{print index($0, n)}' <<< "$output" | head -1)
+  remount_at=$(awk -v n="--remount-ro $PLUGIN " '{print index($0, n)}' <<< "$output" | head -1)
+  [[ "$tmpfs_at" -gt 0 && "$bind1_at" -gt "$tmpfs_at" && "$bind2_at" -gt "$bind1_at" && "$remount_at" -gt "$bind2_at" ]]
+}
+
+@test "skills: the plugin lives outside the pod's home and its workspace" {
+  mkdir -p "$TMP_BASE/skills/card-revision" "$TMP_BASE/ws"
+  export LCARS_SKILLS_PATHS="card-revision:$TMP_BASE/skills/card-revision"
+  export LCARS_POD_HOME=/home/.pod LCARS_POD_CWD=/home/projet LCARS_POD_CWD_SRC="$TMP_BASE/ws"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  local named
+  named=$(grep -oE -- '--setenv LCARS_SKILLS_PLUGIN_DIR [^ ]+' <<< "$output" | awk '{print $3}')
+  [[ -n "$named" ]]
+  # /home is the tmpfs every pod-writable bind lands on (its home, its workspace)
+  [[ "$named" != /home/* && "$named" != "$POD_DIR"* && "$named" != "$TMP_BASE"* ]]
+  [[ "$output" == *"--tmpfs $named "* && "$output" == *"--remount-ro $named "* ]]
 }
 
 @test "skills: a path-traversal skill name is rejected before any bind" {
@@ -495,10 +662,26 @@ teardown() { rm -rf "$TMP_BASE"; }
   [[ "$status" -eq 1 ]]; [[ "$output" == *"no dir"* ]]
 }
 
-@test "skills: absent var → zero skill bind (skill-less pods unchanged)" {
+@test "skills: absent var → no plugin at all (skill-less pods unchanged)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
   [[ "$status" -eq 0 ]]
-  [[ "$output" != *".claude/skills/"* ]]
+  [[ "$output" != *"$PLUGIN"* ]]
+  [[ "$output" != *"LCARS_SKILLS_PLUGIN_DIR"* ]]
+}
+
+@test "skills: web-demo's modern-web-guidance — the binary its SKILL.md names is in the plugin, and DISABLE_TELEMETRY is never set on the pod" {
+  # Its SKILL.md runs `DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/
+  # modern-web.mjs"`: telemetry is cut on the CALL. Cut on the pod, it would also cut Claude Code's own
+  # (the same variable), which the harness wake-up is only proven with.
+  local mwg="$BATS_TEST_DIRNAME/../../../catalogues/web-demo/skills/modern-web-guidance"
+  [[ -f "$mwg/modern-web.mjs" ]]
+  unset LCARS_POD_DISABLE_TELEMETRY DISABLE_TELEMETRY
+  export LCARS_SKILLS_PATHS="modern-web-guidance:$mwg"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--ro-bind $mwg $PLUGIN/skills/modern-web-guidance"* ]]
+  [[ "$output" == *"--setenv LCARS_SKILLS_PLUGIN_DIR $PLUGIN "* ]]
+  [[ "$output" != *"DISABLE_TELEMETRY"* ]]
 }
 
 # ==================== Plugin security (S5) =================
@@ -573,11 +756,6 @@ STUB
   [[ $((exec_line - umask_line)) -eq 2 ]]
 }
 
-@test "LCARS header: SOURCE/AUTHOR/STARDATE/STATUS present" {
-  grep -q "^# SOURCE:" "$SCRIPT"; grep -q "^# AUTHOR:" "$SCRIPT"
-  grep -q "^# STARDATE:" "$SCRIPT"; grep -q "^# STATUS:" "$SCRIPT"
-}
-
 # ============================ fleet.feed : le journal est RO pour le pod ============================
 #
 # `fleet.feed` est ce que le RUNTIME raconte au pod. Le pod_dir etant monte en ecriture, le pod
@@ -600,6 +778,20 @@ STUB
   [[ "$status" -eq 0 ]]
   run cat "$POD_DIR/fleet.feed"
   [[ "$output" == *"jalon precedent"* ]]
+}
+
+# The pod_dir outlives its pod: a link a previous run left as fleet.feed is replaced by a file of
+# its own, the file it named is not touched, and the bind never resolves the link.
+@test "feed: un lien laisse par un run precedent est remplace, jamais suivi ni monte" {
+  printf 'HUMAN FILE\n' > "$TMP_BASE/human-file"
+  touch -d '2000-01-01' "$TMP_BASE/human-file"
+  ln -sf "$TMP_BASE/human-file" "$POD_DIR/fleet.feed"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ ! -L "$POD_DIR/fleet.feed" && -f "$POD_DIR/fleet.feed" ]]
+  [[ "$(cat "$TMP_BASE/human-file")" == "HUMAN FILE" ]]
+  [[ "$(stat -c %Y "$TMP_BASE/human-file")" == "$(date -d '2000-01-01' +%s)" ]]
+  [[ "$output" != *"--ro-bind $TMP_BASE/human-file"* ]]
 }
 
 @test "feed: monte en LECTURE SEULE dans le home du pod" {
@@ -627,6 +819,19 @@ STUB
   [[ "$status" -eq 0 ]]
   [[ "$output" == *"--ro-bind $POD_DIR/fleet.feed /home/.pod/fleet.feed"* ]]
   [[ "$output" == *"--ro-bind $POD_DIR/fleet.feed /home/chifoumi/fleet.feed"* ]]
+}
+
+@test "workspace: monte depuis A COTE du pod_dir sur un cwd hors du home du pod" {
+  # Le workspace vit dans <pods>/.workspaces/ et se monte sur le tmpfs /home : aucun point de
+  # montage n'est cree DANS le pod_dir, ou le pod pourrait planter un lien qui detourne le montage.
+  WS="$TMP_BASE/.workspaces/pod-engineer-test"; mkdir -p "$WS"
+  export LCARS_POD_HOME="/home/.pod"
+  export LCARS_POD_CWD="/home/.workspace"
+  export LCARS_POD_CWD_SRC="$WS"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR" /bin/true
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--bind $WS /home/.workspace"* ]]
+  [[ "$output" != *"/home/.pod/workspace"* ]]
 }
 
 @test "feed: un pod dont le cwd est un CLONE ne recoit que le montage du home" {

@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/human.d/human_git_identity.bats
-# AUTHOR: DrDree
-# STARDATE: (posee par /push-github)
-# STATUS: bats tests for 70-human — l'identite git de l'humain vient de son COMPTE FORGE
+# bats tests for 70-human — l'identite git de l'humain vient de son COMPTE FORGE
 #
 # CE QUE CES TEMOINS TIENNENT. Sans `user.email`, git signe `<login>@<hostname>` (`lcars@bridge` sur
 # cette image) et la forge ne mappe cette adresse sur aucun compte : commit sans lien, sans avatar,
@@ -66,12 +63,12 @@ SH
 
 run_fn() { run bash -c "set -euo pipefail; source \"$MOD\"; $1"; }
 
-account() { # account <full_name> <email>
-  printf '{"login":"x","full_name":"%s","email":"%s"}\n' "$1" "$2" > "$FORGE_PAYLOAD"
+account() { # account <full_name> <email> [id, 7 par defaut] — la forme de `GET /users/<login>`
+  printf '{"id":%s,"login":"x","full_name":"%s","email":"%s"}\n' "${3:-7}" "$1" "$2" > "$FORGE_PAYLOAD"
 }
 
 @test "identite absente + compte forge connu : DRIFT qui nomme la consequence" {
-  account "Lord Zurp" "lord@zurp.xyz"
+  account "Lord Zurp" "lord@example.org"
   run_fn 'check_git_identity'
   [ "$status" -eq 0 ]
   [[ "$output" == *"DRIFT"* ]]
@@ -80,18 +77,18 @@ account() { # account <full_name> <email>
 }
 
 @test "apply pose le nom ET l'email du COMPTE FORGE" {
-  account "Lord Zurp" "lord@zurp.xyz"
+  account "Lord Zurp" "lord@example.org"
   run_fn 'apply_git_identity'
   [ "$status" -eq 0 ]
   [[ "$output" == *"POSÉ"* ]]
   run git config --global --get user.email
-  [ "$output" = "lord@zurp.xyz" ]
+  [ "$output" = "lord@example.org" ]
   run git config --global --get user.name
   [ "$output" = "Lord Zurp" ]
 }
 
 @test "un compte forge SANS full_name retombe sur le login, jamais sur du vide" {
-  account "" "lord@zurp.xyz"
+  account "" "lord@example.org"
   run_fn 'apply_git_identity'
   run git config --global --get user.name
   [ "$output" = "$(id -un)" ]
@@ -100,7 +97,7 @@ account() { # account <full_name> <email>
 @test "SEED-ONCE : une identite deja posee n'est jamais reecrite" {
   git config --global user.name "Le Choix De L Humain"
   git config --global user.email "moi@ailleurs.net"
-  account "Lord Zurp" "lord@zurp.xyz"
+  account "Lord Zurp" "lord@example.org"
   run_fn 'apply_git_identity'
   [ "$status" -eq 0 ]
   [[ "$output" != *"POSÉ"* ]]
@@ -115,9 +112,115 @@ account() { # account <full_name> <email>
   [[ "$output" == *"moi@ailleurs.net"* ]]
 }
 
+@test "compte EXISTANT dont l'adresse revient VIDE : l'adresse du provisionnement, et la source dite" {
+  # 2026-09-23 : une adresse vide a ete lue (cause non etablie ; la source de Gitea 1.26 rend la
+  # vraie adresse ou un substitut noreply). Lue comme « pas de compte », elle faisait sortir le module
+  # muet a chaque passe : l'humain n'avait jamais d'identite.
+  account "" ""
+  run_fn 'check_git_identity'
+  [[ "$output" == *"DRIFT"* ]]
+  run_fn 'apply_git_identity'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"provisionnement"* ]]
+  run git config --global --get user.email
+  [ "$output" = "$(id -un)@lcars.local" ]
+}
+
+# A5 : le substitut que Gitea 1.26 montre a un lecteur non admin pour une adresse masquee,
+# `<id>+<login>@noreply.<domaine>`, n'est JAMAIS pose : il rattache par l'id numerique seul (une forge
+# reconstruite le donne a quelqu'un d'autre), et le rail de publication le prendrait pour une identite
+# publique. L'adresse du provisionnement le remplace.
+@test "adresse MASQUEE (substitut noreply de Gitea) : l'adresse du provisionnement est posee, jamais le substitut" {
+  account "Lord Zurp" "7+$(id -un)@noreply.localhost"
+  run_fn 'apply_git_identity'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"provisionnement"* ]]
+  run git config --global --get user.email
+  [ "$output" = "$(id -un)@lcars.local" ]
+  run git config --global --get user.name
+  [ "$output" = "Lord Zurp" ]
+}
+
+@test "un LOGIN en majuscules, une adresse en majuscules : le substitut est reconnu quelle que soit la casse" {
+  account "" "7+ALICE@NOREPLY.LOCALHOST"
+  run_fn 'LCARS_LOGIN=Alice; apply_git_identity'
+  run git config --global --get user.email
+  [ "$output" = "Alice@lcars.local" ]
+}
+
+@test "le substitut se reconnait a l'ID du compte, quel que soit le domaine noreply de la forge" {
+  account "" "7+$(id -un)@users.noreply.exemple.org" 7
+  run_fn 'apply_git_identity'
+  run git config --global --get user.email
+  [ "$output" = "$(id -un)@lcars.local" ]
+}
+
+@test "un prefixe qui n'est PAS l'id du compte n'est pas le substitut : l'adresse est posee" {
+  account "" "8+$(id -un)@noreply.localhost" 7
+  run_fn 'apply_git_identity'
+  run git config --global --get user.email
+  [ "$output" = "8+$(id -un)@noreply.localhost" ]
+}
+
+@test "une adresse qui n'est pas une CHAINE : l'adresse du provisionnement, jamais un compte lu comme absent" {
+  printf '{"id":7,"login":"x","full_name":"","email":42}\n' > "$FORGE_PAYLOAD"
+  run_fn 'apply_git_identity'
+  [ "$status" -eq 0 ]
+  run git config --global --get user.email
+  [ "$output" = "$(id -un)@lcars.local" ]
+}
+
+@test "une adresse noreply que l'humain a CHOISIE pour son compte (GitHub) est la sienne, et posee" {
+  account "Lord Zurp" "123+$(id -un)@users.noreply.github.com"
+  run_fn 'apply_git_identity'
+  run git config --global --get user.email
+  [ "$output" = "123+$(id -un)@users.noreply.github.com" ]
+}
+
+# ⚖ D11 : une identite DEJA posee n'est jamais reecrite, meme provisoire. La garde de livraison
+# admet l'adresse que porte le gitconfig de l'humain AU MOMENT de la garde ; un pod lance avant une
+# reecriture livrerait sous l'ancienne et serait refuse (`bad_identity`).
+@test "D11 : l'adresse du provisionnement DEJA posee n'est pas reecrite, meme si le compte en montre une autre" {
+  git config --global user.email "$(id -un)@lcars.local"
+  account "Lord Zurp" "lord@example.org"
+  run_fn 'apply_git_identity'
+  [ -z "$output" ]
+  run git config --global --get user.email
+  [ "$output" = "$(id -un)@lcars.local" ]
+}
+
+# ⚠ BANC 2002 (2026-09-26) : sur un poste, le jeton systeme est 0600 lcars-authority ; ce module tourne
+# sous l'humain. Lu en fichier, il etait illisible a chaque passe, et aucun humain n'avait d'identite.
+@test "jeton systeme ILLISIBLE pour l'humain : il est DEMANDE a l'autorite, et l'identite est posee" {
+  rm -f "$LCARS_PRIVATE_DIR/system_starfleet.gitea_token"
+  export LCARS_AUTHORITY_ASK_BIN="$BIN/ask" ASK_LOG="$BATS_TEST_TMPDIR/ask.log"
+  printf '#!/usr/bin/env bash\necho "$*" >> "$ASK_LOG"\necho jeton-autorite\n' > "$BIN/ask"; chmod +x "$BIN/ask"
+  export CURL_CFG="$BATS_TEST_TMPDIR/curl.cfg"
+  printf '#!/usr/bin/env bash\ncat > "$CURL_CFG"\ncat "$FORGE_PAYLOAD"\n' > "$BIN/curl"
+  account "Captain" "captain@lcars.local"
+  export TMPDIR="$BATS_TEST_TMPDIR/tmp"; mkdir -p "$TMPDIR"
+  run_fn 'apply_git_identity'
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(cat "$ASK_LOG")" = "system_starfleet" ]
+  grep -q 'token jeton-autorite' "$CURL_CFG"
+  [ "$(git config --global user.email)" = "captain@lcars.local" ]
+  # le jeton demande ne reste pas sur le disque
+  [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+@test "ni fichier lisible ni client d'autorite : rien n'est invente" {
+  rm -f "$LCARS_PRIVATE_DIR/system_starfleet.gitea_token"
+  export LCARS_AUTHORITY_ASK_BIN="$BATS_TEST_TMPDIR/absent"
+  account "Captain" "captain@lcars.local"
+  run_fn 'apply_git_identity'
+  [ "$status" -eq 0 ]
+  run git config --global user.email
+  [ "$status" -ne 0 ]
+}
+
 @test "PAS de compte forge : MUET des deux cotes — ce fait appartient a 63-forge-tokens" {
   # Le cas de `root` sur un vrai conteneur. Deux voix sur un meme fait divergent le jour ou l'une
-  # des deux change ; `63-forge-tokens` rapporte deja « compte forge absent pour l'humain X ».
+  # des deux change ; `63-forge-tokens` rapporte deja « compte forge absent pour « X » ».
   echo '{"errors":["user does not exist"]}' > "$FORGE_PAYLOAD"
   run_fn 'check_git_identity'
   [ -z "$output" ]
@@ -128,7 +231,7 @@ account() { # account <full_name> <email>
 }
 
 @test "forge injoignable : rien n'est invente, le passage suivant la trouvera" {
-  account "Lord Zurp" "lord@zurp.xyz"
+  account "Lord Zurp" "lord@example.org"
   run_fn 'FORGE_BASE_URL=""; apply_git_identity'
   [ "$status" -eq 0 ]
   run git config --global --get user.email
@@ -179,12 +282,10 @@ account() { # account <full_name> <email>
   refute grep -q 'p_warn "fleet.env sans FORGE_BASE_URL' <<<"$code"
 }
 
-@test "les deux cles derivees suivent la MEME regle — jeton et adresse" {
-  # Elles vivent dans le meme fichier, viennent toutes deux du provisionnement, et sont toutes deux
-  # inutilisables si absentes. Une seule des deux convergeait.
+@test "fleet.env recoit l'adresse de la forge, et AUCUN jeton : la fleet demande les siens a l'autorite" {
   local code; code="$(grep -vE '^\s*#' "$SRC")"
-  grep -q 'FORGE_TOKEN_FILE=\$LCARS_SYSTEM_TOKEN_FILE' <<<"$code"
   grep -q 'FORGE_BASE_URL=\$FORGE_BASE_URL' <<<"$code"
+  refute grep -q 'FORGE_TOKEN_FILE' <<<"$code"
 }
 
 # ─── LE GARDE-FOU D'ECRITURE DES AGENTS ─────────────────────────────────────────────────────────

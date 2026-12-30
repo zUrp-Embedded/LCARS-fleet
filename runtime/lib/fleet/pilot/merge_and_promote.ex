@@ -13,6 +13,8 @@ defmodule Fleet.Pilot.MergeAndPromote do
 
   require Logger
 
+  alias Fleet.Forge.Payload
+
   defmodule Seal do
     @moduledoc """
     Named PR, issue and producer context. Required keys do not validate their values.
@@ -37,13 +39,27 @@ defmodule Fleet.Pilot.MergeAndPromote do
   defdelegate gatekeeper_role(), to: Fleet.Project.Roles
 
   @doc """
-  Reads conflict markers, resolves the merge token, checks available provenance,
-  and attempts the merge. Requires `opts[:base_branch]` for subsequent synchronization.
+  Resolves the merge token, checks available provenance, and attempts the merge, always with a
+  merge commit. Requires `opts[:base_branch]` for subsequent synchronization.
+
+  `opts[:forced_merge]`, a head SHA, is the doc card's merge and nothing else: the caller has
+  checked that head's CI, its diff against the project's doc bound and that it did not move. The
+  merge then goes under `forge_opts` as given (the system account, admin of the repository) with
+  `force_merge` and that head as `head_commit_id`, and the promotion text says so. Absent, the
+  merge is the conflict-resolver role's, body `{"do": "merge"}`, exactly as before.
   `forge_opts` carries raw connection credentials; `opts` carries behavior and roots.
 
   The decision token is resolved only after merge: resolving it earlier would hide
   merge conflicts behind an unrelated credential error and prevent remediation.
   A returned merge error triggers readback; only a merged result starts promotion.
+
+  A PR whose head is already in the history of its base while it reads not merged — a merge the
+  forge wrote after the POST's delay cut it — is not merged again: before the POST, and after a
+  failed one, the base's tip is compared with the head (`contains_commit/4`), and when it holds it
+  the PR is marked merged on that commit (`mark_pr_merged_manually/4`), then the ticket converges
+  as `converge_out_of_band_merge/6` does, without promotion comment. A seam that does not export
+  the marking keeps the path above unchanged. A marking the forge refuses returns
+  `{:error, {:merge, {:head_in_base_unmarked, facts}}}`.
 
   Promotion attempts a signed comment, stage/merged with raw forge options, signed
   close, worktree sync and ticket-producer reaping. Stage/close each get three immediate
@@ -65,84 +81,124 @@ defmodule Fleet.Pilot.MergeAndPromote do
           | {:error,
              {:merge, term()}
              | {:close_after_merge, term()}
-             | {:conflict_signal_unreadable, term()}
              | {:provenance_incoherent, term()}
+             | {:off_limits, String.t()}
              | :role_token_unavailable}
   def merge_and_promote(forge, repo, pr_number, issue_n, producer, forge_opts, opts \\ []) do
-    # Conflict markers select merge rather than rebase to preserve resolution merge commits.
-    # Rebase dropped such commits on Gitea 1.26.1, returning a misleading policy-like failure.
-    case conflict_resolved?(forge, repo, pr_number, forge_opts) do
-      {:error, reason} ->
-        Logger.error(
-          "MergeAndPromote: #{repo} PR ##{pr_number} conflict signal UNREADABLE " <>
-            "(#{inspect(reason)}) — seal REFUSED, no merge attempted (retried next tick)"
+    case merge_identity(forge_opts, repo, Keyword.get(opts, :forced_merge)) do
+      {:error, :role_token_unavailable} = err ->
+        err
+
+      {:ok, merge_opts} ->
+        seal(
+          %Seal{
+            forge: forge,
+            repo: repo,
+            pr_number: pr_number,
+            issue_n: issue_n,
+            producer: producer,
+            forge_opts: forge_opts,
+            opts: opts
+          },
+          merge_opts
         )
-
-        {:error, {:conflict_signal_unreadable, reason}}
-
-      {:ok, resolved?} ->
-        method = if resolved?, do: "merge", else: "rebase"
-
-        case Fleet.Forge.Client.as_role(
-               forge_opts,
-               Fleet.Project.Roles.conflict_resolver_role()
-             ) do
-          {:error, :role_token_unavailable} = err ->
-            err
-
-          {:ok, merge_opts} ->
-            seal_with_method(
-              %Seal{
-                forge: forge,
-                repo: repo,
-                pr_number: pr_number,
-                issue_n: issue_n,
-                producer: producer,
-                forge_opts: forge_opts,
-                opts: opts
-              },
-              merge_opts,
-              method
-            )
-        end
     end
   end
 
-  defp seal_with_method(%Seal{} = seal, merge_opts, method) do
+  # The jury's merge: the conflict-resolver role's account, the forge's protection deciding.
+  defp merge_identity(forge_opts, repo, nil),
+    do: Fleet.Forge.Client.as_role(forge_opts, repo, Fleet.Project.Roles.conflict_resolver_role())
+
+  # The doc card's merge, and no other (`ReviewLifecycle` passes `:forced_merge` only for a card
+  # whose merge is `forced_within_bound`, after its CI, head and bound checks): the pilot's own
+  # account — the system account, owner of the org, hence admin of the repository — forcing the
+  # protection of the base, pinned to the head the runtime verified. No new credential family.
+  defp merge_identity(forge_opts, _repo, head_sha) when is_binary(head_sha),
+    do: {:ok, forge_opts ++ [force_merge: true, head_commit_id: head_sha]}
+
+  defp seal(%Seal{} = seal, merge_opts) do
     %Seal{forge: forge, repo: repo, pr_number: pr_number, issue_n: issue_n} = seal
     %Seal{forge_opts: forge_opts, opts: opts} = seal
+
     # Available statements are verified before merge; missing inputs or a failed head read
     # skip the check. Verifier errors refuse merge and attempt a PR comment.
-    case verify_provenance_wall(forge, repo, pr_number, issue_n, forge_opts, opts) do
-      {:error, {:provenance_incoherent, reason}} ->
-        {:error, {:provenance_incoherent, reason}}
+    with :ok <- off_limits_wall(seal) do
+      case verify_provenance_wall(forge, repo, pr_number, issue_n, forge_opts, opts) do
+        {:error, {:provenance_incoherent, reason}} ->
+          {:error, {:provenance_incoherent, reason}}
 
-      wall ->
-        do_seal(seal, merge_opts, wall, method)
+        wall ->
+          do_seal(seal, merge_opts, wall)
+      end
     end
   end
 
-  # Prefixes cover producer rounds, chief rounds and engine reports. Any positive count
-  # selects merge; a dispatch marker does not itself prove a completed resolution.
-  defp conflict_resolved?(forge, repo, pr_number, forge_opts) do
-    Enum.reduce_while(
-      [
-        "[conflict-rework:pr-#{pr_number}",
-        "[conflict-chief:pr-#{pr_number}",
-        "[conflict-engine:pr-#{pr_number}"
-      ],
-      {:ok, false},
-      fn prefix, acc ->
-        case forge.count_comments_marked(repo, pr_number, prefix, forge_opts) do
-          {:ok, 0} -> {:cont, acc}
-          {:ok, n} when is_integer(n) and n > 0 -> {:halt, {:ok, true}}
-          {:error, reason} -> {:halt, {:error, {prefix, reason}}}
-        end
-      end
-    )
+  # What the org of a member holds there reaches its base branch only through a mandate of the org
+  # (`Fleet.Pilot.OffLimits`): judged here on the PR's own changes, whatever pushed them — the
+  # delivery gate judges only what the forge did not have yet. Off, or outside every org, nothing is
+  # read. A forge that cannot tell skips the wall, logged: a hiccup never blocks an approved merge.
+  defp off_limits_wall(%Seal{forge: forge, repo: repo, issue_n: n} = seal) do
+    case Fleet.Pilot.OffLimits.for_ticket(forge, repo, n, seal.forge_opts) do
+      [] ->
+        :ok
+
+      {:unknown, reason} ->
+        Logger.warning(
+          "MergeAndPromote: #{repo}##{n} org-held paths UNKNOWN (#{inspect(reason)}) — sealing " <>
+            "without the off-limits wall (the delivery gate judged the delivery)"
+        )
+
+        :ok
+
+      held ->
+        held_touched(seal, held)
+    end
   end
 
-  defp do_seal(%Seal{} = seal, merge_opts, wall, method) do
+  defp held_touched(%Seal{forge: forge, repo: repo, pr_number: pr, forge_opts: forge_opts}, held) do
+    with true <- Fleet.Opts.exported?(forge, :pr_files, 3) || :seam_without_pr_files,
+         {:ok, paths} <- forge.pr_files(repo, pr, forge_opts),
+         path when is_binary(path) <- Fleet.Pilot.OffLimits.first_touched(paths, held) do
+      Logger.error(
+        "MergeAndPromote: #{repo} PR ##{pr} changes `#{path}`, held by its org — merge REFUSED " <>
+          "(only a mandate of the org changes it)"
+      )
+
+      _ =
+        comment(
+          forge,
+          repo,
+          pr,
+          "⛔ **Chemin de l'org** — merge refusé.\n\n`#{path}` est détenu par l'org dont ce " <>
+            "projet est membre : seul un mandat de l'org le change, et ce ticket n'en est pas un.",
+          Keyword.put(forge_opts, :dedup_signature, "[off-limits-wall:pr-#{pr}]")
+        )
+
+      {:error, {:off_limits, path}}
+    else
+      nil ->
+        :ok
+
+      other ->
+        Logger.warning(
+          "MergeAndPromote: #{repo} PR ##{pr} changed paths unreadable (#{inspect(other)}) — " <>
+            "sealing without the off-limits wall (the delivery gate judged the delivery)"
+        )
+
+        :ok
+    end
+  end
+
+  # The base is looked at before the POST: a merge the forge wrote while its answer was lost (the
+  # POST cut by its delay, asterion PR #80 and cyclops PR #649) is marked, never merged again.
+  defp do_seal(%Seal{} = seal, merge_opts, wall) do
+    case head_in_base(seal) do
+      {:in_base, facts} -> mark_and_converge(seal, facts)
+      :not_in_base -> merge_then_seal(seal, merge_opts, wall)
+    end
+  end
+
+  defp merge_then_seal(%Seal{} = seal, merge_opts, wall) do
     %Seal{forge: forge, repo: repo, pr_number: pr_number, issue_n: issue_n} = seal
     %Seal{producer: producer, forge_opts: forge_opts} = seal
     # ForgeProtocol also parses this marker to recover the delivered PR from an issue.
@@ -170,8 +226,10 @@ defmodule Fleet.Pilot.MergeAndPromote do
         else: probe_state(forge, repo, pr_number, forge_opts)
 
     body =
-      promote_comment(issue_n, pr_number, producer, approvers, wall, method, probe) <>
-        "\n\n" <> signature
+      case Keyword.get(seal.opts, :forced_merge) do
+        nil -> promote_comment(issue_n, pr_number, producer, approvers, wall, probe)
+        head_sha -> forced_promote_comment(issue_n, pr_number, producer, head_sha, wall)
+      end <> "\n\n" <> signature
 
     # Shared post-merge sequence for a successful response and a positive readback.
     after_merge = fn ->
@@ -180,7 +238,7 @@ defmodule Fleet.Pilot.MergeAndPromote do
       converge_postconditions(seal, body, signature)
     end
 
-    case do_merge(forge, repo, pr_number, merge_opts, method) do
+    case do_merge(forge, repo, pr_number, merge_opts) do
       :ok ->
         after_merge.()
 
@@ -196,16 +254,104 @@ defmodule Fleet.Pilot.MergeAndPromote do
 
           after_merge.()
         else
-          err
+          after_failed_merge(seal, err)
         end
     end
   end
+
+  # A failed merge says nothing of the base: a POST cut by its delay may have been written. The
+  # PR reads `merged: false`, the base is read — holding the head, the PR is marked and the
+  # ticket converges; not holding it (or unknowable), the error goes on to its routing.
+  defp after_failed_merge(%Seal{} = seal, err) do
+    case head_in_base(seal) do
+      {:in_base, facts} -> mark_and_converge(seal, facts)
+      :not_in_base -> err
+    end
+  end
+
+  # `{:in_base, facts}` when the PR, open and not merged, has its head in the history of its base's
+  # tip — `facts.base_sha`, the commit the marking names. Guarded like `merged_on_server?/4`, on the
+  # marking capability too: a forge seam that cannot mark (the test doubles of the other routings)
+  # never reads the base, and keeps its path. A read that fails is `:not_in_base`, logged: nothing
+  # is concluded from a missing answer.
+  defp head_in_base(%Seal{forge: forge, repo: repo, pr_number: pr, forge_opts: forge_opts}) do
+    with true <- base_check_capable?(forge),
+         {:ok, pull} <- forge.get_pull(repo, pr, forge_opts),
+         true <- open_unmerged?(pull) || :not_open,
+         head when is_binary(head) <- Payload.head_sha(pull) || :no_head_sha,
+         base_ref when is_binary(base_ref) <- Payload.base_ref(pull) || :no_base_ref,
+         {:ok, base_sha} <- forge.branch_head(repo, base_ref, forge_opts),
+         {:ok, true} <- forge.contains_commit(repo, base_sha, head, forge_opts) do
+      {:in_base, %{head_sha: head, base_ref: base_ref, base_sha: base_sha}}
+    else
+      false ->
+        :not_in_base
+
+      {:ok, false} ->
+        :not_in_base
+
+      :not_open ->
+        :not_in_base
+
+      why ->
+        Logger.warning(
+          "MergeAndPromote: #{repo} PR ##{pr} — whether its base holds its head is UNKNOWN " <>
+            "(#{inspect(why)}): nothing concluded, the merge rail goes on as it would"
+        )
+
+        :not_in_base
+    end
+  end
+
+  defp base_check_capable?(forge) do
+    Enum.all?(
+      [get_pull: 3, branch_head: 3, contains_commit: 4, mark_pr_merged_manually: 4],
+      fn {fun, arity} -> Fleet.Opts.exported?(forge, fun, arity) end
+    )
+  end
+
+  defp open_unmerged?(pull),
+    do: Map.get(pull, "state") == "open" and not Payload.merged?(pull)
+
+  # The forge wrote the merge, the PR does not say it: the PR is marked merged on the base commit
+  # that holds its head, then the ticket converges like a merge seen out of band — no seal comment,
+  # the rail cannot prove its own POST wrote that commit. No new merge, no escalation. A marking
+  # the forge refuses is returned as a merge failure the routing escalates with that answer.
+  defp mark_and_converge(%Seal{} = seal, facts) do
+    %Seal{forge: forge, repo: repo, pr_number: pr, issue_n: issue_n, forge_opts: forge_opts} =
+      seal
+
+    case forge.mark_pr_merged_manually(repo, pr, facts.base_sha, forge_opts) do
+      :ok ->
+        Logger.warning(
+          "MergeAndPromote: #{repo} PR ##{pr} — its head #{short(facts.head_sha)} is ALREADY in " <>
+            "`#{facts.base_ref}` (#{short(facts.base_sha)}) while the PR reads not merged: marked " <>
+            "manually-merged on #{short(facts.base_sha)}, ticket ##{issue_n} converged"
+        )
+
+        converge_out_of_band_merge(forge, repo, pr, issue_n, forge_opts,
+          base_branch: Keyword.fetch!(seal.opts, :base_branch),
+          producer: seal.producer
+        )
+
+      {:error, reason} ->
+        Logger.error(
+          "MergeAndPromote: #{repo} PR ##{pr} — its head is in `#{facts.base_ref}` " <>
+            "(#{short(facts.base_sha)}), but the forge REFUSED to mark it merged " <>
+            "(#{inspect(reason)}): nothing converged, escalated"
+        )
+
+        {:error, {:merge, {:head_in_base_unmarked, Map.put(facts, :refusal, reason)}}}
+    end
+  end
+
+  defp short(sha), do: String.slice(sha, 0, 12)
 
   defp converge_postconditions(%Seal{} = seal, body, signature) do
     %Seal{forge: forge, repo: repo, pr_number: pr_number, issue_n: issue_n} = seal
     %Seal{producer: producer, forge_opts: forge_opts, opts: opts} = seal
 
-    decision = Fleet.Forge.Client.as_role(forge_opts, gatekeeper_role())
+    decision = Fleet.Forge.Client.as_role(forge_opts, repo, gatekeeper_role())
 
     # Space comment and close to reduce same-second feed ties.
     Fleet.Forge.WriteSpacing.gap(opts)
@@ -258,6 +404,7 @@ defmodule Fleet.Pilot.MergeAndPromote do
     # Reap at merge, not round completion: ticket-scoped producers retain rework context.
     # PodReaper leaves project-scoped producers alive; reaping exceptions can propagate.
     _ = reap_ticket_producer(repo, issue_n, producer)
+    _ = clear_trial_branches(forge, repo, issue_n, forge_opts, close_result)
 
     case close_result do
       :ok ->
@@ -270,6 +417,26 @@ defmodule Fleet.Pilot.MergeAndPromote do
 
   defp reap_ticket_producer(repo, issue_n, producer),
     do: Fleet.Pilot.PodReaper.reap_producer(repo, issue_n, producer)
+
+  # The delivered ticket's trial branches go with it (`Fleet.Forge.TrialBranches`); after the
+  # reap, so no producer starts another. A run still live on one is logged: the forge cannot
+  # cancel it. Raw forge options: the system account, not the decision
+  # rail. Only a closed ticket's: a close that failed leaves the ticket open, and its trials too.
+  defp clear_trial_branches(forge, repo, issue_n, forge_opts, :ok) do
+    left =
+      Fleet.Forge.TrialBranches.clear_ticket(forge, forge_actions(), repo, issue_n, forge_opts)
+
+    if left.branches_left != [] or left.runs_left != [] do
+      Logger.warning(
+        "MergeAndPromote: #{repo}##{issue_n} closed, trial leftovers — branches not deleted " <>
+          "#{inspect(left.branches_left)}, runs not cancelled #{inspect(left.runs_left)}"
+      )
+    end
+
+    left
+  end
+
+  defp clear_trial_branches(_forge, _repo, _issue_n, _forge_opts, _close_failed), do: :open
 
   @doc """
   For a PR already observed merged, attempts stage/merged, explicit close, worktree
@@ -299,6 +466,7 @@ defmodule Fleet.Pilot.MergeAndPromote do
     _ = worktree_sync().sync(repo, Keyword.fetch!(opts, :base_branch))
 
     _ = reap_ticket_producer(repo, issue_n, Keyword.get(opts, :producer, ""))
+    _ = clear_trial_branches(forge, repo, issue_n, forge_opts, close_result)
 
     case close_result do
       :ok -> :ok
@@ -461,8 +629,10 @@ defmodule Fleet.Pilot.MergeAndPromote do
     end
   end
 
-  defp do_merge(forge, repo, pr_number, opts, method) do
-    case forge.merge_pr(repo, pr_number, Keyword.put(opts, :method, method)) do
+  # Always a merge commit: the PR's commits land as they were delivered, never replayed (a rebase
+  # rewrites them once main has moved, and dropped conflict-resolution merges on Gitea 1.26.1).
+  defp do_merge(forge, repo, pr_number, opts) do
+    case forge.merge_pr(repo, pr_number, Keyword.put(opts, :method, "merge")) do
       :ok -> :ok
       {:ok, _} -> :ok
       {:error, reason} -> {:error, {:merge, reason}}
@@ -521,9 +691,9 @@ defmodule Fleet.Pilot.MergeAndPromote do
 
   @doc """
   Builds the promotion text from supplied observations: approver logins, empty list
-  or `:unreadable`; provenance status; merge method; and probe status. It performs no
-  verification. Empty approvals are rendered as a zero-judge card, although that list
-  alone does not establish the card's configuration. Defaults assume provenance passed.
+  or `:unreadable`; provenance status; and probe status. It performs no verification. Empty
+  approvals are rendered as a zero-judge card, although that list alone does not establish the
+  card's configuration. Defaults assume provenance passed.
   """
   @spec promote_comment(
           integer(),
@@ -531,7 +701,6 @@ defmodule Fleet.Pilot.MergeAndPromote do
           String.t(),
           [String.t()] | :unreadable,
           :ok | {:skipped, term()},
-          String.t(),
           :probed | :unprobed | :unknown
         ) :: String.t()
   def promote_comment(
@@ -540,7 +709,6 @@ defmodule Fleet.Pilot.MergeAndPromote do
         producer,
         approvers \\ [],
         wall \\ :ok,
-        method \\ "rebase",
         probe \\ :unknown
       ) do
     """
@@ -548,18 +716,39 @@ defmodule Fleet.Pilot.MergeAndPromote do
 
     - **Livrée par** : `#{producer}` — PR ##{pr_number} (le producteur a codé, le système a poussé).
     - #{validation_line(approvers, wall)}#{probe_note(approvers, probe)}
-    - **Fusionnée par** : le **rail merge** (`chief`), #{merge_method_line(method)}.
+    - **Fusionnée par** : le **rail merge** (`chief`), en `merge` (les commits de la PR arrivent tels qu'ils ont été livrés, avec un commit de fusion ; aucun n'est réécrit).
     - **Promue par** : le **rail décision** (`gatekeeper`) — ce commentaire est son acte, et ce ticket sera fermé juste après.
     #{interim_note(approvers)}
     """
   end
 
-  defp merge_method_line("merge"),
-    do:
-      "merge `merge` (commit de fusion : cette PR est passée par un **conflit résolu** — la " <>
-        "bulle sur main en est la trace)"
+  @doc """
+  The promotion text of the doc card's forced merge (`:forced_merge`): no jury, the bound and the
+  CI checked by the runtime on `head_sha`, merged by the system account forcing the protection.
+  """
+  @spec forced_promote_comment(
+          integer(),
+          integer(),
+          String.t(),
+          String.t(),
+          :ok | {:skipped, term()}
+        ) ::
+          String.t()
+  def forced_promote_comment(issue_n, pr_number, producer, head_sha, wall \\ :ok) do
+    """
+    ## ✅ Brique ##{issue_n} livrée et fusionnée — carte doc, sans juge
 
-  defp merge_method_line(_), do: "merge **rebase** (historique linéaire)"
+    - **Livrée par** : `#{producer}` — PR ##{pr_number} (le producteur a rédigé, le système a poussé).
+    - **Avis de** : personne — la carte `doc` ne pose **aucun juge**. Ce qui a été vérifié, par le runtime, sur la tête `#{String.slice(head_sha, 0, 12)}` : la CI du projet **verte**, le diff **dans la borne doc** que le projet déclare, et une tête **inchangée** depuis ces vérifications.#{forced_wall_note(wall)}
+    - **Fusionnée par** : le **compte système** (propriétaire de l'org, admin du dépôt), en `merge` **forcé** (`force_merge`, épinglé à la tête vérifiée) — la protection de `main` exige des approbations que cette carte ne produit pas ; aucune approbation n'a été posée.
+    - **Promue par** : le **rail décision** (`gatekeeper`) — ce commentaire est son acte, et ce ticket sera fermé juste après.
+    """
+  end
+
+  defp forced_wall_note(:ok), do: " Le mur de provenance a été franchi."
+
+  defp forced_wall_note({:skipped, why}),
+    do: " Le mur de provenance **n'a PAS tourné** (`#{inspect(why)}`)."
 
   # Unreadable reviews differ from an empty approval list; the latter is rendered as
   # zero-judge without consulting the card. Keep provenance status independent.

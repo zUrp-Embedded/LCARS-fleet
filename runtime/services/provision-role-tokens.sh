@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/provision-role-tokens.sh
-# AUTHOR: DrDree
-# STARDATE: 2026-07-05
-# STATUS: PROTO-V2 — pose idempotente des role-tokens forge (A4) : mint + ecriture <dir>/<role>.gitea_token + sonde
+# PROTO-V2 — pose idempotente des role-tokens forge (A4) : mint + ecriture <dir>/<role>.gitea_token + sonde
 #
 # Il minte les tokens des comptes de role sur UNE forge et les ecrit dans UN dossier — un jeu par
 # forge — rejouable a volonte.
@@ -28,10 +25,11 @@
 #
 # USAGE :
 #   provision-role-tokens.sh --forge URL --passwords-file /root/forge/roles.json \
-#                                                            # les 6 roles + le systeme = A4 complet
+#                                                            # les roles du defaut + le systeme
 #   provision-role-tokens.sh --forge URL --check             # sonde seule (nuke-drill)
 #   provision-role-tokens.sh --help                          # cette aide
-# Options : --tokens-dir DIR (defaut /opt/lcars/var/tokens) · --roles "a b c" (defaut : les 6) ·
+# Options : --tokens-dir DIR (defaut /opt/lcars/var/tokens) · --roles "a b c" (defaut : la liste
+#           de `ROLES` plus bas ; l'appelant passe celle de la machine, catalogues installes compris) ·
 #           --extra-token COMPTE:FICHIER (repetable — pour un token dont le compte n'est pas le nom de
 #             fichier ; aucun usager dans la recette) · --owner USER (defaut lcars-authority) ·
 #           --token-name NAME (defaut lcars-fleet) · -h|--help
@@ -52,11 +50,15 @@
 set -euo pipefail
 
 FORGE="${FORGE_BASE_URL:-}"
-# ⚠ LA RACINE SE DEMANDE, ELLE NE SE RECOPIE PAS. `LCARS_PRIVATE_DIR` est la SSoT
-# (`provision-lib.sh`) ; un litteral ici serait un SECOND endroit qui decide ou vivent les jetons,
-# et celui qui derive est toujours celui qu'on ne relit pas. Le defaut reste, pour un script qu'un
-# operateur lance a la main hors du rail.
-TOKENS_DIR="${LCARS_PRIVATE_DIR:-/opt/lcars/var/tokens}"
+# ⚠ LA RACINE SE DEMANDE, ELLE NE SE RECOPIE PAS. `LCARS_PRIVATE_DIR` est un FAIT de la machine
+# (`etc/facts.env`, ⚖ decision 3) ; un litteral ici serait un SECOND endroit qui decide ou vivent
+# les jetons, et celui qui derive est toujours celui qu'on ne relit pas. Le fait se lit meme quand
+# un operateur lance ce script a la main, hors du rail — c'est justement pour ce cas-la qu'il existe.
+FACTS_SH="${LCARS_FACTS_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/facts.sh}"
+[[ -r "$FACTS_SH" ]] || FACTS_SH=/opt/lcars/services/lib/facts.sh
+# shellcheck source=lib/facts.sh
+. "$FACTS_SH"
+TOKENS_DIR="$LCARS_PRIVATE_DIR"
 #
 # This list is locked FOUR ways by `roles.provisioning_locked` (strict equality: canon
 # catalogue == forge.tf local.roles == this ROLES == provision-lib.sh LCARS_ROLES) — a partial
@@ -64,23 +66,42 @@ TOKENS_DIR="${LCARS_PRIVATE_DIR:-/opt/lcars/var/tokens}"
 # check misses exactly that).
 ROLES="system_architect system_chief system_gatekeeper fleet_engineer fleet_scribe fleet_qualifier fleet_reviewer fleet_scoper fleet_vulcan"
 #
-OWNER="${LCARS_AUTHORITY_USER:-lcars-authority}"
-DIR_GROUP="${LCARS_FLEET_GROUP:-fleet}"
+OWNER="$LCARS_AUTHORITY_USER"
+DIR_GROUP="$LCARS_FLEET_GROUP"
 TOKEN_NAME="lcars-fleet"
-SCOPES="write:repository,write:issue"
+# `read:user` : le runtime vérifie l'AUTEUR RÉEL d'un marqueur de rôle et déduplique ses commentaires en
+# demandant à la forge le login du jeton (`GET /user`). Sans ce scope, Gitea répond 403 : le 2026-09-23,
+# 16 commentaires sont partis sans déduplication vérifiée, et un marqueur de rôle n'était jamais reconnu
+# comme signé par son rôle. Un scope de LECTURE, sur le compte lui-même.
+SCOPES="write:repository,write:issue,read:user"
 # ⚠ THE SYSTEM ACCOUNT'S SCOPES ARE WIDER THAN A ROLE'S, AND EACH ADDITION IS MEASURED:
 #
 #   write:organization  it creates the org repos; without it the token is valid and the creation
-#                       403s. Roles NEVER create one, so they stay minimal — a hijacked role token
-#                       must not be able to administer the org.
+#                       403s. The other roles never create one, so they stay minimal — a hijacked
+#                       role token must not be able to administer an org.
 #   write:user          NOT `read:user`: the system account owns the deck's OAuth2 client, and
 #                       registering one is a `/user/` WRITE (`required=[write:user]` without it).
 #                       Without the scope the container has no front door at all.
 #
 # Listing `read:user` too would be noise, not belt-and-braces: Gitea NORMALISES the pair and mints
 # `write:user` alone, which subsumes the read.
-SYSTEM_ACCOUNT="${LCARS_SYSTEM_ACCOUNT:-system_starfleet}"
+SYSTEM_ACCOUNT="$LCARS_SYSTEM_ACCOUNT"
 SYSTEM_SCOPES="$SCOPES,write:organization,write:user"
+# ⚠ ONE ROLE CREATES REPOSITORIES: THE ARCHITECT, AND ONLY IN THE ORG OF THE SAS (⚖ architecte,
+# 2026-11-15). A contribution waits for the captain's yes in a temporary repository of that org,
+# created and deleted by the architect's account with its ordinary token (`ProjectContribute.Sas`).
+# Measured on Gitea 1.26.1 (bench of #185): the owner of the org, under the minimal scope, gets
+# 403 on the creation, 201 with `write:organization`. The scope does not widen what the account may
+# do — its rights bound it: it is the only owner of the sas org (`instance/sas.tf`, `sas_owner`), a
+# `writers` member without `can_create_repos` in the catalogue orgs (`forge.tf`), and creating an
+# org is closed instance-wide (`allow_create_organization = false`). Every other role stays minimal.
+#
+# ⚠ AND A TOKEN ALREADY MINTED WITH THE MINIMAL SCOPE WOULD NEVER GAIN IT: a present and valid token
+# is kept. So the architect's is kept only when `GET /user/orgs` answers 200 — that read needs
+# `read:organization`, which `write:organization` subsumes and the minimal scope does not carry
+# (403). A narrower token is re-minted, which is how an installed machine converges.
+SAS_ACCOUNT="system_architect"
+SAS_SCOPES="$SCOPES,write:organization"
 PASSWORDS_FILE=""
 MASTER_TOKEN_FILE=""
 CHECK_ONLY=0
@@ -126,10 +147,11 @@ if [[ -n "$PASSWORDS_FILE" && ! -r "$PASSWORDS_FILE" ]]; then
   exit 1
 fi
 
-# ⚠ {200,403} = ALIVE, AND THE 403 IS THE TRAP: a narrowly-scoped token answers 403 on /user while
-# being perfectly alive, merely out of scope for THAT endpoint. Gitea authenticates first, THEN
-# refuses the scope. Only 401 means dead or revoked; anything else — 5xx, timeout, connection
-# failure — counts as undetermined and re-provisions. Never assume valid on a doubt.
+# ⚠ ONLY 200 IS A USABLE TOKEN. Every token carries `read:user` now, so `/user` must answer 200. A 403
+# is a token that is alive but minted with an older, narrower scope — the runtime cannot resolve its
+# login with it — and it is RE-MINTED, which is how machines provisioned before the scope converge.
+# 401 is dead or revoked; anything else — 5xx, timeout, connection failure — counts as undetermined
+# and re-provisions. Never assume valid on a doubt.
 #
 # ⚠ AND THE SECRET NEVER GOES IN ARGV: a password harvested from /proc re-mints tokens FOREVER, so
 # rotating a captured token repairs nothing.
@@ -147,7 +169,16 @@ token_valid() { # $1=token
   local code
   code="$(printf 'header = "Authorization: token %s"\n' "$(curl_cfg_escape "$1")" \
     | curl -K - -s -o /dev/null -w '%{http_code}' -m 10 "$FORGE/api/v1/user")"
-  [[ "$code" == "200" || "$code" == "403" ]]
+  [[ "$code" == "200" ]]
+}
+
+# The organization scope, read by its effect: `/user/orgs` answers 200 only to a token that carries
+# `read:organization` or what subsumes it. Same doubt rule as the probe above: only 200 counts.
+token_org_scoped() { # $1=token
+  local code
+  code="$(printf 'header = "Authorization: token %s"\n' "$(curl_cfg_escape "$1")" \
+    | curl -K - -s -o /dev/null -w '%{http_code}' -m 10 "$FORGE/api/v1/user/orgs")"
+  [[ "$code" == "200" ]]
 }
 
 # The key lookup is CASE-INSENSITIVE because Gitea resolves accounts that way — we align with the
@@ -163,16 +194,18 @@ CURL_AUTH_CFG=""
 # quel que soit le privilege. Ici le jeton sert a un `PATCH
 # /admin/users/<u>` ; le mint qui suit est une basic-auth de la CIBLE, seule forme jamais acceptee.
 force_password_for() { # $1=compte — pose un password neuf, le rend sur stdout
-  local account="$1" admin_tok pw
+  local account="$1" admin_tok pw code
   admin_tok="$(tr -d '[:space:]' < "$MASTER_TOKEN_FILE" 2>/dev/null)" || return 1
   [[ -n "$admin_tok" ]] || return 1
-  # MUR I4 (deploy/tests/idiom_walls) : la source est bornee EN TETE, la longueur par `cut`, qui
+  # MUR I4 (runtime/test/services/idiom_walls.bats) : la source est bornee EN TETE, la longueur par `cut`, qui
   # lit tout et ne ferme rien — un `head -c` en aval peut fermer le tuyau avant le dernier write.
   pw="$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-20)"
-  printf 'header = "Authorization: token %s"\nheader = "Content-Type: application/json"\nrequest = "PATCH"\ndata = "{\\"login_name\\":\\"%s\\",\\"source_id\\":0,\\"password\\":\\"%s\\",\\"must_change_password\\":false}"\n' \
+  # capturer puis tester : `| grep -q` sort au premier match, ferme le tuyau, et sous `pipefail` le
+  # SIGPIPE du producteur rend 141 — « refuse » sur une forge qui a dit 200
+  code="$(printf 'header = "Authorization: token %s"\nheader = "Content-Type: application/json"\nrequest = "PATCH"\ndata = "{\\"login_name\\":\\"%s\\",\\"source_id\\":0,\\"password\\":\\"%s\\",\\"must_change_password\\":false}"\n' \
     "$admin_tok" "$account" "$pw" \
-    | curl -K - -s -o /dev/null -m 15 -w '%{http_code}' "$FORGE/api/v1/admin/users/$account" \
-    | grep -q '^200$' || return 1
+    | curl -K - -s -o /dev/null -m 15 -w '%{http_code}' "$FORGE/api/v1/admin/users/$account")"
+  [[ "$code" == 200 ]] || return 1
   printf '%s' "$pw"
 }
 
@@ -187,6 +220,7 @@ set_auth_for() { # $1=role
     # Echec du PATCH : on ne conclut pas, on retombe sur le fichier — un master token peut etre
     # perime sans que les passwords poses a la creation le soient.
   fi
+  [[ -n "$PASSWORDS_FILE" ]] || return 1
   pwd="$(jq -r --arg r "$role" '
     to_entries[]
     | select((.key | ascii_downcase) == ($r | ascii_downcase))
@@ -214,17 +248,24 @@ for entry in "${ENTRIES[@]}"; do
   filename="${entry#*:}"
   file="$TOKENS_DIR/$filename"
 
-  # Differentiated scope (least privilege): the system account creates org repos → write:organization on
-  # top; roles stay at the minimal scope. Case-insensitive match (that is how Gitea resolves accounts).
+  # Differentiated scope (least privilege): the system account creates org repos and the architect
+  # the sas → write:organization on top; the other roles stay at the minimal scope.
+  # Case-insensitive match (that is how Gitea resolves accounts).
   entry_scopes="$SCOPES"
+  org_probe=0
   [[ "${account,,}" == "${SYSTEM_ACCOUNT,,}" ]] && entry_scopes="$SYSTEM_SCOPES"
+  if [[ "${account,,}" == "${SAS_ACCOUNT,,}" ]]; then entry_scopes="$SAS_SCOPES"; org_probe=1; fi
 
-  # Idempotence: a local token that is present AND valid → nothing to do.
+  # Idempotence: a local token that is present AND valid (AND, for the architect, org-scoped) →
+  # nothing to do.
   if [[ -r "$file" ]]; then
     tok="$(tr -d '[:space:]' < "$file")"
     if [[ -n "$tok" ]] && token_valid "$tok"; then
-      echo "OK    $account — token valide ($file)"
-      continue
+      if [[ "$org_probe" -eq 0 ]] || token_org_scoped "$tok"; then
+        echo "OK    $account — token valide ($file)"
+        continue
+      fi
+      echo "SCOPE $account — token valide SANS write:organization (minte avant le sas) : re-minte ($file)" >&2
     fi
   fi
 
@@ -262,7 +303,12 @@ for entry in "${ENTRIES[@]}"; do
   fi
 
   if ! token_valid "$tok"; then
-    echo "FAIL  $account — token obtenu mais sonde /user KO : 401, 5xx ou timeout (un scope restreint rend 403, qui compte comme vivant)" >&2
+    echo "FAIL  $account — token obtenu mais sonde /user KO : 403 (scope read:user absent), 401, 5xx ou timeout" >&2
+    fail=1
+    continue
+  fi
+  if [[ "$org_probe" -eq 1 ]] && ! token_org_scoped "$tok"; then
+    echo "FAIL  $account — token obtenu mais sonde /user/orgs KO : write:organization absent, 5xx ou timeout" >&2
     fail=1
     continue
   fi

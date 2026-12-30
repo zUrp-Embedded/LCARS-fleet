@@ -112,22 +112,25 @@ defmodule Fleet.Project.Onboard.Scaffold do
       "Cette carte declare n'avoir RIEN a prouver (ci: ignore) : ce vert est le recu du plancher " <>
         "CI / *, pas une preuve. N'y pose pas de suite — elle gaterait un livrable que personne n'attend."
 
+  # The template adds toolchains through scripts/ci recipes, not through the image: say so.
   defp ci_stance_line(_required),
     do:
-      "Remplace ce step par ta commande de test (## Test du CLAUDE.md), dans CE job — l'image porte " <>
-        "deja ta toolchain. Renommer le job EST le signal que ce projet a pose sa suite."
+      "Pose ta commande de test (## Test du CLAUDE.md) dans le run: de « Suite », dans CE job ; " <>
+        "les chaines d'outils qu'elle demande se posent avant elle par les recettes de scripts/ci " <>
+        "(scripts/ci/README.md). Renommer le job EST le signal que ce projet a pose sa suite."
 
   defp expand(content, vars) do
     Enum.reduce(vars, content, fn {k, v}, acc -> String.replace(acc, "${#{k}}", v) end)
   end
 
   @doc """
-  Adds missing template files under .gitea/workflows, returning sorted added paths.
-  Existing destination paths are skipped after an existence check; there is no exclusive-create
-  protection against concurrent writers.
+  Adds missing CI rail files (template files under .gitea/workflows and scripts/ci), returning
+  sorted added paths. Existing destination paths are skipped after an existence check; there is
+  no exclusive-create protection against concurrent writers.
 
-  Imported repositories need CI and probe workflows without replacing their README or other
-  project content, which main's full-face projection would overwrite.
+  Imported repositories need CI and probe workflows, and the scripts/ci tree the CI workflow calls
+  through its `shell:`, without replacing their README or other project content, which main's
+  full-face projection would overwrite.
   """
   @spec ci_workflows(Path.t(), String.t(), keyword()) ::
           {:ok, [String.t()]} | {:error, {:scaffold_write, String.t(), term()}}
@@ -138,7 +141,7 @@ defmodule Fleet.Project.Onboard.Scaffold do
     missing =
       for path <- face_files(root),
           rel = Path.relative_to(path, root),
-          String.starts_with?(rel, ".gitea/workflows/"),
+          ci_rail?(rel),
           not File.exists?(Path.join(dir, rel)),
           into: %{},
           do: {rel, expand(File.read!(path), vars)}
@@ -150,8 +153,8 @@ defmodule Fleet.Project.Onboard.Scaffold do
   end
 
   @doc """
-  Overwrites template-named CI workflow files and returns their sorted paths.
-  Workflows not named by the template are retained. A separate entry point keeps destructive
+  Overwrites template-named CI rail files (.gitea/workflows and scripts/ci) and returns their
+  sorted paths. Files not named by the template are retained. A separate entry point keeps destructive
   repair distinct from adoption's add-missing behavior; no justification is checked here.
   """
   @spec reset_ci_workflows(Path.t(), String.t(), keyword()) ::
@@ -163,7 +166,7 @@ defmodule Fleet.Project.Onboard.Scaffold do
     rail =
       for path <- face_files(root),
           rel = Path.relative_to(path, root),
-          String.starts_with?(rel, ".gitea/workflows/"),
+          ci_rail?(rel),
           into: %{},
           do: {rel, expand(File.read!(path), vars)}
 
@@ -172,6 +175,11 @@ defmodule Fleet.Project.Onboard.Scaffold do
       {:error, _} = err -> err
     end
   end
+
+  # The CI rail: the workflows, and scripts/ci, which the CI workflow calls through its `shell:`
+  # (the measuring wrapper) and whose recipes it names. A workflow posed without it would be red.
+  @ci_rail_dirs [".gitea/workflows/", "scripts/ci/"]
+  defp ci_rail?(rel), do: String.starts_with?(rel, @ci_rail_dirs)
 
   @doc """
   Writes a writer template subtree (ops or workshop).

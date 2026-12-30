@@ -106,6 +106,63 @@ defmodule Fleet.Spawner.PodWardenTest do
     end
   end
 
+  describe "reconcile_pod_dir_gc/4 — stale-epoch tombstones" do
+    @now 1_800_000_000
+    @week 7 * 24 * 3600
+    @ctx [now: @now, epoch: "boot-now"]
+
+    defp stale(pod_id, fields \\ []) do
+      pod_id
+      |> tomb("monitoring")
+      |> Map.merge(%{boot_id: "boot-before", lifetime: "pipe", last_active: @now - @week - 1})
+      |> Map.merge(Map.new(fields))
+    end
+
+    test "previous life, bounded, idle past 7 days → GC'd after the two-tick grace" do
+      {to_gc, suspects} = R.reconcile_pod_dir_gc([stale("p1")], s([]), s([]), @ctx)
+      assert to_gc == []
+      assert MapSet.equal?(suspects, s(["p1"]))
+
+      {to_gc, suspects} = R.reconcile_pod_dir_gc([stale("p1")], s([]), s(["p1"]), @ctx)
+      assert [%{pod_id: "p1"}] = to_gc
+      assert MapSet.equal?(suspects, s([]))
+    end
+
+    test "every bounded lifetime qualifies: one-shot, pipe, run" do
+      for lifetime <- ~w(one-shot pipe run) do
+        tombs = [stale("p1", lifetime: lifetime)]
+        assert {[%{pod_id: "p1"}], _} = R.reconcile_pod_dir_gc(tombs, s([]), s(["p1"]), @ctx)
+      end
+    end
+
+    test "idle exactly 7 days, or less → spared" do
+      for last_active <- [@now - @week, @now - 3600, @now] do
+        tombs = [stale("p1", last_active: last_active)]
+        assert {[], suspects} = R.reconcile_pod_dir_gc(tombs, s([]), s(["p1"]), @ctx)
+        assert MapSet.equal?(suspects, s([]))
+      end
+    end
+
+    test "forever, unknown lifetime, or unknown age → spared" do
+      for fields <- [[lifetime: "forever"], [lifetime: :unknown], [last_active: nil]] do
+        tombs = [stale("p1", fields)]
+        assert {[], _} = R.reconcile_pod_dir_gc(tombs, s([]), s(["p1"]), @ctx)
+      end
+    end
+
+    test "current epoch, empty or missing boot_id → spared" do
+      for fields <- [[boot_id: "boot-now"], [boot_id: ""], [boot_id: nil]] do
+        tombs = [stale("p1", fields)]
+        assert {[], _} = R.reconcile_pod_dir_gc(tombs, s([]), s(["p1"]), @ctx)
+      end
+    end
+
+    test "live pod of a previous life → spared" do
+      assert {[], suspects} = R.reconcile_pod_dir_gc([stale("p1")], s(["p1"]), s(["p1"]), @ctx)
+      assert MapSet.equal?(suspects, s([]))
+    end
+  end
+
   describe "JG-035 — une base de sockets illisible n'est pas une base vide" do
     @tag :tmp_dir
     test "base ILLISIBLE → tick saute, horloges de grace gelees", %{tmp_dir: tmp} do

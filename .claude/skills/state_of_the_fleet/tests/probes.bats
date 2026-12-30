@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: .claude/skills/state_of_the_fleet/tests/probes.bats
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — le gate de l'instrument de mesure
+# actif — le gate de l'instrument de mesure
 #
 # These test the probes' CONTRACT, never the fleet's state: the state varies by definition, the
 # contract must not. A diagnostic toolkit that is itself unmeasured is the thing this toolkit exists

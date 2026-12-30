@@ -5,7 +5,10 @@ defmodule Fleet.Credentials.ForgeIdentity do
   Spawn and check policy share identity constants here to avoid mismatched emails.
 
   Normally Human.current/0 resolves the runtime OS user. Name comes from global Git config,
-  then that login's GECOS, then login; email comes from global Git config, then login@hostname.
+  then that login's GECOS, then login; email comes from global Git config, then the login's forge
+  account address, `login@lcars.local` — the address every forge account is provisioned with
+  (`forge-recipe/forge.tf`, `instance/accounts.tf`, `deploy/lib/forge-bootstrap.sh`). Never the
+  hostname: `login@<hostname>` maps to no account, on the forge or anywhere else.
   These are bounded command reads, not a catalogue membership or user-existence check.
   An explicit human does not switch the OS user whose global Git config is read.
 
@@ -14,10 +17,10 @@ defmodule Fleet.Credentials.ForgeIdentity do
   legitimate commit. OS-derived config/GECOS fields and explicit identity fields strip ASCII
   controls; human fallbacks and the application override do not receive that sanitization.
 
-  Local identity policy is shared with the launcher and commit gate. Git-native mode admits
-  the human email; payload mode also admits system_email/0 for the system committer.
-  External publication is separate: bin/publish-transform.sh rewrites role trailers using
-  bin/<vendor>_launch.identity and system-authored commits toward the human committer.
+  Local identity policy is shared with the launcher and commit gate. A pod's deliverable admits
+  the human email alone; a face that also carries the system's own commits adds system_email/0.
+  External publication is separate: `lcars publish run` publishes a tree as ONE new commit under
+  the human's public identity, and refuses a message that carries an internal attribution.
   """
 
   @role_email_domain "lcars.local"
@@ -72,19 +75,53 @@ defmodule Fleet.Credentials.ForgeIdentity do
   end
 
   @doc """
-  Identity emails accepted by the commit-identity gate depending on the mode. `git_native` → the human
-  alone (they commit); `payload` → the human (author) + system (committer).
+  The `prepare-commit-msg` hook that makes the role's trailer (`coauthor_trailer/1`) the LAST
+  paragraph of every commit message: installed in the clones the engine makes, and handed to a
+  bwrap pod that writes a workshop face, in that face only (`includeIf` of the pod's global
+  config, `Fleet.Spawner.Pod.LaunchSpec`). Git runs it even with --no-verify; the pod can defeat
+  it, so it is a cooperative default and the delivery gate remains the barrier. `$(cat)` strips
+  trailing newlines, so the printf yields EXACTLY one blank line before the trailer, which makes
+  it a git TRAILER BLOCK and not prose. The trailer is quoted for the shell whatever the role
+  holds.
   """
-  @spec allowed_emails(:git_native | :payload, String.t()) :: [String.t()]
-  def allowed_emails(:git_native, human_email), do: [human_email]
-  def allowed_emails(:payload, human_email), do: [human_email, @system_email]
+  @spec trailer_hook(String.t()) :: String.t()
+  def trailer_hook(role) when is_binary(role) do
+    quoted = "'" <> String.replace(coauthor_trailer(role), "'", ~S('\'')) <> "'"
+
+    """
+    #!/bin/sh
+    # LCARS — the role trailer is the LAST paragraph of every commit message.
+    set -e
+    msg="$1"
+    trailer=#{quoted}
+    last=$(grep -v '^[[:space:]]*$' "$msg" | tail -n 1 || true)
+    if [ "$last" = "$trailer" ]; then
+      exit 0
+    fi
+    body=$(cat "$msg")
+    printf '%s\\n\\n%s\\n' "$body" "$trailer" > "$msg"
+    """
+  end
 
   @doc """
-  System identity (committer in payload mode). The system IS NOT the human: it
-  materializes the commit, the author stays the human.
+  System identity, for the commits the runtime authors itself (onboarding scaffolds, ops objects,
+  a scratchpad note, a merge of the forge on a face). It never commits a pod's deliverable.
   """
   @spec system_email() :: String.t()
   def system_email, do: @system_email
+
+  @doc """
+  The identities a workshop face's commits carry: the system's (its notes, its alignment merges)
+  and the human's, whose architect commits there. The human's when it resolves; the system's
+  always.
+  """
+  @spec workshop_emails() :: [String.t()]
+  def workshop_emails do
+    case human_identity() do
+      {:ok, %{email: email}} when is_binary(email) and email != "" -> [@system_email, email]
+      _ -> [@system_email]
+    end
+  end
 
   @doc """
   Returns the system name/email for runtime-authored commits (for example onboarding scaffolds).
@@ -92,6 +129,11 @@ defmodule Fleet.Credentials.ForgeIdentity do
   """
   @spec system_identity() :: %{name: String.t(), email: String.t()}
   def system_identity, do: %{name: @system_name, email: @system_email}
+
+  @doc "The address a login's forge account is provisioned with: `login@lcars.local`."
+  @spec forge_email(String.t()) :: String.t()
+  def forge_email(login) when is_binary(login),
+    do: "#{strip_control(login)}@#{@role_email_domain}"
 
   @doc """
   Builds the role trailer email after stripping ASCII controls; does not validate email syntax
@@ -136,11 +178,12 @@ defmodule Fleet.Credentials.ForgeIdentity do
         {:ok, %{name: strip_control(name), email: strip_control(email)}}
 
       _ ->
-        name =
-          sanitize_identity(git_config("user.name")) || sanitize_identity(gecos_name(human)) ||
-            human
+        read = Keyword.get(opts, :git_config, &git_config/1)
 
-        email = sanitize_identity(git_config("user.email")) || "#{human}@#{hostname()}"
+        name =
+          sanitize_identity(read.("user.name")) || sanitize_identity(gecos_name(human)) || human
+
+        email = sanitize_identity(read.("user.email")) || forge_email(human)
         {:ok, %{name: name, email: email}}
     end
   end
@@ -177,11 +220,6 @@ defmodule Fleet.Credentials.ForgeIdentity do
     end
   rescue
     _ -> nil
-  end
-
-  defp hostname do
-    {:ok, h} = :inet.gethostname()
-    List.to_string(h)
   end
 
   defp blank_to_nil(nil), do: nil

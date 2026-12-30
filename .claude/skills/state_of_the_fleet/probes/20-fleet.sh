@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/20-fleet.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 20 : l'etat du daemon
+# actif — sonde 20 : l'etat du daemon
 #
 # RELAYS, does not re-implement. `Fleet.API.Readiness.deep/0` already IS an operational read-model
 # with a per-subsystem vocabulary and defensive probes (an exception folds into `degraded` rather

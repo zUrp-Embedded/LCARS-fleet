@@ -41,6 +41,37 @@ defmodule Fleet.Pilot.ArchWakeTest do
     end
   end
 
+  describe "the mandate carries the queue it holds up" do
+    # 2026-09-23: #17 blocked while the architect held #12's mandate; nothing told it anything waited.
+    test "the escalations waiting behind the offered one are NAMED in its mandate" do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pilot_arch_deliverable_fetch, fn _r, _n ->
+        {:ok, []}
+      end)
+
+      awaits = MapSet.new([{"fleet/alpha", 17}, {"fleet/alpha", 12}, {"fleet/alpha", 19}])
+
+      assert :offered =
+               ArchWake.offer_then_wake(CapturingQueue, OkSpawner, awaits, "test",
+                 ensure: ensure_noop()
+               )
+
+      assert_received {:mandate, attrs}
+      assert attrs.metadata["number"] == 12
+      assert attrs.brief =~ "En attente derrière celle-ci : #17, #19"
+      assert attrs.brief =~ "`issue_retire`"
+    end
+
+    test "INVERSE TWIN — alone in the queue, the mandate names nothing behind it" do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pilot_arch_deliverable_fetch, fn _r, _n ->
+        {:ok, []}
+      end)
+
+      assert :offered = offer(CapturingQueue, OkSpawner)
+      assert_received {:mandate, attrs}
+      refute attrs.brief =~ "En attente derrière"
+    end
+  end
+
   describe "the mandate SAYS whether the deliverable can be read" do
     # The mandate must distinguish available, absent and unreadable deliverables;
     # otherwise the architect may arbitrate without knowing what it could not read.
@@ -70,6 +101,25 @@ defmodule Fleet.Pilot.ArchWakeTest do
       assert brief =~ "`submit_result`"
       assert brief =~ "ET RIEN D'AUTRE"
       refute brief =~ "réponds (`issue_comment`)"
+    end
+
+    test "the escalation mandate says which gesture holds in which case" do
+      brief = mandate({:ok, []}) |> String.replace(~r/\s+/, " ")
+
+      # A judge of the deliverable, a blocked producer, a terminal error: the arbitration.
+      assert brief =~
+               "Un juge du livrable (de la PR ou d'une étape), un producteur bloqué, une erreur " <>
+                 "terminale : dis-la par `issue_arbitrate`"
+
+      assert brief =~ "chaque worker dispatché ensuite sur ce ticket la reçoit dans son ordre"
+      # The brief's judge: the brief, rewritten; the arbitration is refused there.
+      assert brief =~
+               "Le juge du brief : la réponse est le brief, corrige+re-délègue (`issue_create` " <>
+                 "avec `supersedes: 7`), `issue_arbitrate` y est refusé."
+
+      # A comment speaks to the humans: it is no longer a way to reach a worker.
+      assert brief =~ "un `issue_comment` est un mot aux humains, il n'atteint aucun worker"
+      refute brief =~ "dis ta décision sur le fil (`issue_comment`)"
     end
 
     test "refs fetched → the mandate NAMES them and tells the arch to look before arbitrating" do
@@ -132,6 +182,83 @@ defmodule Fleet.Pilot.ArchWakeTest do
 
     test "pending arch, wake reaches → :woken_pending" do
       assert :woken_pending = offer(PendingTaskQueue, OkSpawner)
+    end
+  end
+
+  describe "a brief sent back by its judge is offered as a rewrite" do
+    defp rewrite_mandate(awaits) do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pilot_arch_deliverable_fetch, fn _r, _n ->
+        flunk("a rewrite mandate reads no deliverable")
+      end)
+
+      assert :offered =
+               ArchWake.offer_then_wake(CapturingQueue, OkSpawner, awaits, "test",
+                 ensure: ensure_noop()
+               )
+
+      assert_received {:mandate, attrs}
+      attrs
+    end
+
+    test "the mandate asks for the rewrite and the one-line report, not an arbitration" do
+      attrs = rewrite_mandate({"fleet/alpha", 7, :brief_redirect})
+
+      assert attrs.brief =~ "Le juge du brief renvoie l'issue `#7`"
+      assert attrs.brief =~ "`supersedes: 7`"
+      assert attrs.brief =~ "en une ligne"
+      refute attrs.brief =~ "Arbitrage requis"
+      refute attrs.brief =~ "tranche avec ton humain"
+    end
+
+    test "INVERSE TWIN — an escalation keeps the arbitration mandate" do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pilot_arch_deliverable_fetch, fn _r, _n ->
+        {:ok, []}
+      end)
+
+      assert :offered =
+               ArchWake.offer_then_wake(
+                 CapturingQueue,
+                 OkSpawner,
+                 {"fleet/alpha", 7, :escalation},
+                 "test",
+                 ensure: ensure_noop()
+               )
+
+      assert_received {:mandate, attrs}
+      assert attrs.brief =~ "Arbitrage requis"
+      refute attrs.brief =~ "Le juge du brief renvoie"
+    end
+
+    test "in a mixed queue, the offered ticket's own kind picks the mandate" do
+      awaits =
+        MapSet.new([
+          {"fleet/alpha", 12, :brief_redirect},
+          {"fleet/alpha", 9, :escalation},
+          {"fleet/alpha", 30, :brief_redirect}
+        ])
+
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pilot_arch_deliverable_fetch, fn _r, _n ->
+        {:ok, []}
+      end)
+
+      assert :offered =
+               ArchWake.offer_then_wake(CapturingQueue, OkSpawner, awaits, "test",
+                 ensure: ensure_noop()
+               )
+
+      assert_received {:mandate, attrs}
+      assert attrs.metadata["number"] == 9
+      assert attrs.brief =~ "Arbitrage requis"
+      assert attrs.brief =~ "En attente derrière celle-ci : #12, #30"
+    end
+
+    test "the smallest number is offered, whatever the kinds" do
+      attrs =
+        rewrite_mandate(
+          MapSet.new([{"fleet/alpha", 40, :escalation}, {"fleet/alpha", 3, :brief_redirect}])
+        )
+
+      assert attrs.metadata["number"] == 3
     end
   end
 end

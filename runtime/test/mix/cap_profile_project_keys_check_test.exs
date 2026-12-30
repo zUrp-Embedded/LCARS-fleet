@@ -101,7 +101,7 @@ defmodule Mix.Tasks.Lcars.Contracts.CapProfileProjectKeysCheckTest do
 
     test "une cle du SCHEMA que le resolveur n'ecrit pas reste legitime" do
       # Catalogue-only options need not be written by the resolver; inclusion is not equality.
-      props = %{"repo_path" => %{}, "branch_isolation" => %{}, "reference_repo_path" => %{}}
+      props = %{"repo_path" => %{}, "branch_isolation" => %{}, "catalogue_only_option" => %{}}
 
       assert %{status: :pass} = check(props, ["repo_path" | runtime()])
     end
@@ -112,8 +112,8 @@ defmodule Mix.Tasks.Lcars.Contracts.CapProfileProjectKeysCheckTest do
       r = Tools.check_cap_profile_project_keys(File.cwd!())
 
       assert r.status == :pass
-      assert r.note =~ "4 catalogue keys"
-      assert r.note =~ "4 runtime-injected"
+      assert r.note =~ "3 catalogue keys"
+      assert r.note =~ "5 runtime-injected"
     end
   end
 end

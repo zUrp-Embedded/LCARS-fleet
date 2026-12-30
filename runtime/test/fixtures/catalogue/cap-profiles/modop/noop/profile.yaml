@@ -1,0 +1,5 @@
+# noop modop — TEST FIXTURE, out of the shipped catalogue with the gk-smoke card that named it:
+# an empty identity overlay, `compose(role, ["noop"])` leaves the role's cap-profile unchanged.
+# A cap-profiles root that wants it carries it under `<cap-profiles>/modop/` (root_dir does not
+# resolve the `modop/noop` sibling). Nothing composes it today.
+{}

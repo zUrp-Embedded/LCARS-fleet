@@ -6,6 +6,23 @@ metadata:
   name: gatekeeper
   # vitrine: Il scelle | Il vérifie que l'arbre fusionné est bien celui qui a été jugé, et scelle la décision de promotion. C'est aussi lui qu'on appelle quand un jugement ne tranche pas.
   containment: bwrap
+  # ⚠ RESEAU OUVERT, PAR DECISION (⚖ user 2026-09-17) — et la mecanique d'egress reste ENTIERE.
+  # Mesure sur le banc beta : quatre roles butaient sur le proxy (`pypi.org`,
+  # `raw.githubusercontent.com`, `github.com`), et une liste d'hotes deplace la friction sur
+  # l'humain au lieu de la supprimer : un role qui cherche, construit ou verifie ne peut pas
+  # declarer d'avance ce qu'il lira.
+  #
+  # CE QUE CA NE RETIRE PAS : le pod garde SON namespace reseau, sans aucune route vers l'exterieur ;
+  # il sort par son proxy CONNECT, ne resout aucun nom lui-meme, et une requete hors tunnel reste
+  # refusee. Le mur, le proxy, les hotes du vendor, les hotes converges : tout est en place.
+  #
+  # CE QUE CA RETIRE, ET IL FAUT LE SAVOIR : le mur d'hotes tenait aussi ce pod a l'ecart du
+  # loopback de la MACHINE (la forge, l'API du BEAM, le deck) et du LAN — le proxy compose depuis le
+  # reseau de l'hote, et `open` accepte n'importe quel hote et n'importe quel port.
+  #
+  # REFERMER EST UNE LIGNE : `network: egress` ici, et `scope.egress_hosts` nomme les hotes. Le
+  # defaut du code reste `vendor-only`, ferme — c'est ce fichier qui ouvre, pas le moteur.
+  network: open
   # Role identity coordinates, read by the session_id builder (single source of the WHAT).
   # PER-PROJECT (reorg 2026-07-19, cf. DESIGN-carte-des-roles §7): the gatekeeper is a project-bound
   # ONE-SHOT judge, spawned per gate eval by GatekeeperEscalation — the old fleet-level resident
@@ -29,20 +46,22 @@ spec:
       - Glob
       # GENERIC Bash (inspect the deliverable: git diff/log/show + shell). A SCOPED
       # pattern-list is incompatible with --permission-mode default (off-pattern command
-      # -> prompt -> hang). Real enforcement = the MOUNT (RO/RW) + git_ops_denied
-      # (push -> `Bash(git push:*)` hard-denied = forge-blind).
+      # -> prompt -> hang). Real enforcement = the MOUNT (RO/RW) + the absence of any forge
+      # token (forge-blind); git_ops_denied (push/commit as `Bash(git <op>:*)` patterns) is a
+      # denial `git -C . push` escapes, not a wall.
       - Bash
-      # Wake rail (Monitor loaded via ToolSearch at boot) — required in --permission-mode default.
+      # Monitor (loaded via ToolSearch) watches a background process; the wake itself needs no tool.
       - Monitor
       - ToolSearch
       # Judgment report: Write/Edit BOUNDED by the RW MOUNT (RO/RW zones shaped per pod),
-      # not by the tool-list; the forge stays out of reach (push denied + forge-blind below).
+      # not by the tool-list; no forge write (no forge credential, below; this role is
+      # `network: open`, so the credential is the only barrier).
       - Write
       - Edit
-      # No git push/commit/mv/tag, no `tea issues edit/close/comment` — forge-blind
-      # barrier: the gatekeeper hands off its verdict via `submit_result`
+      # No git push/commit/mv/tag, no `tea issues edit/close/comment` — forge-blind:
+      # the gatekeeper hands off its verdict via `submit_result`
       # (fleet-control channel); the SYSTEM writes `verdict.json` + pushes + routes.
-      # The pod NEVER touches the forge. See git_ops_denied.
+      # The pod holds no forge credential; git_ops_denied states the rule, it does not hold it.
     disallowedTools:
       - web_search
       - web_fetch
@@ -57,10 +76,11 @@ spec:
       - WebSearch
       - WebFetch
     # Destructive patterns come from the universal baseline (`baseline/git-denied.yaml`,
-    # intangible) — not duplicated here. `push` = the MECHANICAL forge-blind barrier:
-    # `Bash(git push:*)` stays denied even if re-added to allowedTools (defense in
-    # depth, same as engineer).
-    git_ops_denied: [push]
+    # intangible) — not duplicated here. `push`: `Bash(git push:*)` stays denied even if
+    # re-added to allowedTools (defense in depth, same as engineer; the forge-blind barrier is
+    # the absence of a token). `commit`: a judge's output is a payload; it never moves the head
+    # it judges.
+    git_ops_denied: [push, commit]
   knowledge:
     skills: []
     monk_registry: null

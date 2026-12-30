@@ -86,7 +86,9 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
   test "ci_workflows/3: pose les DEUX workflows sur un depot qui n'en a aucun", %{tmp_dir: dir} do
     assert {:ok, added} = Scaffold.ci_workflows(dir, "importe", [])
 
-    assert added == [".gitea/workflows/ci.yml", ".gitea/workflows/probe-test-relevance.yml"]
+    assert Enum.filter(added, &String.starts_with?(&1, ".gitea/")) ==
+             [".gitea/workflows/ci.yml", ".gitea/workflows/probe-test-relevance.yml"]
+
     assert File.exists?(Path.join(dir, ".gitea/workflows/ci.yml"))
 
     # run_probe needs the shipped probe workflow as well as the CI workflow.
@@ -101,7 +103,7 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
 
     assert ci =~ "recu du plancher"
 
-    refute ci =~ "Remplace ce step par ta commande de test"
+    refute ci =~ "Pose ta commande de test"
   end
 
   test "carte AVEC CI : le vert est un placeholder, et le rail invite a poser la suite",
@@ -109,7 +111,7 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
     assert {:ok, _} = Scaffold.ci_workflows(dir, "serieux", ci_stance: :required)
     ci = File.read!(Path.join(dir, ".gitea/workflows/ci.yml"))
 
-    assert ci =~ "Remplace ce step par ta commande de test"
+    assert ci =~ "Pose ta commande de test"
     refute ci =~ "recu du plancher"
   end
 
@@ -119,7 +121,7 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
     assert {:ok, _} = Scaffold.ci_workflows(dir, "inconnu", [])
     ci = File.read!(Path.join(dir, ".gitea/workflows/ci.yml"))
 
-    assert ci =~ "Remplace ce step par ta commande de test"
+    assert ci =~ "Pose ta commande de test"
     refute ci =~ "recu du plancher"
   end
 
@@ -152,7 +154,8 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
 
     assert {:ok, added} = Scaffold.ci_workflows(dir, "importe", [])
 
-    assert added == [".gitea/workflows/probe-test-relevance.yml"]
+    refute ".gitea/workflows/ci.yml" in added
+    assert ".gitea/workflows/probe-test-relevance.yml" in added
     assert File.read!(mine) == "name: CI\n# le mien\n"
   end
 
@@ -201,7 +204,7 @@ defmodule Fleet.Project.Onboard.ScaffoldTest do
     workflow = Path.join(dir, ".gitea/workflows/ci.yml")
     assert File.exists?(workflow)
     # Runner variables expand at job time, not scaffold time.
-    assert File.read!(workflow) =~ "${GITHUB_REPOSITORY}"
+    assert File.read!(workflow) =~ "${GITHUB_REPOSITORY:-}"
 
     # The placeholder job name lets readers distinguish shipped CI from a project's test harness.
     assert File.read!(workflow) =~ "no-harness-yet:"

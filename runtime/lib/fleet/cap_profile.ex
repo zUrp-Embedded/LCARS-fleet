@@ -314,7 +314,7 @@ defmodule Fleet.CapProfile do
 
   # Dispatch supplies these keys after schema validation. Keeping them out of the
   # catalogue schema avoids authoring values that dispatch would silently overwrite.
-  @runtime_project_keys ~w(repo base_sha gate_base_sha pr_base_branch)
+  @runtime_project_keys ~w(repo base_sha gate_base_sha pr_base_branch resumed_branch)
 
   @doc """
   Lists runtime project keys excluded from the catalogue schema. The contracts check
@@ -332,6 +332,48 @@ defmodule Fleet.CapProfile do
   @spec with_project(t(), map()) :: t()
   def with_project(%__MODULE__{spec: spec} = cap, project) when is_map(project),
     do: %{cap | spec: Map.put(spec, "project", stringify_keys(project))}
+
+  @doc """
+  The profile as the fleet's own seat: the delegate of the fleet's own project
+  (`Fleet.Layout.system_repo?/2`), launched on the host rather than in bwrap, because it reads
+  the machine its project runs on. It keeps a home of its own under its pod directory, where its
+  conversation lives and resumes, and kill class 0, like starfleet: no harvest by class reaches it.
+
+  The seat has the hand on the machine (its human's sudo, the authority's forge tokens), so it runs
+  as an admin's own session would: `bypassPermissions` (no tool waits for a human's approval), and
+  the profile's own `git_ops_denied: [push]` is lifted — a denial it could walk around with a token
+  would only teach it to walk around. The universal baseline (force-push, `reset --hard`…) still
+  applies, and the forge's branch protection keeps `main`.
+
+  A derivation at spawn, not a catalogue profile: the role, its capabilities, its forge identity
+  and its pod ID stay the delegate's. `admiral` remains the only host-native profile of the canon.
+  """
+  @spec as_system_seat(t()) :: t()
+  def as_system_seat(%__MODULE__{metadata: meta, spec: spec} = cap) do
+    spec = spec || %{}
+
+    invocation =
+      (spec["invocation"] || %{})
+      |> Map.put("host_native", true)
+      |> Map.put("permission_mode", "bypassPermissions")
+
+    %{
+      cap
+      | metadata: (meta || %{}) |> Map.put("containment", "none") |> Map.put("system_seat", true),
+        spec: spec |> Map.put("invocation", invocation) |> without_push_denial()
+    }
+  end
+
+  defp without_push_denial(%{"scope" => %{"git_ops_denied" => denied} = scope} = spec)
+       when is_list(denied),
+       do: Map.put(spec, "scope", Map.put(scope, "git_ops_denied", denied -- ["push"]))
+
+  defp without_push_denial(spec), do: spec
+
+  @doc "Whether the profile was derived as the fleet's own seat (`as_system_seat/1`)."
+  @spec system_seat?(t()) :: boolean()
+  def system_seat?(%__MODULE__{metadata: %{"system_seat" => true}}), do: true
+  def system_seat?(%__MODULE__{}), do: false
 
   @doc """
   Returns `metadata.containment`, defaulting to sandboxed `"bwrap"` when absent.
@@ -398,7 +440,8 @@ defmodule Fleet.CapProfile do
   Returns the output-compression preference; absent/invalid values and non-profiles return true.
   Roles needing full output can opt out. `LaunchSpec.output_compression?/1` combines this
   with the fleet switch using AND, so the fleet cannot impose information loss on an opted-out
-  role. These policy helpers do not themselves install a compression hook.
+  role. True here does not compress a pod: `Fleet.Spawner.Pod.OutputCompression` also requires the
+  engineer role and a project the administrator activated.
   """
   @spec output_compression?(term()) :: boolean()
   def output_compression?(%__MODULE__{spec: spec}) when is_map(spec) do
@@ -490,8 +533,10 @@ defmodule Fleet.CapProfile do
 
   @doc """
   Returns the kill/harvest class encoded in the session ID's first nibble, in priority order:
-  role index zero → 0; project slot → 1; judge brief → 3; missing brief → 1 with a warning;
-  otherwise → 2. A valid role index is required (`role_index/1` raises otherwise).
+  the fleet's own seat (`as_system_seat/1`) or role index zero → 0; project slot → 1; judge brief
+  → 3; missing brief → 1 with a warning; otherwise → 2. A valid role index is required
+  (`role_index/1` raises otherwise). Class 0 is shared, the role slot is not: the two are separate
+  nibbles of the session ID.
 
   Project conversations take precedence over judge classification. Mission comes from
   `brief_kind`, not lifetime: both producers and judges can be disposable. The classes
@@ -503,6 +548,9 @@ defmodule Fleet.CapProfile do
   def kill_class(%__MODULE__{} = profile) do
     cond do
       role_index(profile) == 0 ->
+        0
+
+      system_seat?(profile) ->
         0
 
       # Project slots must survive routine judge harvesting, even for a judge profile.
@@ -558,35 +606,107 @@ defmodule Fleet.CapProfile do
   defdelegate forge_identity_roles(), to: Catalog
   defdelegate forge_identity_roles(dir), to: Catalog
 
-  @doc """
-  Resolves a role to `<tier>_<role>` for both provisioning and runtime forge requests.
-  System-roster membership fixes the system prefix even when a business catalogue overlays
-  that role; other roles use the first declaring installed catalogue's name.
-
-  Returns an error for an unknown role or a failed system-roster read. Unreadable business
-  rosters contribute no names. Invalid role syntax or logins over 40 bytes raise.
-  Successful maps are cached by installed roots and system root, not file contents.
+  @typedoc """
+  A role as the forge knows it: its catalogue and its name. A bare name stands for a system role
+  (`system_<role>`, shared by every catalogue) or for a role ONE installed catalogue declares.
   """
-  @spec forge_login(String.t()) :: {:ok, String.t()} | {:error, term()}
-  def forge_login(role) when is_binary(role) do
-    with {:ok, %{to_login: to_login}} <- login_maps() do
-      case Map.fetch(to_login, role) do
+  @type role_ref :: String.t() | {catalogue :: String.t(), role :: String.t()}
+
+  @system_tier "system"
+
+  @doc """
+  Resolves a role to `<tier>_<role>` for both provisioning and runtime forge requests. The key is
+  (catalogue, role): two catalogues can each declare an `engineer`, and each has its account.
+  System-roster membership fixes the system prefix even when a business catalogue overlays that
+  role, whatever catalogue is asked.
+
+  `{catalogue, role}` resolves in that catalogue (or the system roster); a catalogue that is not
+  installed (a repository outside the catalogue orgs) falls back to the bare name. A bare `role`
+  resolves a system role, or a role exactly one installed catalogue declares; declared by several,
+  it is `{:error, {:ambiguous_role, role, catalogues}}` — the caller names the catalogue (from the
+  repository in scope: `Fleet.Catalogue.role_key/2`). Unknown: `{:role_not_in_roster, ref}`;
+  anything else than a role reference: `{:not_a_role_ref, ref}`. A catalogue named `system` (the
+  system tier) is ignored and said.
+
+  A failed system-roster read is an error; unreadable business rosters contribute no names.
+  Invalid role syntax or logins over 40 bytes raise. Successful maps are cached by installed roots
+  and system root, not file contents.
+  """
+  @spec forge_login(role_ref()) :: {:ok, String.t()} | {:error, term()}
+  def forge_login(ref) do
+    with {:ok, maps} <- login_maps(), do: login_of(maps, ref)
+  end
+
+  # A catalogue that is not installed (a repository whose org is not a catalogue) names no roster:
+  # the bare name then resolves as it would alone — unambiguous or refused.
+  defp login_of(%{system: system} = maps, {catalogue, role})
+       when is_binary(catalogue) and is_binary(role) do
+    cond do
+      Map.has_key?(system, role) -> {:ok, Map.fetch!(system, role)}
+      MapSet.member?(maps.catalogues, catalogue) -> fetch_login(maps.to_login, {catalogue, role})
+      true -> login_of(maps, role)
+    end
+  end
+
+  defp login_of(%{system: system} = maps, role) when is_binary(role) do
+    case {Map.fetch(system, role), Map.get(maps.catalogues_of, role, [])} do
+      {{:ok, login}, _} -> {:ok, login}
+      {:error, [catalogue]} -> fetch_login(maps.to_login, {catalogue, role})
+      {:error, []} -> {:error, {:role_not_in_roster, role}}
+      {:error, several} -> {:error, {:ambiguous_role, role, several}}
+    end
+  end
+
+  defp login_of(_maps, ref), do: {:error, {:not_a_role_ref, ref}}
+
+  @doc """
+  Whether `catalogue` is an installed catalogue, as the login maps hold it (the cached view the
+  logins resolve against: a jury projection and a login read the same set).
+  """
+  @spec catalogue_installed?(String.t() | nil) :: boolean()
+  def catalogue_installed?(catalogue) when is_binary(catalogue) do
+    case login_maps() do
+      {:ok, %{catalogues: catalogues}} -> MapSet.member?(catalogues, catalogue)
+      {:error, _} -> false
+    end
+  end
+
+  def catalogue_installed?(_), do: false
+
+  @doc """
+  The login `role` has in catalogue `catalogue`, whether or not that catalogue is installed yet:
+  the system account for a system role, `<catalogue>_<role>` otherwise. For the roster of a
+  catalogue being enrolled (`Fleet.Roster.tfvars/1`), which the installed maps do not hold.
+  A failed system-roster read is an error; invalid role syntax or an over-long login raises.
+  """
+  @spec forge_login_in(String.t(), String.t()) :: {:ok, String.t()} | {:error, term()}
+  def forge_login_in(catalogue, role) when is_binary(catalogue) and is_binary(role) do
+    with {:ok, %{system: system}} <- login_maps() do
+      case Map.fetch(system, role) do
         {:ok, login} -> {:ok, login}
-        :error -> {:error, {:role_not_in_roster, role}}
+        :error -> {:ok, compose_login(catalogue, role)}
       end
     end
   end
 
+  defp fetch_login(to_login, key) do
+    case Map.fetch(to_login, key) do
+      {:ok, login} -> {:ok, login}
+      :error -> {:error, {:role_not_in_roster, key}}
+    end
+  end
+
   @doc """
-  Resolves a forge login case-insensitively using the same map as `forge_login/1`.
-  Unknown logins return `{:error, {:login_not_a_role, login}}`; map-building failures propagate.
-  Never return an unknown login as a role: that would admit foreign reviewers to the jury.
+  The `{catalogue, role}` behind a forge login, case-insensitively, from the same maps as
+  `forge_login/1` (`"system"` for a system role). Unknown logins return
+  `{:error, {:login_not_a_role, login}}`; map-building failures propagate. Never return an unknown
+  login as a role: that would admit foreign reviewers to the jury.
   """
-  @spec role_of_forge_login(String.t()) :: {:ok, String.t()} | {:error, term()}
+  @spec role_of_forge_login(String.t()) :: {:ok, {String.t(), String.t()}} | {:error, term()}
   def role_of_forge_login(login) when is_binary(login) do
     with {:ok, %{to_role: to_role}} <- login_maps() do
       case Map.fetch(to_role, String.downcase(login)) do
-        {:ok, role} -> {:ok, role}
+        {:ok, key} -> {:ok, key}
         :error -> {:error, {:login_not_a_role, login}}
       end
     end
@@ -613,38 +733,71 @@ defmodule Fleet.CapProfile do
     end
   end
 
-  # Resolve each declaring catalogue's tier; system membership overrides business overlays.
+  # Three maps: the system roles (one account each, whatever catalogue overlays them), the
+  # business roles keyed by (catalogue, role), and the reverse, login -> {catalogue, role}. A
+  # business role's catalogues are kept to tell a bare name that one catalogue declares from one
+  # several do. System membership overrides business overlays.
   defp build_login_maps do
     system_dir = Path.join(Catalogue.system_root(), Catalogue.rel(:cap_profiles))
 
     with {:ok, system_roster} <- forge_roster(system_dir) do
-      system_names = MapSet.new(system_roster, & &1.name)
+      system = Map.new(system_roster, &{&1.name, compose_login(@system_tier, &1.name)})
 
-      to_login =
-        Catalogue.installed_catalogues()
-        |> Enum.reduce(%{}, &catalogue_logins(&1, &2, system_names))
-        # The system roles themselves, for a deployment whose business catalogues declare none.
-        |> then(fn acc ->
-          Enum.reduce(system_roster, acc, &put_login(&2, &1.name, system_names, "system"))
-        end)
+      installed = business_catalogues()
+
+      to_login = Enum.reduce(installed, %{}, &catalogue_logins(&1, &2, system))
+
+      catalogues_of =
+        to_login
+        |> Enum.group_by(fn {{_cat, role}, _l} -> role end, fn {{cat, _role}, _l} -> cat end)
+        |> Map.new(fn {role, cats} -> {role, Enum.sort(cats)} end)
+
+      to_role =
+        Map.new(to_login, fn {key, l} -> {String.downcase(l), key} end)
+        |> Map.merge(Map.new(system, fn {r, l} -> {String.downcase(l), {@system_tier, r}} end))
+
+      catalogues = MapSet.new(installed, & &1.name)
 
       {:ok,
-       %{to_login: to_login, to_role: Map.new(to_login, fn {r, l} -> {String.downcase(l), r} end)}}
+       %{
+         system: system,
+         to_login: to_login,
+         catalogues: catalogues,
+         catalogues_of: catalogues_of,
+         to_role: to_role
+       }}
     end
   end
 
-  defp catalogue_logins(%{name: cat, root: root}, acc, system_names) do
+  # A catalogue named like the system tier would make `system_<role>` accounts and have its roles
+  # read as system roles (in every project's jury): it is no catalogue here, and it is said. The
+  # install door refuses the name; the default catalogue's boot check does too.
+  defp business_catalogues do
+    {reserved, installed} =
+      Enum.split_with(Catalogue.installed_catalogues(), &(&1.name == @system_tier))
+
+    Enum.each(reserved, fn %{root: root} ->
+      Logger.error(
+        "CapProfile: catalogue at #{root} is named #{inspect(@system_tier)}, the system tier's " <>
+          "name — IGNORED: no role of it has an account"
+      )
+    end)
+
+    installed
+  end
+
+  defp catalogue_logins(%{name: cat, root: root}, acc, system) do
     dir = Path.join(root, Catalogue.rel(:cap_profiles))
 
     case forge_roster(dir) do
-      {:ok, roster} -> Enum.reduce(roster, acc, &put_login(&2, &1.name, system_names, cat))
-      {:error, _} -> acc
-    end
-  end
+      {:ok, roster} ->
+        roster
+        |> Enum.reject(&Map.has_key?(system, &1.name))
+        |> Enum.reduce(acc, &Map.put_new(&2, {cat, &1.name}, compose_login(cat, &1.name)))
 
-  defp put_login(acc, role, system_names, catalogue) do
-    prefix = if MapSet.member?(system_names, role), do: "system", else: catalogue
-    Map.put_new(acc, role, compose_login(prefix, role))
+      {:error, _} ->
+        acc
+    end
   end
 
   defp compose_login(prefix, role) do

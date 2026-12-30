@@ -1,9 +1,9 @@
 # token_saver — brique vendorée
 
 **Date** : 2026-08-04
-**Dernière révision** : 2026-08-14
+**Dernière révision** : 2026-11-03
 **Statut** : actif — contrat de vendoring de la brique token_saver
-**Référencé par** : `THIRD_PARTY_NOTICES.md`, `update_vendor.sh`
+**Référencé par** : `THIRD_PARTY_NOTICES.md`, `update_vendor.sh`, `Fleet.Spawner.Pod.OutputCompression`, `runtime/bin/token_saver_hook.sh`
 
 **Dérivé de** : [`ppgranger/token-saver`](https://github.com/ppgranger/token-saver) @ `098873e04c6c49cbdc25c1c5f795986f5f170f16` — **Apache-2.0**
 
@@ -43,7 +43,7 @@ Compression d'output de commandes CLI **avant** son entrée dans le contexte de 
 
 Le précédent GitWand (`recode` en Elixir pur, décision « ni fork, ni dep npm — pas de pile Node ») ne s'applique pas : GitWand devait tourner **dans le BEAM**. token-saver s'exécute **dans le pod**, en sous-processus du hook Claude Code, exactement comme le bridge MCP stdio. Aucune pile nouvelle n'entre dans le runtime Elixir.
 
-Le précédent superpowers (`dep` + pin de version) ne s'applique pas non plus : il voyage par `LCARS_SKILLS_PLUGINS`, qui transporte des **skills**. token-saver n'expose aucune skill — il expose un **hook**, et **un pod ne peut pas exécuter de hook** : le sanctuaire ne monte que `plugins/` et `skills/`, `pod_settings_json/1` n'écrit aucune clé `hooks`, et le `.claude` humain est délibérément exclu *à cause* de ses hooks. Le tier `user` (`~/.claude/hooks/`) est exclu sans condition par `--setting-sources` — un hook déployé là ne tirerait jamais dans un pod (mesuré 2026-08-07).
+Le précédent superpowers (`dep` + pin de version) ne s'applique pas non plus : il voyage par `LCARS_SKILLS_PLUGINS`, qui transporte des **skills**. token-saver n'expose aucune skill — il expose un **hook**. Le sanctuaire ne monte que `plugins/` et `skills/`, le `.claude` humain est délibérément exclu *à cause* de ses hooks, et le tier `user` (`~/.claude/hooks/`) est exclu sans condition par `--setting-sources` (mesuré 2026-08-07) : aucun de ces véhicules ne porte un hook jusqu'à un pod. Le véhicule retenu est le fichier de réglages que la fleet écrit elle-même pour chaque pod (`.lcars/settings.json`, passé à `--settings`) — cf. § Câblage.
 
 ## Découpage retenu
 
@@ -108,35 +108,62 @@ Sans garde-fou, une mise à jour romprait ces ancrages **en silence** : `adapter
 
 ## Câblage
 
+**Désactivée par défaut.** Un pod n'est compressé que si les quatre conditions tiennent
+(`Fleet.Spawner.Pod.OutputCompression`) :
+
+| Condition | Où elle se dit | Défaut |
+|---|---|---|
+| le rôle est l'**engineer** | `OutputCompression` (`@roles`) — portée de l'essai : les juges, le scoper et le scribe lisent des diffs et des documents, les architectes et starfleet sont des sessions interactives | — |
+| la carte ne refuse pas | `spec.invocation.output_compression` (schéma cap-profile) | absent = ne refuse pas |
+| la fleet ne coupe pas | `:spawner_output_compression` | `true` = ne coupe pas |
+| **l'administrateur a activé le projet** | `output_compression_projects` de `/etc/lcars/fleet.json` (`Fleet.SystemConfig`, lu au démarrage) | `[]` = aucun |
+
+Composition par ET : ni la fleet ni l'administrateur ne peuvent imposer la compression à une carte qui
+la refuse. Activer lcars-fleet seul, puis redémarrer la fleet :
+
+```json
+{ "output_compression_projects": ["lcars-fleet"] }
 ```
-<aucun vehicule ne peut>      → PreToolUse / Bash → $HOME/.claude/hooks/token-saver-hook.sh
-(un pod ne charge ni hooks/ ni le tier user ; l'hote n'en cable aucun dans ses trois tiers)
-.claude/hooks/token-saver-hook.sh   shim : coupe, résout la brique, passe stdin
-    └→ lcars_hook.py          switch, décision de routage, réécriture de commande
-         └→ lcars_wrap.py     importe `adapter` (bootstrap) puis délègue à scripts/wrap.py
+
+Quand la décision est oui :
+
+```
+.lcars/settings.json du pod  → hooks.PreToolUse [matcher Bash] (Pod.Assets.pod_settings_json/4)
+  └→ <dossier du launcher>/token_saver_hook.sh <brique> '<préfixe refusé>'…
+       (runtime/bin, livré par etc/release.manifest ; dossier déjà monté en lecture seule)
+       └→ python3 -I -B <brique>/lcars_hook.py   switch, refus de la carte, routage, réécriture
+            └→ python3 -I -B <brique>/lcars_wrap.py '<cmd>'   importe `adapter`, délègue à scripts/wrap.py
 ```
 
-Le shim existe parce que les hooks sont déployés dans `~/.claude/hooks/` alors que la brique vit dans l'arbre : `$LCARS_ROOT` **n'est pas** dans l'environnement au runtime (vérifié). Le shim résout la brique parmi une liste de candidats, `LCARS_TOKEN_SAVER_HOME` en tête.
+- **La brique** est lue à `token_saver_home` de `/etc/lcars/fleet.json`, à défaut
+  `Fleet.Layout.token_saver_home/0` (`/opt/lcars/vendor/token_saver`). Elle est montée en **lecture
+  seule** à son propre chemin, **en dernier** dans `LCARS_POD_MOUNTS` : aucun montage inscriptible
+  d'un arbre englobant ne la recouvre. Le script d'appel vit à côté du launcher Claude, dossier que le
+  bac à sable monte déjà en lecture seule (ou sous `/usr`). Le pod ne peut réécrire ni l'un ni l'autre.
+- ⚠ **L'installeur ne pose pas encore la brique.** `PROV_EMBEDDED` (`deploy/installer-constants.env`)
+  embarque `etc services bin` du runtime, pas `vendor`, et l'image n'a aucun `COPY` de ce dossier.
+  Tant que rien ne la pose, l'administrateur nomme un arbre existant dans `token_saver_home`. Brique
+  absente, script absent : le pod part **non compressé**, et le journal le dit
+  (`OutputCompression: … launches UNCOMPRESSED — …`).
+- **Les refus de la carte voyagent avec le hook.** `Bash(git push --force:*)` devient le préfixe
+  `git push --force` ; une commande qui en mentionne un n'est jamais réécrite. Sans cela, la commande
+  réécrite (`python3 …/lcars_wrap.py 'git push --force'`) ne commencerait plus par le préfixe refusé,
+  et le `allow` du hook la laisserait passer. Un refus qu'aucun préfixe ne garde (`Bash` entier, un
+  joker au milieu) : pas de hook du tout.
+- **F4 reste fermé jusque dans le shell du pod.** Le hook et la commande réécrite tournent sous
+  `python3 -I -B` : ni `PYTHONPATH` ni le répertoire courant (le dépôt) ne sont lus, aucun bytecode
+  n'est écrit. Sans `-I`, un `json.py` du dépôt plus `PYTHONPATH` s'exécutait dans `lcars_wrap.py`
+  (mesuré 2026-11-03). Le reste de F4 est l'adapter : `.token-saver.json` jamais lu,
+  `TOKEN_SAVER_USER_PROCESSORS_DIR` dans `_ENV_FORBIDDEN`.
+- **Les hooks de réveil d'un pod longue durée sont gardés** : `PreToolUse` s'ajoute à côté de
+  `SessionStart`, `CwdChanged` et `FileChanged`, qui restent identiques.
+- Seules les commandes **Bash** passent par le hook. Read, Grep et les résultats des outils MCP ne sont
+  pas touchés.
 
-**Fail-open à chaque étage** : switch coupé, `python3` absent, brique introuvable, JSON invalide, moteur en erreur — la commande passe intacte. Une compression manquée coûte des tokens ; une commande bloquée coûte un pod.
-
-> ⚠ **LA BRIQUE EST DANS L'IMAGE** : `COPY runtime/vendor/token_saver /opt/lcars/vendor/token_saver`
-> (`deploy/docker/Dockerfile`). Il ne reste aucun `COPY` à ajouter.
->
-> ⚠ **CE QUI MANQUE N'EST PAS LE COPY, C'EST LE VÉHICULE — ET IL N'EXISTE PAS.** La section
-> « Pourquoi `import` et non `recode` » plus haut le dit : *un pod ne peut pas exécuter de hook*, le
-> sanctuaire ne monte que `plugins/` et `skills/`, `pod_settings_json/1` n'écrit aucune clé `hooks`,
-> et le `.claude` humain est exclu **à cause** de ses hooks. Le tier `user` (`~/.claude/hooks/`) est
-> exclu sans condition par `--setting-sources` : **un hook déployé là ne tirerait jamais dans un pod**
-> (mesuré 2026-08-07). Donc la brique est présente,
-> testée (`lcars_tests`, jouée par `shell_gate.sh`), déclarée au schéma cap-profile
-> (`spec.invocation.output_compression`) — et **aucun chemin ne l'active**. Le fail-open fait le
-> reste : aucun symptôme, la compression annoncée ne tourne simplement jamais.
->
-> **Tant qu'aucun tier de hooks n'atteint un pod, `output_compression` est un knob qui n'ouvre rien.**
-> Le « brancher » n'est donc pas restaurer un porteur perdu — c'est **en inventer un** dans un
-> sanctuaire conçu pour n'en monter aucun. Une FONCTIONNALITÉ, avec une décision de conception
-> derrière, pas une correction.
+**Fail-open à chaque étage** : brique introuvable, `python3` absent, entrée illisible, JSON invalide,
+moteur en erreur ou réponse qui n'est pas un objet JSON — le script sort en 0 sans rien écrire, la
+commande passe intacte. Un code 2 bloquerait l'outil : il n'en sort jamais. Une compression manquée
+coûte des tokens ; une commande bloquée coûte un pod.
 
 ## Le switch
 
@@ -177,7 +204,7 @@ C'est ce qui fait passer le harnais de **14/24 à 23/24** témoins. Le 24ᵉ est
 | Étape | Portée | Attendu |
 |---|---|---|
 | 1 | suite amont, lib **non configurée** | 800 passed, 5 deselected |
-| 2 | suite LCARS, lib **sous adapter** | 43 passed |
+| 2 | suite LCARS, lib **sous adapter** | 61 passed |
 | 3 | harnais de mesure de perte | 23/24 témoins |
 
 La suite LCARS couvre : les deux invariants, F4 (dont l'exploit rejoué dans un processus fils), F6, le placement, le routage, et **le contrat d'ancrage amont**.

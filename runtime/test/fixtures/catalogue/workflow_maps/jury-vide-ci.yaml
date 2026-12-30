@@ -1,0 +1,15 @@
+# Carte de TEST — une seconde carte de projet sans juge, CI requise : une révision de `jury-vide`
+# vers elle change de carte sans changer la taille du jury.
+kind: WorkflowMap
+metadata:
+  name: jury-vide-ci
+  description: "Carte de test : un engineer, aucun juge, CI requise"
+  presentation: "Carte de test — un seul step, jury vide, CI requise."
+spec:
+  jury: []
+  ci: required
+  max_rework_rounds: 1
+  steps:
+    build:
+      role: engineer
+      needs: []

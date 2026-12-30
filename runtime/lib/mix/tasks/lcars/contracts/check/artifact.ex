@@ -3,7 +3,7 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
 
   @moduledoc """
   Inspects source artifacts and selected sibling trees without executing their
-  shell, site-build or template behaviour. Most checks recognise specific text
+  shell or template behaviour. Most checks recognise specific text
   or AST shapes; their notes describe the measured population.
 
   Missing optional trees can return pass with a scope note. These exemptions
@@ -15,6 +15,26 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
 
   import Mix.Tasks.Lcars.Contracts.Check.Support
 
+  @skipped_top_dirs ~w(_build deps tmp node_modules)
+
+  # The bats files under dir, without descending into its generated trees: the test artifacts
+  # alone weigh hundreds of megabytes, and a scan that walks them before filtering outlives its
+  # test's timeout under load. Dot entries stay out, as a `**` wildcard leaves them.
+  defp bats_under(dir) do
+    dir
+    |> File.ls!()
+    |> Enum.reject(&(Enum.member?(@skipped_top_dirs, &1) or String.starts_with?(&1, ".")))
+    |> Enum.flat_map(fn name ->
+      path = Path.join(dir, name)
+
+      cond do
+        File.dir?(path) -> Path.wildcard(Path.join(path, "**/*.bats"))
+        String.ends_with?(name, ".bats") -> [path]
+        true -> []
+      end
+    end)
+  end
+
   # Detect shell-expansion tokens on column-zero @test lines; this is not a shell parser.
   # Names passed through shell evaluation need escaping to remain literal.
   @doc false
@@ -25,7 +45,7 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
     files =
       [root, Path.join(Path.expand("..", root), ".claude")]
       |> Enum.filter(&File.dir?/1)
-      |> Enum.flat_map(&Path.wildcard(Path.join(&1, "**/*.bats")))
+      |> Enum.flat_map(&bats_under/1)
       |> Enum.reject(
         &String.match?("/" <> Path.relative_to(&1, root), ~r"/(_build|deps|tmp|node_modules)/")
       )
@@ -43,7 +63,8 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
       files == [] ->
         %{
           id: "bats.descriptions_inert",
-          status: :pass,
+          # `:skip` : aucune suite bats ici, donc RIEN n'a ete mesure — ce n'est pas un succes.
+          status: :skip,
           remediation:
             "aucun geste : aucun fichier .bats dans cet arbre. Rejouer depuis un arbre complet",
           evidence: [],
@@ -92,189 +113,6 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
 
       true ->
         nil
-    end
-  end
-
-  # Compare recognised site join expressions with workflow list entries.
-  # Dynamic expressions require broad directory coverage; this is not a complete JS/YAML parser.
-  @doc false
-  @spec check_site_build_inputs(String.t()) :: Support.result()
-  def check_site_build_inputs(root) do
-    repo = Path.expand("..", root)
-    wf = Path.join(repo, ".github/workflows/site.yml")
-    lib = Path.join(repo, "assets/github.io/src/lib")
-
-    # Absence of src/lib skips the site check, including sibling component/layout inputs.
-    if File.dir?(lib) do
-      check_site_build_inputs_measured(wf, lib, repo)
-    else
-      %{
-        id: "site.build_inputs",
-        status: :pass,
-        remediation:
-          "aucun geste : l'arbre du site n'est pas ici. Rejouer ce check depuis un arbre complet " <>
-            "(racine du depot) pour mesurer le filtre `paths:`",
-        evidence: [],
-        note:
-          "HORS PERIMETRE — assets/github.io absent de cet arbre (le stage image `build` ne copie " <>
-            "que runtime/), donc le filtre `paths:` n'est pas mesure ici"
-      }
-    end
-  end
-
-  defp check_site_build_inputs_measured(wf, lib, repo) do
-    listed =
-      case File.read(wf) do
-        {:ok, y} ->
-          # Accept quoted or bare list entries; the scan is not restricted to the paths key.
-          ~r/^\s*-\s*(?:'([^']+)'|"([^"]+)"|([^\s#'"][^\s#]*))\s*$/m
-          |> Regex.scan(y, capture: :all_but_first)
-          |> List.flatten()
-          |> Enum.reject(&(&1 == ""))
-          |> MapSet.new()
-
-        _ ->
-          MapSet.new()
-      end
-
-    read = site_build_inputs(repo)
-
-    uncovered =
-      read
-      |> Enum.reject(fn {path, kind} -> site_path_covered?(path, kind, listed) end)
-      |> Enum.map(fn {path, kind} ->
-        "#{path}#{if kind == :dir, do: "/** (lecture dynamique)"}"
-      end)
-      |> Enum.sort()
-
-    measured_verdict("site.build_inputs", %{
-      remediation:
-        "ajouter les chemins manquants au `paths:` de .github/workflows/site.yml — le build du " <>
-          "site LIT ces fichiers, donc un changement qui ne les declenche pas laisse la plaquette " <>
-          "decrire la version d'avant, en silence",
-      broken:
-        cond do
-          not File.exists?(wf) -> ".github/workflows/site.yml INTROUVABLE — fail-closed"
-          read == [] -> "aucune entree derivee de #{Path.relative_to(lib, repo)} — fail-closed"
-          true -> nil
-        end,
-      findings: Enum.map(uncovered, &"lu par le build, HORS paths: #{&1}"),
-      note:
-        "le filtre `paths:` du workflow doit couvrir toute source runtime que le site lit " <>
-          "(#{length(read)} derivees)"
-    })
-  end
-
-  # Remove literal path prefixes when deeper inputs exist, but retain dynamic directory inputs.
-  # Include Astro components/layouts/pages as well as JS libraries (e.g. avatar reads).
-  @site_sources [
-    "src/lib/*.js",
-    "src/components/*.astro",
-    "src/layouts/*.astro",
-    "src/pages/*.astro"
-  ]
-
-  defp site_build_inputs(repo) do
-    site = Path.join(repo, "assets/github.io")
-
-    all =
-      @site_sources
-      |> Enum.flat_map(&Path.wildcard(Path.join(site, &1)))
-      |> Enum.flat_map(&site_inputs_of_file(&1, repo))
-      |> Enum.uniq()
-
-    deeper = fn p ->
-      Enum.any?(all, fn {q, _} -> q != p and String.starts_with?(q, p <> "/") end)
-    end
-
-    Enum.reject(all, fn {path, kind} -> kind == :file and deeper.(path) end)
-  end
-
-  defp site_inputs_of_file(file, repo) do
-    src = File.read!(file)
-
-    # Resolve here relative to the source file, not an assumed fixed depth.
-    here_dir = file |> Path.dirname() |> Path.relative_to(repo)
-
-    # Resolve at most two passes of literal join-based constants.
-    consts =
-      Enum.reduce(1..2, %{}, fn _, acc ->
-        ~r/const\s+(\w+)\s*=\s*join\(\s*(\w+)\s*,([^)]*)\)/
-        |> Regex.scan(src)
-        |> Enum.reduce(acc, &record_const(&1, &2, here_dir))
-      end)
-
-    ~r/join\(\s*(\w+)\s*,([^)]*)\)/
-    |> Regex.scan(src)
-    |> Enum.flat_map(&site_input(&1, consts, here_dir))
-    |> Enum.uniq()
-  end
-
-  defp site_input([_, base, rest], consts, here_dir) do
-    case site_resolve(base, rest, consts, here_dir) do
-      {:dynamic, p} -> [{p, :dir}]
-      {:ok, p} -> if p == "", do: [], else: [{p, :file}]
-      :error -> []
-    end
-  end
-
-  # Do not record a dynamic result as a constant path; its join still yields a directory input.
-  defp record_const([_, name, base, rest], m, here_dir) do
-    case site_resolve(base, rest, m, here_dir) do
-      {:ok, p} -> Map.put(m, name, p)
-      {:dynamic, _} -> m
-      :error -> m
-    end
-  end
-
-  # Limited join model: count .. segments for here; constant bases do not apply those ascents.
-  # Segment ordering and general JavaScript path expressions are not evaluated.
-  defp site_resolve(base, rest, consts, here_dir) do
-    prefix =
-      case base do
-        "here" -> {:ok, :here}
-        n -> if p = consts[n], do: {:ok, p}, else: :error
-      end
-
-    with {:ok, pre} <- prefix do
-      segs = String.split(rest, ",", trim: true) |> Enum.map(&String.trim/1)
-      ups = Enum.count(segs, &(&1 in ["'..'", "\"..\""]))
-      lits = Enum.reject(segs, &(&1 in ["'..'", "\"..\"", ""]))
-      dynamic? = Enum.any?(lits, &(not Regex.match?(~r/^'[^']*'$|^"[^"]*"$/, &1)))
-
-      parts =
-        lits |> Enum.filter(&Regex.match?(~r/^'|^"/, &1)) |> Enum.map(&String.slice(&1, 1..-2//1))
-
-      path =
-        case pre do
-          :here ->
-            here_dir
-            |> String.split("/", trim: true)
-            |> then(&Enum.take(&1, max(length(&1) - ups, 0)))
-            |> Kernel.++(parts)
-            |> Enum.reject(&(&1 == ""))
-            |> Enum.join("/")
-
-          p ->
-            Enum.join(Enum.reject([p | parts], &(&1 == "")), "/")
-        end
-
-      if dynamic?, do: {:dynamic, path}, else: {:ok, path}
-    end
-  end
-
-  # Only exact paths and suffix /** globs are recognised; dynamic inputs require a glob.
-  defp site_path_covered?(path, kind, listed) do
-    globs =
-      listed
-      |> Enum.filter(&String.ends_with?(&1, "/**"))
-      |> Enum.map(&String.replace_suffix(&1, "/**", ""))
-
-    covered_by_glob? = Enum.any?(globs, &(path == &1 or String.starts_with?(path, &1 <> "/")))
-
-    case kind do
-      :dir -> covered_by_glob?
-      :file -> covered_by_glob? or MapSet.member?(listed, path)
     end
   end
 
@@ -500,7 +338,8 @@ defmodule Mix.Tasks.Lcars.Contracts.Check.Artifact do
         %{
           id: "shell.sourcers_set_strict",
           remediation: "—",
-          status: :pass,
+          # `:skip` : aucune racine de sourceur ici — rien n'a ete lu, donc rien n'est atteste.
+          status: :skip,
           evidence: [],
           note:
             "NOT CHECKED here — no sourcer root present in this artifact (runtime-only context): " <>

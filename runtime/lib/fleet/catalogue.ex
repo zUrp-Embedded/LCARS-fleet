@@ -107,7 +107,8 @@ defmodule Fleet.Catalogue do
     |> Enum.filter(&File.dir?/1)
   end
 
-  # Forge organisation name: fleet/lcars distinguishes the catalogue from LCARS's repository.
+  # Forge organisation of this catalogue's projects. The system org (`lcars`, PROV_FORGE_ORG_DEFAULT)
+  # is distinct: it carries identity and the system repositories, never a project.
   @bundled_name "fleet"
 
   @doc """
@@ -186,9 +187,9 @@ defmodule Fleet.Catalogue do
 
   # Cards and project templates need explicit-root addressing without cross-catalogue merging.
   def rel(:workflow_maps), do: @rel_workflow_maps
-  # brief_templates still has no rel/1 clause: its reader uses the default root, leaving
-  # per-catalogue brief-template selection unresolved.
   def rel(:project_template), do: @rel_project_template
+  # A project's orders come from its catalogue, then the system's neutral defaults (tree_scope/2).
+  def rel(:brief_templates), do: @rel_brief_templates
 
   @doc """
   Returns default-catalogue SP blocks (`<root>/#{@rel_sp_blocks}`). The build-time composer
@@ -281,7 +282,10 @@ defmodule Fleet.Catalogue do
   @spec workflow_maps_root() :: Path.t()
   def workflow_maps_root, do: Path.join(root(), @rel_workflow_maps)
 
-  @doc "Brief templates rendered into forge tickets (`<root>/#{@rel_brief_templates}`)."
+  @doc """
+  The default catalogue's brief templates (`<root>/#{@rel_brief_templates}`). A project's orders
+  resolve through `tree_scope(root_for_repo(repo), :brief_templates)` instead.
+  """
   @spec brief_templates_root() :: Path.t()
   def brief_templates_root, do: Path.join(root(), @rel_brief_templates)
 
@@ -289,18 +293,44 @@ defmodule Fleet.Catalogue do
   @spec project_template_root() :: Path.t()
   def project_template_root, do: Path.join(root(), @rel_project_template)
 
-  @doc """
-  Returns the repository address used to write a catalogue store inside its organisation.
-  Do not classify existing repositories by this basename: CatalogueDeposits uses owner versus
-  manifest identity. Onboarding may check the address to avoid creating a project where store
-  publication force-pushes. The underscore only distinguishes fleet-created repositories visually.
+  # The system org carries the fleet's identity and the system's own repositories, never a
+  # project. The machine names it (`LCARS_FORGE_ORG`, carried into config by `runtime.exs`); this
+  # default is the same literal as the shell protocol's, and MUR 19 holds the readers equal.
+  @system_org_default "lcars"
 
-  Shell STORE_REPO declarations mirror this value (forge-gestures.sh and forge.d/catalogues.sh).
-  Keep writers and convergence aligned: a wrong lookup can make present material appear absent
-  and trigger removal. CatalogueStoreAddressTest checks the source declarations.
+  @doc """
+  Returns the system organisation: what the installer chose, `#{@system_org_default}` otherwise.
+  """
+  @spec system_org() :: String.t()
+  def system_org,
+    do: Application.get_env(:lcars_fleet, :catalogue_system_org, @system_org_default)
+
+  # One repository for every installed catalogue, one branch each (⚖ user 2026-09-16). What is
+  # installed is then ONE question to the forge — the branches of this repository — instead of a
+  # search across every visible repository, and a catalogue's org carries its projects only.
+  @store_name "_catalogues"
+
+  @doc """
+  Returns the repository that holds every installed catalogue's source, one branch per catalogue.
+
+  A store is a BRANCH of this repository, named after the catalogue (`store_branch/1`), and its
+  identity is still proven by the manifest read at that branch — a branch named `x` whose
+  `catalogue.yaml` declares something else is not the store of `x`.
+
+  Shell STORE_REPO declarations mirror the repository name (forge-gestures.sh and
+  forge.d/catalogues.sh). Keep writers and convergence aligned: a wrong lookup can make present
+  material appear absent and trigger removal. CatalogueStoreAddressTest checks the declarations.
   """
   @spec store_repo() :: String.t()
-  def store_repo, do: "_catalogue"
+  def store_repo, do: "#{system_org()}/#{@store_name}"
+
+  @doc "Returns the store repository's name, without its organisation."
+  @spec store_name() :: String.t()
+  def store_name, do: @store_name
+
+  @doc "Returns the branch that holds `name`'s source inside the store repository."
+  @spec store_branch(String.t()) :: String.t()
+  def store_branch(name) when is_binary(name), do: name
 
   @doc """
   Returns the manifest basename for forge readers; manifest_path/0 joins it to the disk root.
@@ -336,8 +366,9 @@ defmodule Fleet.Catalogue do
 
   @doc """
   Pod-mountable skills (`<root>/#{@rel_skills}/<name>/SKILL.md`) — filtered per cap-profile
-  (`knowledge.skills` whitelist, `SPBuilder.filter_skills/2`) and bind-mounted RO into the pod's
-  `~/.claude/skills/` (BL-6-22). The fine override is `:lcars_fleet, :spawner_skills_root`
+  (`knowledge.skills` whitelist, `SPBuilder.filter_skills/2`) and mounted read-only into the pod's
+  catalogue plugin, which the vendor launcher loads with `--plugin-dir` (`bwrap_launch.sh`,
+  `host_launch.sh`). The fine override is `:lcars_fleet, :spawner_skills_root`
   (`LCARS_SKILLS_ROOT`), resolved at SPAWN time — cf. the `:catalogue` sentinel in `Spawner.Pod`.
   """
   @spec skills_root() :: Path.t()
@@ -369,6 +400,16 @@ defmodule Fleet.Catalogue do
       """
     end
 
+    # Catalogue files are listed with Path.wildcard under the root: a glob character in the root
+    # is read as part of the pattern, and roles and cards vanish without an error.
+    if String.match?(root, ~r/[*?\[\]{}]/) do
+      raise """
+      LCARS catalogue: root #{inspect(root)} contains a glob character (* ? [ ] { }) — boot refused.
+      Its files are listed by pattern under the root, which would read that character as part of
+      the pattern and silently find no role and no card. Move the catalogue to a plain path.
+      """
+    end
+
     manifest = read_manifest!(path)
 
     case Map.get(manifest, "api_version") do
@@ -395,6 +436,13 @@ defmodule Fleet.Catalogue do
   # Never derive external identity from a local installation directory.
   defp validate_name!(manifest, path) do
     case Map.get(manifest, "name") do
+      "system" ->
+        raise """
+        LCARS catalogue: #{path} declares name "system" — boot refused.
+        `system` is the tier of the system accounts (system_<role>): a catalogue of that name would
+        make its role accounts in the system's namespace, and its roles would read as system roles.
+        """
+
       name when is_binary(name) ->
         if Regex.match?(@name_rx, name) do
           name
@@ -514,6 +562,34 @@ defmodule Fleet.Catalogue do
   def root_for_repo(_), do: nil
 
   @doc """
+  The forge key of `role` for a project repository `owner/name`: `{owner, role}`, the catalogue
+  being the forge org that holds the project. A repository without an owner segment gives the
+  bare role (resolved only when unambiguous: `Fleet.CapProfile.forge_login/1`).
+  """
+  @spec role_key(String.t() | nil, String.t()) :: String.t() | {String.t(), String.t()}
+  def role_key(repo, role) when is_binary(role) do
+    case of_repo(repo) do
+      nil -> role
+      catalogue -> {catalogue, role}
+    end
+  end
+
+  @doc """
+  The catalogue a project repository `owner/name` belongs to: its forge org. nil for a value that
+  has no owner segment. Does not check that the catalogue is installed (`root_for_repo/1` does).
+  """
+  @spec of_repo(String.t() | nil) :: String.t() | nil
+  def of_repo(repo) when is_binary(repo) do
+    # The forge compares org names without case; a catalogue name is lowercase.
+    case String.split(repo, "/", parts: 2) do
+      [owner, _name] when owner != "" -> String.downcase(owner)
+      _ -> nil
+    end
+  end
+
+  def of_repo(_), do: nil
+
+  @doc """
   Reads the default catalogue's declared default_card string, or nil on absent/invalid data.
   Does not check whether the card exists; verify!/0 performs that check.
   """
@@ -529,6 +605,25 @@ defmodule Fleet.Catalogue do
     case YamlElixir.read_from_file(Path.join(root, @manifest_basename)) do
       {:ok, %{"default_card" => card}} when is_binary(card) -> card
       _ -> nil
+    end
+  end
+
+  @doc """
+  Reads the `doc_bound` block of the explicit root's manifest, AS WRITTEN: `{:ok, block}` (any
+  term — `Fleet.Workflow.DocBound.parse/1` judges it), `:none` for a manifest that declares no
+  bound, `{:error, reason}` for a manifest that cannot be read as a mapping. The catalogue's DEFAULT
+  doc bound, taken by a project that declares none in its `.lcars.json`
+  (`Fleet.Project.Declaration.doc_bound/2`). No caching and no validation here: this foundation
+  module knows no glob; the boot guard `Fleet.Workflow.CatalogueGuards.validate_doc_bound!/1`
+  refuses an invalid one.
+  """
+  @spec doc_bound(Path.t()) :: {:ok, term()} | :none | {:error, term()}
+  def doc_bound(root) when is_binary(root) do
+    case YamlElixir.read_from_file(Path.join(root, @manifest_basename)) do
+      {:ok, %{"doc_bound" => block}} -> {:ok, block}
+      {:ok, %{}} -> :none
+      {:ok, other} -> {:error, {:not_a_mapping, other}}
+      {:error, reason} -> {:error, reason}
     end
   end
 

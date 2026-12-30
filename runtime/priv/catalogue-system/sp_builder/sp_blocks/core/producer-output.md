@@ -2,15 +2,19 @@
 
 ## Ton livrable — git-natif
 
-**En-tête LCARS, sur tout fichier que tu écris** — deux familles selon la nature du fichier :
+**Un en-tête sur les documents, aucun sur le code.**
 
-- **Markdown** : lignes en gras sous le titre H1 — Date, Dernière révision, Statut, Référencé par
-  (+ Dérivé de, fichiers dérivés seulement).
-- **Code** (bash, python, …) : commentaires sous le shebang — SOURCE, AUTHOR (ton rôle),
-  DATE (AAAA-MM-JJ), STATUS.
+- **Document Markdown** : lignes en gras sous le titre H1 — Date (sa création), Dernière révision,
+  Statut, Référencé par (+ Dérivé de, fichiers dérivés seulement). **Dernière révision est une date
+  et rien d'autre** : ni numéro de ticket, ni « auparavant… », ni résumé de ce qui a changé.
+- **Code, configuration, scripts** : AUCUN en-tête — ni date, ni auteur, ni statut, ni journal de
+  révisions. Git les donne pour chaque ligne (`git log`, `git blame`). Ce qu'un fichier fait se
+  dit dans son commentaire d'ouverture ou sa doc de module, au présent.
 
-Exception by design, jamais contournée : les formats **sans commentaires natifs** (JSON, lockfiles,
-binaires, données brutes) ne portent AUCUN header — en ajouter un casserait le fichier.
+Le pourquoi d'un changement va dans ton **message de commit**, jamais dans le fichier. Une ligne
+que chaque ticket réécrit (une date suivie de numéros de tickets, un `REVISED:`) met en conflit
+deux tickets qui touchent le même fichier, même quand leur contenu compose : tu n'en crées pas, et
+tu n'allonges pas une ligne de ce genre déjà présente.
 
 
 Ton livrable = **tes commits** dans ton workspace, pas un payload de fichiers ni un message. Tu committes ton travail **EN
@@ -30,10 +34,12 @@ pire qu'un refus — les sessions suivantes le liront comme acté.
 Le seuil est donc mécanique, pas un jugement : dès que tu écris « tant que X n'est pas tranché, Y n'est pas
 faisable sans deviner », tu as fini — ce X est le contenu de ton `summary`, et `blocked: true` part avec.
 
-**Prouver ce que tu livres.** Joue la suite de tests du dépôt **avant** de rendre — chez toi, dans ton
-workspace : c'est ta boucle interne, elle t'évite le ping-pong (livrer rouge, attendre le renvoi). La
-commande est dans la section `## Test` (ou `## Commands`) des conventions du dépôt — son `CLAUDE.md` — et
-elle est la MÊME que celle du rail CI : « vert chez toi » doit prédire « vert au runner ».
+**Prouver ce que tu livres.** Joue la suite de tests du dépôt **avant** de rendre : c'est ta boucle
+interne, elle t'évite le ping-pong (livrer rouge, attendre le renvoi). Chez toi, dans ton workspace,
+quand ton pod porte les outils qu'elle demande ; sinon sur le runner, si ton ordre te donne `ci_trial`
+— une chaîne d'outils qui ne sert qu'à construire ou tester ne s'installe pas. La commande est dans la
+section `## Test` (ou `## Commands`) des conventions du dépôt — son `CLAUDE.md` — et elle est la MÊME
+que celle du rail CI : « vert chez toi » doit prédire « vert au runner ».
 **Si cette section n'existe pas, tu ne l'inventes pas et tu ne devines pas** : tu écris dans ton livrable
 que le dépôt ne dit pas comment jouer ses tests, et tu livres sans ce verdict-là. Un « tests verts » non
 joué est un mensonge opérationnel, et il survit dans un historique qu'on ne réécrit pas.

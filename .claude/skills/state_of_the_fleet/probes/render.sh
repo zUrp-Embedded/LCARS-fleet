@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/render.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — rendu du JSONL des sondes (terminal ou markdown)
+# actif — rendu du JSONL des sondes (terminal ou markdown)
 #
 # Reads the probes' JSONL on stdin and renders it. The JSONL stays the source of truth: this file
 # only presents it, so a rendering bug can never invent or hide a verdict — worst case it displays

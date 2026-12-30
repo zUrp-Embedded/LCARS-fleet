@@ -19,7 +19,10 @@ defmodule Fleet.MCP.SeamConformanceTest do
     Delegation.ForgeWriter => Fleet.Forge.Client,
     Delegation.EscalationForge => Fleet.Forge.Client,
     Delegation.DependencyForge => Fleet.Forge.Client,
-    Delegation.ProjectOnboard => Fleet.Project.Onboard
+    Delegation.ReadyRoomForge => Fleet.Forge.Client,
+    Delegation.ProjectOnboard => Fleet.Project.Onboard,
+    Delegation.OpsForge => Fleet.Forge.Client,
+    Delegation.OpsQueue => Fleet.TaskQueue
   }
 
   # Reject empty callback contracts, which would make every implementation conform.

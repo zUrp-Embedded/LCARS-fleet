@@ -7,7 +7,7 @@ defmodule Fleet.Project.Onboard.Repo do
   """
 
   alias Fleet.Forge.Client, as: ForgeClient
-  alias Fleet.Project.GitOps
+  alias Fleet.Project.Onboard.FaceCmd
 
   @doc false
   @spec require_forge_absent(String.t(), keyword()) :: :ok | {:error, term()}
@@ -35,9 +35,10 @@ defmodule Fleet.Project.Onboard.Repo do
   end
 
   @doc false
+  # `:face_sandbox` for the workshop face (`Fleet.Project.Onboard.FaceCmd`).
   @spec origin_full_name(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
-  def origin_full_name(dir, _opts) do
-    case GitOps.read(["-C", dir, "config", "--get", "remote.origin.url"]) do
+  def origin_full_name(dir, opts) do
+    case FaceCmd.read(dir, ["config", "--get", "remote.origin.url"], opts) do
       {:ok, url} -> {:ok, origin_to_full_name(url)}
       {:error, _} = err -> err
     end

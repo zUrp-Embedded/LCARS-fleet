@@ -63,8 +63,8 @@ defmodule Fleet.MCP.PodTools.Delegation.Escalations do
 
   defp latest_verdict(_forge, _repo, number) when not is_integer(number), do: nil
 
-  # Select the escalation marker, not a later architect reply. A recurrence brake
-  # can label an issue without posting a verdict, so nil need not mean an outage.
+  # Select the escalation marker, not a later architect reply. A brake whose comment
+  # failed labels an issue without a verdict, so nil need not mean an outage.
   defp latest_verdict(forge, repo, number) do
     case forge.escalation_verdict(repo, number, []) do
       {:ok, body} ->

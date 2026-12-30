@@ -51,7 +51,7 @@ defmodule Fleet.GitTest do
   end
 
   # ============================================================
-  # commit/1 — add+commit (no push; Deliverable's payload mode)
+  # commit/1 — add+commit (no push; the ops objects)
   # (acte4 #20: publish/1 — the legacy coupled add+commit+push path, ZERO prod callers —
   # is REMOVED; its shared cases are covered here via commit/1, the push via push/3.)
   # ============================================================
@@ -253,64 +253,95 @@ defmodule Fleet.GitTest do
     end
   end
 
-  describe "push/3 — F-PARALLEL-PR-CONFLICT (force on rewritten history)" do
-    test "normal push rejected (non-fast-forward) → --force retry lands the rebased branch", %{
+  describe "push/3 — never forced (the fleet does not rewrite history)" do
+    test "a rewritten history is refused as not fast-forward, and the remote keeps its commit", %{
       tmp_dir: tmp
     } do
       bare = init_bare_repo(Path.join(tmp, "remote.git"))
       ws = init_workspace(Path.join(tmp, "ws"), remote_url: bare)
       commit_initial(ws, "C1")
-
-      # initial push → the remote has C1.
       assert {:ok, true} = Git.push(ws, "origin", "HEAD:main")
+      {published, 0} = System.cmd("git", ["rev-parse", "main"], cd: bare)
 
-      # rewrite history (amend = new sha diverging from the remote — like a resolution rebase).
-      {_o, 0} = System.cmd("git", ["commit", "--amend", "-m", "C1-rebase"], cd: ws)
-      {rewritten, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: ws)
+      # The workspace rewrites the published commit; its remote-tracking ref would lease it.
+      {_o, 0} = System.cmd("git", ["commit", "--amend", "-m", "C1-amended"], cd: ws)
 
-      # Divergence retries with --force-with-lease against recorded remote-tracking state.
-      assert {:ok, true} = Git.push(ws, "origin", "HEAD:main")
+      assert {:error, {:git_push_non_fast_forward, "main", _out}} =
+               Git.push(ws, "origin", "HEAD:main")
 
       {remote_head, 0} = System.cmd("git", ["rev-parse", "main"], cd: bare)
-      assert String.trim(remote_head) == String.trim(rewritten)
+      assert remote_head == published
     end
 
     # Git echoes tmp_dir, including test names. Avoid non-fast-forward, fetch first,
     # stale info and rejected where they must not trigger output classifiers.
-    test "a racing producer advanced the remote: the leased force declines, the other commit is kept",
-         %{
-           tmp_dir: tmp
-         } do
+    test "a remote that moved is never overwritten: the caller merges and pushes again", %{
+      tmp_dir: tmp
+    } do
       bare = init_bare_repo(Path.join(tmp, "remote.git"))
       ws = init_workspace(Path.join(tmp, "ws"), remote_url: bare)
       commit_initial(ws, "C1")
-
-      # our first push → remote at C1; ws records refs/remotes/origin/main = C1 (the lease basis).
       assert {:ok, true} = Git.push(ws, "origin", "HEAD:main")
 
-      # a DUPLICATE/racing producer pushes a commit we never observed → the remote tip moves past C1
-      # while OUR remote-tracking ref still says C1 (no fetch happened in our workspace).
+      # Another writer pushes a commit this workspace never saw.
       ws2 = Path.join(tmp, "ws2")
       {_o, 0} = System.cmd("git", ["clone", bare, ws2])
       {_o, 0} = System.cmd("git", ["config", "user.email", "c@x.y"], cd: ws2)
-      {_o, 0} = System.cmd("git", ["config", "user.name", "racer"], cd: ws2)
+      {_o, 0} = System.cmd("git", ["config", "user.name", "other"], cd: ws2)
       File.write!(Path.join(ws2, "other.txt"), "concurrent\n")
       {_o, 0} = System.cmd("git", ["add", "."], cd: ws2)
       {_o, 0} = System.cmd("git", ["commit", "-m", "CONCURRENT"], cd: ws2)
       {_o, 0} = System.cmd("git", ["push", "origin", "HEAD:main"], cd: ws2)
       {concurrent_sha, 0} = System.cmd("git", ["rev-parse", "main"], cd: bare)
 
-      # our workspace rewrites history (amend, like a resolution rebase) → the re-push is non-ff.
-      {_o, 0} = System.cmd("git", ["commit", "--amend", "-m", "C1-rebase"], cd: ws)
+      File.write!(Path.join(ws, "mine.txt"), "mine\n")
+      {_o, 0} = System.cmd("git", ["add", "."], cd: ws)
+      {_o, 0} = System.cmd("git", ["commit", "-m", "MINE"], cd: ws)
 
-      # a BLIND --force (the old code) would obliterate the racer's commit. The LEASE expects our stale
-      # C1, the remote is elsewhere → git declines → we surface :git_push_lease_stale, never clobber.
-      assert {:error, {:git_push_lease_stale, "main", _out}} =
+      assert {:error, {:git_push_non_fast_forward, "main", _out}} =
                Git.push(ws, "origin", "HEAD:main")
 
-      # the racing producer's commit is intact on the remote (no silent data loss).
       {remote_head, 0} = System.cmd("git", ["rev-parse", "main"], cd: bare)
-      assert String.trim(remote_head) == String.trim(concurrent_sha)
+      assert remote_head == concurrent_sha
+
+      # The caller catches up by merging, and the push then extends the remote.
+      {_o, 0} = System.cmd("git", ["pull", "--no-rebase", "--no-edit", "origin", "main"], cd: ws)
+      assert {:ok, true} = Git.push(ws, "origin", "HEAD:main")
+
+      {_o, 0} =
+        System.cmd("git", ["merge-base", "--is-ancestor", String.trim(concurrent_sha), "main"],
+          cd: bare
+        )
+    end
+
+    test "in a push of several refs, the error names the one refused", %{tmp_dir: tmp} do
+      bare = init_bare_repo(Path.join(tmp, "remote.git"))
+      ws = init_workspace(Path.join(tmp, "ws"), remote_url: bare)
+      commit_initial(ws, "C1")
+      assert {:ok, true} = Git.push(ws, "origin", ["HEAD:main", "HEAD:side"])
+
+      # side moves on the remote; main does not.
+      ws2 = Path.join(tmp, "ws2")
+      {_o, 0} = System.cmd("git", ["clone", "-q", "-b", "side", bare, ws2])
+      {_o, 0} = System.cmd("git", ["config", "user.email", "c@x.y"], cd: ws2)
+      {_o, 0} = System.cmd("git", ["config", "user.name", "other"], cd: ws2)
+      File.write!(Path.join(ws2, "side.txt"), "side\n")
+      {_o, 0} = System.cmd("git", ["add", "."], cd: ws2)
+      {_o, 0} = System.cmd("git", ["commit", "-qm", "SIDE"], cd: ws2)
+      {_o, 0} = System.cmd("git", ["push", "-q", "origin", "HEAD:side"], cd: ws2)
+
+      File.write!(Path.join(ws, "more.txt"), "more\n")
+      {_o, 0} = System.cmd("git", ["add", "."], cd: ws)
+      {_o, 0} = System.cmd("git", ["commit", "-qm", "MORE"], cd: ws)
+
+      assert {:error, {:git_push_non_fast_forward, "side", _out}} =
+               Git.push(ws, "origin", ["HEAD:main", "HEAD:side"])
+    end
+
+    test "a refspec asking for force is refused before anything runs", %{tmp_dir: tmp} do
+      ws = init_workspace(Path.join(tmp, "ws"), remote_url: Path.join(tmp, "absent.git"))
+
+      assert {:error, {:forced_refspec, "+HEAD:main"}} = Git.push(ws, "origin", "+HEAD:main")
     end
 
     # Keep classifier substrings out of test names echoed in Git path diagnostics.
@@ -353,6 +384,47 @@ defmodule Fleet.GitTest do
         System.cmd("git", ["rev-parse", "--verify", "main"], cd: bare, stderr_to_stdout: true)
 
       assert rev_rc != 0, "a declined hook must have pushed NOTHING to the remote"
+    end
+  end
+
+  describe "remote_ref/3 — the object a remote ref points at" do
+    test "the exact ref only: absent, then present, never a longer ref ending with it", %{
+      tmp_dir: tmp
+    } do
+      bare = init_bare_repo(Path.join(tmp, "remote.git"))
+      ws = init_workspace(Path.join(tmp, "ws"), remote_url: bare)
+      commit_initial(ws)
+      {sha, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: ws)
+      sha = String.trim(sha)
+      ref = Git.provenance_ref(sha)
+
+      # A longer ref whose name ends with `ref`: ls-remote's pattern matches it.
+      {_, 0} = System.cmd("git", ["push", "-q", "origin", "HEAD:refs/x/#{ref}"], cd: ws)
+      assert {:ok, nil} = Git.remote_ref(ws, "origin", ref)
+
+      :ok = Git.write_provenance(ws, sha, "{}\n")
+      {blob, 0} = System.cmd("git", ["rev-parse", ref], cd: ws)
+      {_, 0} = System.cmd("git", ["push", "-q", "origin", "#{ref}:#{ref}"], cd: ws)
+
+      assert {:ok, String.trim(blob)} == Git.remote_ref(ws, "origin", ref)
+    end
+
+    test "a remote or a ref read as an option is refused before git runs", %{tmp_dir: tmp} do
+      ws = init_workspace(Path.join(tmp, "ws"))
+
+      assert {:error, {:invalid_remote, "--upload-pack=x"}} =
+               Git.remote_ref(ws, "--upload-pack=x", "refs/heads/main")
+
+      assert {:error, {:invalid_ref, "--x"}} = Git.remote_ref(ws, "origin", "--x")
+    end
+
+    test "a remote that cannot be read is an error, never an absent ref", %{tmp_dir: tmp} do
+      ws = init_workspace(Path.join(tmp, "ws"), remote_url: Path.join(tmp, "absent.git"))
+
+      assert {:error, {:ls_remote_failed, rc, _}} =
+               Git.remote_ref(ws, "origin", "refs/heads/main")
+
+      assert rc != 0
     end
   end
 end

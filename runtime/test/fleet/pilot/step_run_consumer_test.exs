@@ -3,7 +3,9 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
   import Fleet.Test.Barrier, only: [settle: 1]
 
   alias Fleet.Forge.PayloadFixture
+  alias Fleet.Pilot.CompletionsInFlight
   alias Fleet.Pilot.StepRunConsumer
+  alias Fleet.Test.CompletionHolder
 
   defmodule CaptureCompleter do
     def complete_pr(step_run, opts) do
@@ -19,6 +21,19 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
     def await_arch(step_run, opts) do
       send(self(), {:await_arch, step_run, opts})
       {:ok, :awaiting_arch}
+    end
+  end
+
+  # Looks at the registry from INSIDE the completion: what the poller and the dispatcher would read.
+  defmodule InFlightCompleter do
+    def complete_pr(step_run, _opts) do
+      send(
+        self(),
+        {:in_flight, CompletionsInFlight.pod?("pod-inflight"),
+         CompletionsInFlight.ticket_refs(step_run.repo)}
+      )
+
+      {:ok, :captured}
     end
   end
 
@@ -113,6 +128,51 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
       assert d.push? == true
 
       assert opts[:forge_opts] == [base_url: "http://192.0.2.10"]
+    end
+
+    test "a plain ticket names no reference branch: « nothing to deliver » stays read on its base" do
+      assert {:ok, :captured} = StepRunConsumer.maybe_complete(step_payload(), state())
+      assert_received {:step_run, step_run, _}
+      refute Map.has_key?(step_run.deliverable_opts, :reference_branch)
+    end
+
+    # ⚠ beta, teenastro#61 : la branche reprise porte deja un travail fini — jugee depuis sa tete, une
+    # incarnation qui n'a rien ajoute serait refusee `:no_deliverable_commit`, pour toujours.
+    test "a RESUMED delivery branch is judged from :root against the face, and delivers back onto itself" do
+      head = String.duplicate("ef", 20)
+
+      payload =
+        step_payload(%{
+          "base_branch" => "lcars/issue-42-engineer",
+          "base_sha" => head,
+          "gate_base_sha" => head,
+          "pr_base_branch" => "main",
+          "resumed_branch" => "lcars/issue-42-engineer"
+        })
+
+      assert {:ok, :captured} = StepRunConsumer.maybe_complete(payload, state())
+      assert_received {:step_run, step_run, _}
+      d = step_run.deliverable_opts
+      assert d.base_sha == :root
+      assert d.reference_branch == "main"
+      assert d.target_branch == "lcars/issue-42-engineer"
+      # The brake and the provenance still count on the clone pin.
+      assert d.provenance.input_sha == head
+    end
+
+    test "the completion owns its ticket and its pod WHILE it runs, and neither after" do
+      CompletionHolder.ensure_registry()
+      payload = step_payload(%{"pod_id" => "pod-inflight"})
+
+      assert {:ok, :captured} =
+               StepRunConsumer.maybe_complete(
+                 payload,
+                 state(%{step_run_completer: InFlightCompleter})
+               )
+
+      assert_received {:in_flight, true, refs}
+      assert MapSet.member?(refs, {"lordzurp/lcars-test", :issue, 42})
+      refute CompletionsInFlight.pod?("pod-inflight")
     end
 
     test "producer: result.summary -> step_run.eng_summary (the eng's voice, OUTGOING info)" do
@@ -403,12 +463,11 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
     end
 
     test "without workflow_map, a JUDGE (payload role) -> :reviewed + review_event mapped from the gate-decision (②.1d)" do
-      # Only a valid continue maps to approve; other decisions request changes.
+      # Only a valid continue maps to approve; redirect requests changes. The three escalations
+      # are no review (next test).
       for {decision, event} <- [
             {"continue", :approve},
-            {"abandon", :request_changes},
-            {"halt_wait_input", :request_changes},
-            {"garbage_unparseable", :request_changes}
+            {"redirect", :request_changes}
           ] do
         # Keep reason valid so the unknown-decision case fails vocabulary validation.
         payload =
@@ -429,8 +488,48 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
       end
     end
 
-    test "review-body robust to mistyped LLM outputs (live regression #8: non-string chain crashed)" do
-      # Render malformed nested data safely while producing a refusing review event.
+    test "a juror's escalation is NO review: its verdict goes to the architect, the producer untouched" do
+      for decision <- ~w(escalate_user halt_wait_input abandon) do
+        payload =
+          step_payload(%{
+            "role" => "qualifier",
+            "result" => %{"decision" => decision, "reason" => "les annexes ne sont pas montées"}
+          })
+
+        assert {:ok, :captured} =
+                 StepRunConsumer.maybe_complete(payload, state(%{forge_client: StubForge}))
+
+        assert_received {:step_run, step_run, _opts}
+        assert step_run.intent == :reviewed
+        refute Map.has_key?(step_run, :review_event)
+        refute Map.has_key?(step_run, :invalid_verdict)
+        assert %{decision: ^decision, body: body} = step_run.escalated_verdict
+        assert body =~ "**qualifier**"
+        assert body =~ "`#{decision}`"
+        assert body =~ "les annexes ne sont pas montées"
+      end
+    end
+
+    test "a juror's unreadable envelope is NO review: frozen to the architect, the producer untouched" do
+      # Out-of-vocabulary decision: nothing was judged, so nothing may request changes.
+      payload =
+        step_payload(%{
+          "role" => "qualifier",
+          "result" => %{"decision" => "garbage_unparseable", "reason" => "some reason"}
+        })
+
+      assert {:ok, :captured} =
+               StepRunConsumer.maybe_complete(payload, state(%{forge_client: StubForge}))
+
+      assert_received {:step_run, step_run, _opts}
+      assert step_run.intent == :reviewed
+      refute Map.has_key?(step_run, :review_event)
+      assert step_run.invalid_verdict =~ "illisible"
+      assert step_run.invalid_verdict =~ "garbage_unparseable"
+    end
+
+    test "mistyped LLM outputs freeze safely (live regression #8: non-string chain crashed)" do
+      # Malformed nested data must render into the architect's notice without crashing.
       payload =
         step_payload(%{
           "role" => "qualifier",
@@ -446,10 +545,8 @@ defmodule Fleet.Pilot.StepRunConsumerTest do
                StepRunConsumer.maybe_complete(payload, state(%{forge_client: StubForge}))
 
       assert_received {:step_run, step_run, _opts}
-      assert step_run.review_event == :request_changes
-      assert is_binary(step_run.review_body)
-
-      assert step_run.review_body =~ "CHANGEMENTS DEMANDÉS"
+      refute Map.has_key?(step_run, :review_event)
+      assert is_binary(step_run.invalid_verdict)
     end
   end
 

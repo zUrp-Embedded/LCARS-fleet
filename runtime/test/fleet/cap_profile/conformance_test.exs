@@ -81,7 +81,9 @@ defmodule Fleet.CapProfile.ConformanceTest do
 
   # Worker/judge roles return payloads for system-mediated forge writes; architect keeps
   # user-requested forge access and starfleet handles onboarding. This checks exact listed
-  # tool strings and a push denial, not every possible command path or live enforcement.
+  # tool strings and a push denial, not every possible command path or live enforcement: the
+  # barrier is the missing forge credential (`Fleet.CapProfile.DisallowedTools`), these rows
+  # are the instruction.
   @forge_blind ~w(engineer gatekeeper qualifier reviewer scoper)
   @forge_write_tools [
     "Bash(git push:*)",
@@ -91,7 +93,7 @@ defmodule Fleet.CapProfile.ConformanceTest do
   ]
 
   for profile <- @forge_blind do
-    test "cap-profile #{profile}.yaml is forge-blind (mechanical §4 barrier)" do
+    test "cap-profile #{profile}.yaml states forge-blindness (no forge write tool, push denied)" do
       canon = unquote(profile) |> canon_path() |> YamlElixir.read_from_file!()
 
       tools = get_in(canon, ["spec", "scope", "allowedTools"]) || []
@@ -99,11 +101,43 @@ defmodule Fleet.CapProfile.ConformanceTest do
 
       for forbidden <- @forge_write_tools do
         refute forbidden in tools,
-               "#{unquote(profile)} must not allow #{forbidden} (forge-blind barrier §4)"
+               "#{unquote(profile)} must not allow #{forbidden} (forge-blind instruction §4)"
       end
 
       assert "push" in denied,
-             "#{unquote(profile)} must deny `push` (git_ops_denied) — mechanical §4 barrier"
+             "#{unquote(profile)} must deny `push` (git_ops_denied) — forge-blind instruction §4"
+    end
+  end
+
+  # Linking touches the human's tokens: it stays at the terminal, no agent is granted a tool for it.
+  test "no canon profile grants forge_link" do
+    paths = for dir <- @canon_dirs, path <- Path.wildcard(Path.join(dir, "*.yaml")), do: path
+
+    assert Enum.any?(paths, &String.ends_with?(&1, "starfleet.yaml")),
+           "canon moved? #{inspect(paths)}"
+
+    for path <- paths do
+      tools = get_in(YamlElixir.read_from_file!(path), ["spec", "scope", "allowedTools"]) || []
+      refute "mcp__fleet__forge_link" in tools, path
+    end
+  end
+
+  # A judge returns a verdict as a payload, and the engine engraves it: a commit of its own would
+  # move the head it judged. Like push, a denied git op (a `Bash(git commit:*)` pattern that
+  # `git -C . commit` escapes), not a proof of live enforcement. The judges are read from the
+  # profiles (`brief_kind: judge`), so a new judge is held without editing this list.
+  test "every canon judge is commit-less (a judge never moves the head it judges)" do
+    judges =
+      for dir <- @canon_dirs,
+          path <- Path.wildcard(Path.join(dir, "*.yaml")),
+          canon = YamlElixir.read_from_file!(path),
+          get_in(canon, ["spec", "brief_kind"]) == "judge",
+          do: {Path.basename(path, ".yaml"), get_in(canon, ["spec", "scope", "git_ops_denied"])}
+
+    assert length(judges) >= 4, "judges not found - canon moved? #{inspect(judges)}"
+
+    for {judge, denied} <- judges do
+      assert "commit" in (denied || []), "#{judge} must deny `commit` (git_ops_denied)"
     end
   end
 
@@ -129,6 +163,29 @@ defmodule Fleet.CapProfile.ConformanceTest do
 
     bad = put_in(base, ["spec", "invocation", "lifetime_scope"], "eternal")
     assert {:error, _} = ExJsonSchema.Validator.validate(schema, bad)
+  end
+
+  test "spec.invocation.system_prompt_mode: replace|append admitted, anything else rejected",
+       %{schema: schema} do
+    # The launcher reads this field to choose replace or append; a value it would refuse at launch
+    # is refused here first, at load.
+    base =
+      "engineer" |> canon_path() |> YamlElixir.read_from_file!()
+
+    for mode <- ["replace", "append"] do
+      ok = put_in(base, ["spec", "invocation", "system_prompt_mode"], mode)
+      assert :ok = ExJsonSchema.Validator.validate(schema, ok), "#{mode} must be admitted"
+      assert :ok = Fleet.CapProfile.Schema.validate(ok, :cap_profile)
+    end
+
+    for bad_mode <- ["Append", "appendd", "", true, nil] do
+      bad = put_in(base, ["spec", "invocation", "system_prompt_mode"], bad_mode)
+
+      assert {:error, _} = ExJsonSchema.Validator.validate(schema, bad),
+             "system_prompt_mode #{inspect(bad_mode)} must be REJECTED"
+
+      assert {:error, :invalid_schema} = Fleet.CapProfile.Schema.validate(bad, :cap_profile)
+    end
   end
 
   test "negative — MISSING spec.brief_kind rejected (judge-ness never inferred)", %{
@@ -229,6 +286,50 @@ defmodule Fleet.CapProfile.ConformanceTest do
     assert "issue_create" in arch and "issue_status" in arch and "escalation_list" in arch
     refute "project_create" in arch
     refute "project_install" in arch
+  end
+
+  test "architect is granted the after-the-fact order tools (dependency_add/remove) — and only it" do
+    # Without the grant the pod's socket never exposes them, and an order decided after creation
+    # could only be changed by superseding the ticket. Starfleet is not concerned.
+    tools = fn role ->
+      canon = role |> canon_path() |> YamlElixir.read_from_file!()
+
+      cp = %Fleet.CapProfile{
+        kind: canon["kind"],
+        metadata: canon["metadata"],
+        spec: canon["spec"]
+      }
+
+      Fleet.CapProfile.mcp_fleet_tools(cp)
+    end
+
+    for tool <- ["dependency_add", "dependency_remove"] do
+      assert tool in tools.("architect"), "architect.yaml must grant mcp__fleet__#{tool}"
+
+      for role <- @profiles -- ["architect"] do
+        refute tool in tools.(role), "#{role}.yaml must not grant mcp__fleet__#{tool}"
+      end
+    end
+  end
+
+  test "the probe tools (probe_list, probe_order) are the architect's, and no other profile's" do
+    # Every profile of both bundled trees, not the fixed list above: a role added later inherits
+    # the check. D6 — every architect pilots the probes; starfleet, producers and judges do not.
+    files = @canon_dirs |> Enum.flat_map(&Path.wildcard(Path.join(&1, "*.yaml"))) |> Enum.sort()
+    assert length(files) >= length(@profiles), "cap-profiles not found in #{inspect(@canon_dirs)}"
+
+    grants =
+      Map.new(files, fn file ->
+        allowed = get_in(YamlElixir.read_from_file!(file), ["spec", "scope", "allowedTools"])
+        {Path.basename(file, ".yaml"), allowed || []}
+      end)
+
+    for tool <- ["mcp__fleet__probe_list", "mcp__fleet__probe_order"] do
+      assert tool in grants["architect"], "architect.yaml must grant #{tool}"
+
+      holders = for {role, allowed} <- grants, tool in allowed, do: role
+      assert holders == ["architect"], "#{tool} granted to #{inspect(holders)}"
+    end
   end
 
   test "F-05 (codex audit): no canon profile default-injects a modop whose SP contradicts its lifecycle" do

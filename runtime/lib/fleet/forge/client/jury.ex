@@ -5,7 +5,8 @@ defmodule Fleet.Forge.Client.Jury do
   differs across forge versions. Returned histories retain the paginator's limits and ordering.
   """
 
-  import Fleet.Forge.Client.Transport, only: [resolve_config: 1, paginate: 3]
+  import Fleet.Forge.Client.Transport,
+    only: [resolve_config: 1, paginate: 3, paginate_timeline: 3]
 
   require Logger
 
@@ -132,21 +133,22 @@ defmodule Fleet.Forge.Client.Jury do
          {:ok, reviews} <- paginated_reviews(config, repo, index) do
       decisive = decisive_by_reviewer(reviews, head_sha)
 
-      # Project known accounts to the card's role vocabulary; retain unknown logins as outsiders.
+      # Project the accounts of THIS project's catalogue (and the system's) to the card's role
+      # vocabulary; any other login — a human, a bot, another catalogue's role — stays an outsider.
       verdicts =
         Map.new(decisive, fn {login, r} ->
-          {RoleIdentity.role_or_login(login), decisive_verdict(r["state"])}
+          {RoleIdentity.role_in(login, repo), decisive_verdict(r["state"])}
         end)
 
-      reviewers = reviews |> jury_reviewers() |> Enum.map(&RoleIdentity.role_or_login/1)
+      reviewers = reviews |> jury_reviewers() |> Enum.map(&RoleIdentity.role_in(&1, repo))
 
-      findings = findings_by_role(decisive)
+      findings = findings_by_role(decisive, repo)
 
       {:ok,
        %{
          verdicts: verdicts,
          reviewers: reviewers,
-         records: to_records(decisive),
+         records: to_records(decisive, repo),
          findings: findings,
          # Status consumers need the same policy rule as the gate, even with different membership.
          outcome:
@@ -162,12 +164,12 @@ defmodule Fleet.Forge.Client.Jury do
   end
 
   # Findings share verdict selection/scope by travelling in the same review body.
-  defp findings_by_role(decisive) do
+  defp findings_by_role(decisive, repo) do
     decisive
     |> Enum.reduce(%{}, fn {login, r}, acc ->
       case Fleet.FindingsWire.parse(r["body"]) do
         {:ok, findings} ->
-          Map.put(acc, RoleIdentity.role_or_login(login), findings)
+          Map.put(acc, RoleIdentity.role_in(login, repo), findings)
 
         # Preserve unreadability as its own sentinel: dropping it would bypass a declared
         # findings floor. FindingsWire blocks it under that policy without inventing a severity.
@@ -177,7 +179,7 @@ defmodule Fleet.Forge.Client.Jury do
               "recorded as UNREADABLE (blocks under a declared floor), the binary verdict stands"
           )
 
-          Map.put(acc, RoleIdentity.role_or_login(login), Fleet.FindingsWire.unreadable())
+          Map.put(acc, RoleIdentity.role_in(login, repo), Fleet.FindingsWire.unreadable())
 
         :none ->
           acc
@@ -221,11 +223,11 @@ defmodule Fleet.Forge.Client.Jury do
 
   # String verdicts for MCP. Keep empty bodies visible; nil/false becomes "". Timestamps and
   # truthy bodies are not type-validated, and sorting here does not alter decisive selection.
-  defp to_records(decisive) do
+  defp to_records(decisive, repo) do
     decisive
     |> Enum.map(fn {login, r} ->
       %{
-        "login" => RoleIdentity.role_or_login(login),
+        "login" => RoleIdentity.role_in(login, repo),
         "verdict" => Atom.to_string(decisive_verdict(r["state"])),
         "submitted_at" => r["submitted_at"],
         "body" => r["body"] || ""
@@ -291,8 +293,7 @@ defmodule Fleet.Forge.Client.Jury do
   def pr_rerequested_reviewers(repo, index, opts \\ [])
       when is_binary(repo) and is_integer(index) do
     with {:ok, config} <- resolve_config(opts),
-         {:ok, events} <-
-           paginate(config, "/repos/#{encode_repo(repo)}/issues/#{index}/timeline", "") do
+         {:ok, events} <- paginate_timeline(config, repo, index) do
       {:ok, rerequested_from_timeline(events)}
     end
   end
@@ -333,6 +334,50 @@ defmodule Fleet.Forge.Client.Jury do
 
   defp downcase_or_nil(s) when is_binary(s) and s != "", do: String.downcase(s)
   defp downcase_or_nil(_), do: nil
+
+  @doc """
+  Every review of a pull request, oldest first, projected: `login`, `state`, `body`,
+  `submitted_at`, `commit_id`, `dismissed`. What a reader is shown, not what the jury decides on —
+  the jury's own reading is `pr_review_state/3`.
+  """
+  @spec pull_reviews(String.t(), integer(), Keyword.t()) :: {:ok, [map()]} | {:error, term()}
+  def pull_reviews(repo, index, opts \\ []) when is_binary(repo) and is_integer(index) do
+    with {:ok, config} <- resolve_config(opts),
+         {:ok, reviews} <- paginated_reviews(config, repo, index) do
+      {:ok, Enum.map(reviews, &review_projection/1)}
+    end
+  end
+
+  @doc """
+  Readers of one `pull_reviews/3` record, for consumers outside the forge domain: its author's
+  login, its state, the commit it was posted on, and whether it was dismissed (`false` unless the
+  record says `true`).
+  """
+  @spec review_login(map()) :: String.t() | nil
+  def review_login(record) when is_map(record), do: Map.get(record, "login")
+
+  @doc false
+  @spec review_state(map()) :: String.t() | nil
+  def review_state(record) when is_map(record), do: Map.get(record, "state")
+
+  @doc false
+  @spec review_commit(map()) :: String.t() | nil
+  def review_commit(record) when is_map(record), do: Map.get(record, "commit_id")
+
+  @doc false
+  @spec review_dismissed?(map()) :: boolean()
+  def review_dismissed?(record) when is_map(record), do: Map.get(record, "dismissed") == true
+
+  defp review_projection(review) do
+    %{
+      "login" => get_in(review, ["user", "login"]),
+      "state" => review["state"],
+      "body" => to_string(review["body"] || ""),
+      "submitted_at" => review["submitted_at"],
+      "commit_id" => review["commit_id"],
+      "dismissed" => Map.get(review, "dismissed", false) == true
+    }
+  end
 
   defp change_requests_by_reviewer(reviews) do
     reviews

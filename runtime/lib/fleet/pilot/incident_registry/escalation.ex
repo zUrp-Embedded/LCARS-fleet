@@ -6,8 +6,8 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
 
   Success requires the discovery label (default error_system), with three immediate
   attempts. A label failure returns the existing issue number for repair. Assignment
-  is secondary: any create error with an assignee retries once without it, without
-  another dedup read. Callback exceptions are not caught here.
+  goes to the forge's admins and is secondary: any create error with assignees retries
+  once without them, without another dedup read. Callback exceptions are not caught here.
 
   kind_describe/1 is a closed set: unsupported kinds raise. Declarative immediate
   routes are checked by Catalog; code-origin kinds also need a supported clause.
@@ -16,14 +16,15 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
   require Logger
 
   @doc """
-  Opens or reuses the issue for sig and ensures its discovery label. Repository,
-  label and assignee can be overridden by opts or configuration. Otherwise the
-  assignee is read from the provisioned seat projection.
+  Opens or reuses the issue for sig and ensures its discovery label. Repository and
+  label can be overridden by opts or configuration. The assignees are the forge's
+  admins, read at each escalation (`:admins_fun` for tests); a reused issue keeps its own.
 
   :reason_detail preserves variable failure diagnostics outside the dedup category;
   :correlation_id links the source mandate and :pane supplies captured output.
   """
   alias Fleet.Forge.Client
+  alias Fleet.Forge.Client.Repo, as: ForgeRepo
 
   @spec escalate(atom(), String.t(), term(), String.t(), keyword()) ::
           {:ok, integer()} | {:error, term()}
@@ -37,8 +38,6 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
 
     label =
       opts[:label] || Application.get_env(:lcars_fleet, :pilot_system_issue_label, "error_system")
-
-    assignee = resolve_assignee(opts)
 
     {kind_label, kind_note} = kind_describe(kind)
     title = "[#{label}] #{kind_label} : #{subject}"
@@ -72,7 +71,8 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
           finalize_escalation(add_label_fun, repo, existing, label)
 
         :none ->
-          create_and_label(create_fun, add_label_fun, repo, title, body, assignee, label)
+          assignees = resolve_assignees(repo, opts)
+          create_and_label(create_fun, add_label_fun, repo, title, body, assignees, label)
 
         {:unverified, why} ->
           Logger.warning(
@@ -87,7 +87,7 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
             repo,
             title,
             body <> dedup_warning(dedup),
-            assignee,
+            resolve_assignees(repo, opts),
             label
           )
       end
@@ -95,50 +95,47 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
     result
   end
 
-  # Provisioning writes <LCARS_STORE_ROOT>/state/pilot.assignee at each boot
-  # (`services/container/init.sh`, the resolved seat). Read the seat's login, not its display name
-  # or a guessed role login. Missing/empty projection with a store logs a warning; no store
-  # silently omits assignment. Explicit opts/config take precedence.
-  defp resolve_assignee(opts) do
-    case opts[:assignee] || Application.get_env(:lcars_fleet, :pilot_system_issue_assignee) do
-      name when is_binary(name) and name != "" ->
-        name
+  # ⚖ capitaine, 2026-10-04 : « le siège n'a pas à intervenir dans LCARS. C'est le root du système,
+  # il s'occupe de faire tenir la base sous LCARS. C'est les admins au sens forge qui font le job. »
+  # Une issue système va donc aux ADMINS : les membres de la team qui signe `tool_request` sur le
+  # dépôt ops — la team que `derive_admins` (services/forge-gestures.sh) compose, à chaque apply, des
+  # site-admins actifs de la forge. Lue ici comme Fleet.Application.OpsRepo la lit : par la
+  # protection, sans recopier son nom. Une lecture qui échoue n'empêche pas l'alarme : l'issue part
+  # sans assignee, et le journal le dit.
+  defp resolve_assignees(repo, opts) do
+    client_opts = Keyword.get(opts, :forge_opts, [])
+    admins_fun = Keyword.get(opts, :admins_fun, &forge_admins(&1, client_opts))
 
-      _unset ->
-        read_projected_assignee()
+    case admins_fun.(repo) do
+      {:ok, [_ | _] = logins} ->
+        logins
+
+      other ->
+        Logger.warning(
+          "Escalation: les admins de #{repo} n'ont pas pu être lus (#{inspect(other)}) — issue " <>
+            "ouverte SANS assignee. Ce sont les membres de la team qui signe " <>
+            "#{repo}:#{Fleet.Toolchain.branch()} (les site-admins de la forge)."
+        )
+
+        []
     end
   end
 
-  defp read_projected_assignee do
-    case System.get_env("LCARS_STORE_ROOT") do
-      root when is_binary(root) and root != "" ->
-        path = Path.join([root, "state", "pilot.assignee"])
-
-        case File.read(path) do
-          {:ok, body} ->
-            projected_login(String.trim(body), path)
-
-          {:error, _} ->
-            warn_projection_missing(path, :absent)
-            nil
-        end
-
-      _no_store ->
-        nil
+  defp forge_admins(repo, client_opts) do
+    with {:ok, %{} = rule} <-
+           ForgeRepo.branch_protection(repo, Fleet.Toolchain.branch(), client_opts),
+         [team | _] <- Enum.filter(List.wrap(rule["approvals_whitelist_teams"]), &is_binary/1) do
+      repo |> String.split("/") |> hd() |> ForgeRepo.team_members(team, client_opts)
+    else
+      {:ok, :absent} -> {:error, :no_tool_request_protection}
+      [] -> {:error, :no_approvers_team}
+      {:error, _} = err -> err
     end
   end
 
-  defp warn_projection_missing(path, why) do
-    Logger.warning(
-      "Escalation: magasin present mais la projection du siege est #{why} (#{path}) — issue " <>
-        "ouverte SANS assignee. L'init du conteneur (services/container/init.sh) la pose a chaque boot ; " <>
-        "si elle manque, le siege n'est pas resolu ou l'init n'a pas tourne."
-    )
-  end
-
-  defp create_and_label(create_fun, add_label_fun, repo, title, body, assignee, label) do
+  defp create_and_label(create_fun, add_label_fun, repo, title, body, assignees, label) do
     # Creation accepts integer label IDs; add_label resolves the name afterwards.
-    with {:ok, number} <- create_system_issue(create_fun, repo, title, body, assignee) do
+    with {:ok, number} <- create_system_issue(create_fun, repo, title, body, assignees) do
       finalize_escalation(add_label_fun, repo, number, label)
     end
   end
@@ -176,14 +173,6 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
     end
   end
 
-  # Treat an empty projection as absent, avoiding an invalid assignees option.
-  defp projected_login("", path) do
-    warn_projection_missing(path, :empty)
-    nil
-  end
-
-  defp projected_login(login, _path), do: login
-
   defp issue_bearing_marker(issue, marker) do
     num = Map.get(issue, "number")
     if is_integer(num) and String.contains?(Map.get(issue, "body") || "", marker), do: {:ok, num}
@@ -205,7 +194,7 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
   remain explicit overrides for splitting their destinations.
   """
   @spec ops_repo() :: String.t()
-  def ops_repo, do: Application.get_env(:lcars_fleet, :pilot_ops_repo, "fleet/lcars")
+  def ops_repo, do: Application.get_env(:lcars_fleet, :pilot_ops_repo, "lcars/_ops")
 
   # Retry returned label errors immediately, without sleep.
   @label_attempts 3
@@ -227,18 +216,27 @@ defmodule Fleet.Pilot.IncidentRegistry.Escalation do
     end
   end
 
-  # With an assignee, retry ANY returned create error once without assignment.
-  # This avoids coupling fallback to HTTP error shapes but may drop a valid login
-  # or duplicate a create whose acknowledgement was lost. Without an assignee,
+  # With assignees, retry ANY returned create error once without assignment.
+  # This avoids coupling fallback to HTTP error shapes but may drop valid logins
+  # or duplicate a create whose acknowledgement was lost. Without assignees,
   # omit the option and make one attempt. The discovery label remains required.
-  defp create_system_issue(create_fun, repo, title, body, nil) do
+  defp create_system_issue(create_fun, repo, title, body, []) do
     create_fun.(repo, title, body, [])
   end
 
-  defp create_system_issue(create_fun, repo, title, body, assignee) do
-    case create_fun.(repo, title, body, assignees: [assignee]) do
-      {:ok, _} = ok -> ok
-      {:error, _} -> create_fun.(repo, title, body, [])
+  defp create_system_issue(create_fun, repo, title, body, assignees) do
+    case create_fun.(repo, title, body, assignees: assignees) do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, reason} ->
+        # One login the forge refuses drops them all: said, or the issue would sit unassigned again.
+        Logger.warning(
+          "Escalation: issue refusée avec les assignees #{inspect(assignees)} " <>
+            "(#{inspect(reason)}) — rejouée SANS assignee"
+        )
+
+        create_fun.(repo, title, body, [])
     end
   end
 

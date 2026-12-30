@@ -1,7 +1,7 @@
 # Fleet.Spawner
 
 **Date**: 2026-07-11
-**Last revised**: 2026-09-04
+**Last revised**: 2026-11-19
 **Status**: active — spawner domain card (contracts live in the `@moduledoc`s)
 **Referenced by**: `mix.exs`
 
@@ -38,8 +38,9 @@ Boot / respawn / seams:
 
 - `Fleet.Spawner.Pod.*` — the 22 `gen_statem` lifecycle islands (each stateless: no state/Port/timer of its own — the `Pod` core orchestrates, the islands compute/decide/do the I/O). See each `@moduledoc`; grouped by concern:
   - placement & launch env: `Pod.Paths`, `Pod.LaunchSpec`, `Pod.LaunchEnv`, `Pod.McpProvision`, `Pod.SessionMint`, `Pod.Egress` (the pod's ONLY way out to the network: a per-pod CONNECT proxy on an AF_UNIX socket; `Pod.Egress.Vendor` = which hosts a vendor needs, declared beside its launcher)
-  - projecting the pod_dir: `Pod.Scaffold`, `Pod.Assets`, `Pod.Brief`, `Pod.Fs`, `Pod.SessionFiles`
-  - monitoring & wake: `Pod.Liveness`, `Pod.Kick`, `Pod.TaskProbe`, `Pod.TurnFlag`, `Pod.Publishing`
+  - before a resume: `Pod.ToolPins` (retires the tool definitions the transcript pinned when the server serves others — the client would send its recorded copy, not the server's), `Pod.PromptPins` (drops the system prompt the transcript recorded when it is not the one composed for this launch)
+  - projecting the pod_dir: `Pod.Scaffold`, `Pod.Assets` (the role's draft), `Pod.Brief`, `Pod.Fs`, `Pod.SessionFiles`
+  - monitoring & wake: `Pod.Liveness`, `Pod.Kick`, `Pod.InputTaken`, `Pod.TaskProbe`, `Pod.TurnFlag`, `Pod.Publishing`
   - lifecycle I/O: `Pod.Backend`, `Pod.Events`, `Pod.CompletedPayload`
   - recovery: `Pod.Recovery`, `Pod.StateFs`
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/console-pod.sh
-# AUTHOR: consultant
-# STARDATE: 2026-08-02
-# STATUS: PROTO-V2 — la console D'UN pod, cible d'un ttyd `--url-arg` (UN serveur pour tous les pods)
+# PROTO-V2 — la console D'UN pod, cible d'un ttyd `--url-arg` (UN serveur pour tous les pods)
 #
 # ttyd passe l'argument d'URL (`?arg=<pod_id>`) en argv. Ce script est la GARDE entre le monde
 # et `lcars attach` : sans lui, un client choisit les arguments d'une commande locale.

@@ -228,7 +228,7 @@ defmodule Fleet.MCP.IssueStatusReviewsTest do
 
       assert_received {:review_state_opts, opts}
 
-      assert Keyword.fetch!(opts, :verdict_policy) == %{"block_at" => "critical"},
+      assert Keyword.fetch!(opts, :verdict_policy) == %{"block_at" => "important"},
              "la surface arch a lu l'état du jury SANS la courbe du projet : elle peut afficher " <>
                "approuvé pendant que le gate renvoie en rework"
 

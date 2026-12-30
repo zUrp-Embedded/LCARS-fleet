@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/forge-recipe/forge-existing.sh
-# AUTHOR: drdree
-# STARDATE: 2026-08-16
-# STATUS: existence source feeding the `import` blocks of both recipe modules
+# existence source feeding the `import` blocks of both recipe modules
 #
 # WHY THIS EXISTS, AND WHY IT CANNOT BE A DATA SOURCE. The gitea provider does not enumerate
 # accounts, and its per-object data sources FAIL on a missing object instead of returning nothing --
@@ -18,7 +15,7 @@
 # on either stream, is reported by tofu as a failure of the whole plan.
 #
 #   in : {"gitea_url":…, "org":…, "users":"a,b,c", "teams":"x,y"}
-#   out: {"user:a":"13", "org:fleet":"10", "team:x":"4"}    -- only what EXISTS
+#   out: {"user:a":"13", "org:lcars":"10", "team:x":"4"}    -- only what EXISTS
 #
 # THE IDS ARE NUMERIC BECAUSE THE PROVIDER MAKES THEM SO: it converts an import id to an integer,
 # so importing by login fails with `user not found with id 0` (measured 2026-08-16). A login is a
@@ -36,6 +33,11 @@ FORGE="$(q gitea_url)"; FORGE="${FORGE%/}"
 ORG="$(q org)"
 USERS="$(q users)"
 TEAMS="$(q teams)"
+REPO="$(q repo)"
+STORE="$(q store)"
+BRANCHES="$(q branches)"
+FILES="$(q files)"
+PROTECTION="$(q protection)"
 
 [[ -n "$FORGE" ]] || { echo "forge-existing: gitea_url manquant dans la requete" >&2; exit 1; }
 
@@ -96,12 +98,74 @@ if [[ -n "$USERS" ]]; then
 fi
 
 # ─── org ─────────────────────────────────────────────────────────────────────────────────────────
-# Also public. And an org IS a user to Gitea -- which is why an apply against an existing forge
-# fails on the org with `user already exists [name: fleet]` and not with an org-specific message.
+# Public for a public org. A PRIVATE org (the contribution sas org, `instance/sas.tf`) answers 404 to
+# an anonymous or non-member reader exactly as an absent one does, so it is only told apart under the
+# caller's authority -- the master token, site-admin, which sees every org. And an org IS a user to
+# Gitea -- which is why an apply against an existing forge fails on the org with
+# `user already exists [name: fleet]` and not with an org-specific message.
 ORG_ID=""
 if [[ -n "$ORG" ]]; then
   ORG_ID="$(probe_id "orgs/$ORG" "org $ORG")"
   [[ -n "$ORG_ID" ]] && add "org:$ORG" "$ORG_ID"
+fi
+
+# A branch has no numeric id: only its existence is asked. 0 present, 1 absent, exit on anything else.
+probe_exists() { # $1=api path  $2=label for the error message
+  local code
+  code="$(forge_curl -o /dev/null -w '%{http_code}' "$FORGE/api/v1/$1")" || {
+    echo "forge-existing: la forge ne repond pas ($2)" >&2; exit 1; }
+  case "$code" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)   echo "forge-existing: HTTP $code sur $2 -- ni present ni absent, on refuse de conclure" >&2
+         exit 1 ;;
+  esac
+}
+
+# ─── the system repository and its branches ────────────────────────────────────────────────────
+# Public reads. The branch import id is `<repo id>/<name>`, the shape the provider gives a branch it
+# created (measured). Only asked for on the system org play: the query is empty otherwise.
+if [[ -n "$REPO" && -n "$ORG_ID" ]]; then
+  REPO_ID="$(probe_id "repos/$ORG/$REPO" "repo $ORG/$REPO")"
+  if [[ -n "$REPO_ID" ]]; then
+    add "repo:$REPO" "$REPO_ID"
+    IFS=',' read -r -a _branches <<< "$BRANCHES"
+    for b in "${_branches[@]}"; do
+      [[ -n "$b" ]] || continue
+      probe_exists "repos/$ORG/$REPO/branches/$b" "branch $b" && add "branch:$b" "$REPO_ID/$b"
+    done
+    # files: `<branch>:<path>`, imported as `<org>/<repo>/<branch>/<path with / encoded>` — the
+    # protected branch refuses a commit from the master once the protection exists, so a file the
+    # forge already holds MUST be imported, never re-created.
+    IFS=',' read -r -a _files <<< "$FILES"
+    for f in "${_files[@]}"; do
+      [[ -n "$f" ]] || continue
+      fb="${f%%:*}"; fp="${f#*:}"
+      probe_exists "repos/$ORG/$REPO/contents/$fp?ref=$fb" "file $fb:$fp" \
+        && add "file:$f" "$ORG/$REPO/$fb/${fp//\//%2F}"
+    done
+    # the protections need authority to be read: the master token is the caller's (TF_VAR_gitea_token).
+    # A LIST, like branches and files: `main` and `incidents` are protected too, so that the `write`
+    # an approver needs to sign on `tool_request` does not become a free push everywhere else.
+    IFS=',' read -r -a _prots <<< "$PROTECTION"
+    for pr in ${_prots[@]+"${_prots[@]}"}; do
+      [[ -n "$pr" ]] || continue
+      probe_exists "repos/$ORG/$REPO/branch_protections/$pr" "protection $pr" \
+        && add "protection:$pr" "$ORG/$REPO/$pr"
+    done
+  fi
+fi
+
+# ─── the catalogue store ────────────────────────────────────────────────────────────────────────
+# One repository, one branch per installed catalogue. Only its existence and its README are imported:
+# the branches are pushed by `catalogue install`, never declared by this recipe.
+if [[ -n "$STORE" && -n "$ORG_ID" ]]; then
+  STORE_ID="$(probe_id "repos/$ORG/$STORE" "repo $ORG/$STORE")"
+  if [[ -n "$STORE_ID" ]]; then
+    add "store:$STORE" "$STORE_ID"
+    probe_exists "repos/$ORG/$STORE/contents/README.md?ref=main" "file store-main:README.md" \
+      && add "file:store-main:README.md" "$ORG/$STORE/main/README.md"
+  fi
 fi
 
 # ─── teams ───────────────────────────────────────────────────────────────────────────────────────
@@ -110,11 +174,11 @@ fi
 # exist and take a 409 at apply time, far from here. So a missing authority on an EXISTING org is
 # fatal, loudly. On an absent org the question does not arise -- no org, no teams.
 if [[ -n "$TEAMS" && -n "$ORG_ID" ]]; then
-  # `limit=100` EST une borne, donc elle doit se DIRE quand on la touche. Une troncature muette
-  # rendrait un ensemble d'existence incomplet, tofu tenterait de creer des teams qui existent, et
-  # le 409 tomberait a l'apply — loin d'ici, sur un motif qui ne nomme pas la borne. Cinq teams
-  # aujourd'hui ; ce refus est pour la forge de quelqu'un d'autre.
-  body="$(forge_curl -w '\n%{http_code}' "$FORGE/api/v1/orgs/$ORG/teams?limit=100")" \
+  # UNE page est lue, et une troncature doit se DIRE : muette, elle rendrait un ensemble d'existence
+  # incomplet, tofu tenterait de creer des teams qui existent, et le 409 tomberait a l'apply — loin
+  # d'ici. La taille d'une page est celle de la FORGE (elle plafonne `limit`, 50 par defaut et
+  # reglable) : on ne juge donc pas un compte, on lit la page 2 — non vide, la lecture est tronquee.
+  body="$(forge_curl -w '\n%{http_code}' "$FORGE/api/v1/orgs/$ORG/teams?limit=50&page=1")" \
     || { echo "forge-existing: la forge ne repond pas (teams de $ORG)" >&2; exit 1; }
   code="${body##*$'\n'}"; body="${body%$'\n'*}"
   case "$code" in
@@ -126,10 +190,11 @@ if [[ -n "$TEAMS" && -n "$ORG_ID" ]]; then
     *)   echo "forge-existing: HTTP $code sur les teams de $ORG -- on refuse de conclure" >&2
          exit 1 ;;
   esac
-  n_teams="$(printf '%s' "$body" | jq -r 'length' 2>/dev/null || echo 0)"
-  if [[ "$n_teams" -ge 100 ]]; then
-    echo "forge-existing: l'org $ORG porte >= 100 teams — la lecture est peut-etre TRONQUEE, et un" >&2
-    echo "  ensemble d'existence incomplet ferait echouer l'apply en 409, loin d'ici." >&2
+  page2="$(forge_curl -w '\n%{http_code}' "$FORGE/api/v1/orgs/$ORG/teams?limit=50&page=2")" \
+    || { echo "forge-existing: la forge ne repond pas (teams de $ORG, page 2)" >&2; exit 1; }
+  if [[ "${page2##*$'\n'}" != 200 || "$(printf '%s' "${page2%$'\n'*}" | jq -r 'length' 2>/dev/null)" != 0 ]]; then
+    echo "forge-existing: les teams de $ORG ne tiennent pas dans une page de la forge (ou la page 2 est" >&2
+    echo "  illisible) — un ensemble d'existence incomplet ferait echouer l'apply en 409, loin d'ici." >&2
     exit 1
   fi
   IFS=',' read -r -a _teams <<< "$TEAMS"

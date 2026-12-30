@@ -17,6 +17,11 @@ Ce que le **système** manipule : ce qui a été demandé, ce qui a été jugé,
 | `gate-verdicts/` | le runtime | à chaque décision de porte |
 | `provenance/` | le runtime | à la complétion — le triplet vérifié au sceau |
 | `conflicts/` | le runtime | quand le moteur de conflit explique ce qu'il a fait |
+| `arbitrations/` | le runtime | quand l'architecte arbitre une escalade — son texte, que chaque ordre suivant du ticket porte |
+| `arch-reworks/` | le runtime | quand l'architecte renvoie une PR à son producteur (`pr_rework`) — sa consigne, un fichier par ordre, que la reprise porte |
+| `producer-notes/` | le runtime | quand un producteur rend son livrable — sa note (le `summary` de son `submit_result`), un fichier par ticket et par rôle, dont la dernière version est celle que le juré de la PR reçoit |
+| `producer-blocks/` | le runtime | quand un producteur se dit bloqué — son motif (le `summary` de son `blocked`), un fichier par ticket et par rôle, que l'escalade à l'architecte cite |
+| `metrics/sessions/` | le runtime | quand une session de pod se termine ou est remplacée, à intervalle pour un pod à vie longue, et à l'arrêt de la fleet — le coût d'un segment de session, `<humain>@<machine>/<pod_id>/<session_id>-<segment>.json` |
 
 Les répertoires apparaissent au premier objet écrit. Un arbre vide est l'état normal d'un projet
 neuf, pas un défaut.

@@ -5,6 +5,18 @@ defmodule Fleet.CapProfile.DisallowedTools do
   Existing entries are followed by the runtime's bundled git-denied baseline
   and profile-specific `git_ops_denied` patterns, with duplicates removed.
   The baseline lives outside operator catalogues and fails closed when unreadable.
+
+  These patterns are an instruction to the vendor's tool gate, not a barrier. `Bash(git push:*)`
+  matches a command prefix: `git -C . push`, a script, or any HTTP client doing the same operation
+  passes it. What keeps a sandboxed pod from writing to the forge is that it holds no forge
+  credential: its environment is cleared, the authority socket that hands out forge tokens (roles
+  and system) is never mounted, the forge URL that becomes every workspace's origin is refused
+  with userinfo (`Fleet.PodRepo.Fetch`), and forge writes go through the engine. A profile mount that
+  exposed the authority socket would break this, read-only or not. A `network: open` profile
+  reaches any host, the forge included (`Fleet.Spawner.Pod.Egress`): for it, the missing
+  credential is the only barrier. A `containment: none` pod (admiral) runs as its human on the
+  host and holds whatever that human can obtain: it is outside this guarantee. Never hand a pod a
+  forge token on the strength of a denial here.
   """
 
   alias Fleet.CapProfile

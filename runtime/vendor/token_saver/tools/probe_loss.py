@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-# SOURCE: runtime/vendor/token_saver/tools/probe_loss.py
-# AUTHOR: starfleet (reverse ppgranger/token-saver, 2026-08-03)
-# STARDATE: 2026-08-03
-# STATUS: harnais de mesure de PERTE — critere de recette de la brique (14/24 amont natif,
+# harnais de mesure de PERTE — critere de recette de la brique (14/24 amont natif,
 #         23/24 sous adapter). Hors sous-arbre vendore : il est a nous.
 """Harnais de mesure de perte — brique vendorée token_saver (LCARS).
 

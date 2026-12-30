@@ -1,0 +1,66 @@
+# La carte RESSOURCES : un constat d'écarts entre le code d'un projet et ses sources matérielles
+# (schéma, BoM, datasheets), rédigé sur la face ATELIER et lu par l'architecte, qui en tire des
+# tickets code. Rien ne sort du projet par cette carte : elle ne corrige rien, elle constate.
+#
+# CHOISIE AU TICKET, JAMAIS PAR UN PROJET, ET JAMAIS PAR LE GENRE : `choice_only: true` en fait une
+# carte de la face atelier que seul un architecte atteint, en la nommant à `issue_create`
+# (`card: ressources`, `destination: workshop`). Elle n'est pas le rail d'atelier du catalogue —
+# un ticket `destination/workshop` sans choix suit toujours `workshop-direct` —, et un projet ne peut
+# pas la déclarer (`scope: ticket` se dérive de `choice_only`).
+#
+# LE PRODUCTEUR EST LE SCRIBE, pas un juge : un juge ne produit pas. Le scribe est le siège dont
+# le livrable part sur la face atelier et qui monte la face code en lecture seule — ce qu'il
+# compare aux sources.
+#
+# SANS JURY, SANS CI, pour les raisons de `workshop-direct.yaml` : le lecteur du constat est
+# l'architecte, présent et en boucle, il n'y a aucun lecteur absent à protéger ; et une PR basée sur
+# `workshop` ne porte aucune définition de workflow, aucun runner ne la servirait.
+#
+# LA SEULE PORTE est mécanique : le constat déclaré en `outputs` doit exister et ne pas être vide
+# dans le commit que le scribe livre (`Fleet.Workflow.StepOutputs`, jugé sur la HEAD du workspace du
+# pod, quelle que soit sa face). ⚠ La porte voit le TRAVAIL LIVRÉ, pas ce que cette livraison a
+# ajouté : un constat d'un ticket précédent, déjà fusionné sur l'atelier, la satisfait aussi. C'est
+# la propriété de la règle `outputs_exist` (« Files can predate this step », `StepOutputs`) ;
+# l'architecte, qui lit le constat daté de son ticket, est ce qui la referme.
+
+kind: WorkflowMap
+metadata:
+  name: ressources
+  description: "Constat d'écarts code ↔ sources matérielles (schéma, BoM, datasheets) — le scribe rédige sur la face atelier un constat Markdown sous `constats/`, merge scellé sans jury ni CI ; la porte du système exige que le constat existe et ne soit pas vide dans le commit livré. Choisie au ticket par l'architecte (`card: ressources`, destination workshop), jamais déclarée par un projet."
+  presentation: "RESSOURCES : faire constater, sans rien corriger, ce qui sépare le code d'un projet de ses sources matérielles — schéma, BoM, datasheets. Le scribe compare la face code (en lecture seule) aux documents que le ticket désigne, et rend UN CONSTAT sur la face atelier : un fichier Markdown sous `constats/`, daté dans son nom (`constats/ressources-<date>….md`). Un constat liste les ÉCARTS, chacun classé `manquant`, `en trop` ou `divergent`, avec pour chacun ce que dit le code (`fichier:ligne`) et ce que dit la source (document, page ou cellule) ; puis une section NON VÉRIFIABLE : ce que le scribe n'a pas pu lire ou trancher. Un constat sans écart est un résultat valide s'il dit ce qui a été comparé. PAS DE JUGE : le lecteur du constat, c'est toi, l'architecte — la seule porte vérifie que le constat existe et n'est pas vide dans le commit livré, pas qu'il est juste. Le constat ne corrige rien : chaque écart que tu retiens repart en TICKET CODE, sur la carte du projet. Se choisit au ticket (`card: ressources` avec `destination: workshop`), jamais par un projet."
+  # Atteinte seulement par le choix d'un architecte : jamais élue rail d'atelier (le rail reste
+  # `workshop-direct`), et `scope: ticket` en dérive — le publish refuse `scope: project` à côté.
+  choice_only: true
+
+spec:
+  # Jury VIDE délibéré — cf. l'en-tête. Le plancher mécanique (identité, secrets, ancêtre, sceau)
+  # tient seul, plus la porte `outputs` de l'étape.
+  jury: []
+  # CI IGNORÉE : un constat est de la prose, et une PR basée sur `workshop` n'a aucun runner.
+  ci: ignore
+  # Budget anti-emballement : une porte en échec relance le scribe, deux fois au plus, puis
+  # l'architecte.
+  max_rework_rounds: 2
+  steps:
+
+    # --- Étape unique (racine ET terminale) : le constat, sur la face atelier ---
+    constat:
+      role: scribe
+      # Le workspace du scribe clone `workshop`, sa PR y retourne, `main` est sa référence en
+      # lecture seule : c'est là qu'il lit le code qu'il compare.
+      face: workshop
+      needs: []
+      inputs:
+        - ticket.body               # le brief de l'architecte : les sources à comparer, le périmètre
+      outputs:
+        # LE CONTRAT du constat, lu par la porte du moteur et par l'architecte. `{date}` est résolu
+        # en GLOB (`*`), pas en date : aucune graphie n'est imposée, et le reste du nom est libre
+        # (`constats/ressources-2026-11-01-pins.md` passe).
+        - constats/ressources-{date}.md
+      gate:
+        # Une règle `terminal` en échec rend un REWORK borné (`Fleet.Workflow.Gates`), jamais une
+        # escalade gatekeeper. Les deux clés sont des FAITS SYSTÈME (`Fleet.Workflow.StepOutputs`) :
+        # ce que le scribe déclarerait sous le même nom dans son résultat est ignoré.
+        type: terminal
+        rules:
+          - "outputs_exist AND outputs_non_empty"

@@ -13,6 +13,23 @@ metadata:
   name: scribe
   # vitrine: Il produit la doctrine | Même métier, autre face : il rédige les documents du projet, avec le code en référence lecture seule.
   containment: bwrap
+  # ⚠ RESEAU OUVERT, PAR DECISION (⚖ user 2026-09-17) — et la mecanique d'egress reste ENTIERE.
+  # Mesure sur le banc beta : quatre roles butaient sur le proxy (`pypi.org`,
+  # `raw.githubusercontent.com`, `github.com`), et une liste d'hotes deplace la friction sur
+  # l'humain au lieu de la supprimer : un role qui cherche, construit ou verifie ne peut pas
+  # declarer d'avance ce qu'il lira.
+  #
+  # CE QUE CA NE RETIRE PAS : le pod garde SON namespace reseau, sans aucune route vers l'exterieur ;
+  # il sort par son proxy CONNECT, ne resout aucun nom lui-meme, et une requete hors tunnel reste
+  # refusee. Le mur, le proxy, les hotes du vendor, les hotes converges : tout est en place.
+  #
+  # CE QUE CA RETIRE, ET IL FAUT LE SAVOIR : le mur d'hotes tenait aussi ce pod a l'ecart du
+  # loopback de la MACHINE (la forge, l'API du BEAM, le deck) et du LAN — le proxy compose depuis le
+  # reseau de l'hote, et `open` accepte n'importe quel hote et n'importe quel port.
+  #
+  # REFERMER EST UNE LIGNE : `network: egress` ici, et `scope.egress_hosts` nomme les hotes. Le
+  # defaut du code reste `vendor-only`, ferme — c'est ce fichier qui ouvre, pas le moteur.
+  network: open
   # Role identity coordinates, read by the session_id builder (single source of the WHAT):
   # role_index = role slot in the hexspeak UUID. 0..6 taken (architect/starfleet collapsed on 0).
   role_index: 7
@@ -29,12 +46,14 @@ spec:
       - Grep
       - Edit
       - Write
-      # Wake rail (Monitor loaded via ToolSearch) — required in --permission-mode default.
+      # Monitor (loaded via ToolSearch) watches a background process; the wake itself needs no tool.
       - Monitor
       - ToolSearch
       # GENERIC Bash (grep/wc, local git). Same rationale as the engineer: a SCOPED Bash
       # prompts-and-hangs under --permission-mode default; real enforcement = the MOUNT
-      # (RO/RW, shaped zones) + `git_ops_denied` (forge-blind barrier).
+      # (RO/RW, shaped zones) + no forge credential in the pod (forge-blind; this role is
+      # `network: open`, so the credential is the only barrier). `git_ops_denied` is an
+      # instruction.
       - Bash
       - TaskCreate
       - TaskUpdate
@@ -54,7 +73,8 @@ spec:
       - WebSearch
       - WebFetch
     # Destructive patterns come from the universal baseline (`baseline/git-denied.yaml`,
-    # intangible). `push` = the MECHANICAL forge-blind barrier, same as every producer.
+    # intangible). `push` = an instruction, same as every producer; the barrier is the missing
+    # forge credential (`Fleet.CapProfile.DisallowedTools`).
     git_ops_denied: [push]
   knowledge:
     skills: []  # modops are listed in modop_set
@@ -75,6 +95,15 @@ spec:
     model: opus        # catalogue -> --model (alias or full name; tunable)
     effort: high       # catalogue -> --effort {low,medium,high,xhigh,max}; tunable
     boot_at_start: false
+    # A PRODUCER WRITES ANY FILE OF ITS WORKSPACE, `.cargo/config.toml` included. Under `default`
+    # the vendor asks a human before writing what it classes "sensitive" (`.cargo/`, measured on
+    # 2.1.332, `Edit` pre-approved or not): nobody answers in a pod, and three pods per ticket
+    # burned to `result_timeout` (asterion, 2026-12-01). The pod's write boundary is the bwrap
+    # mounts, its interdicts `disallowedTools` and `permissions.deny`, which this mode keeps
+    # (measured: `git push --force` refused). The tools offered stay the profile's: `--tools`
+    # cuts the built-ins, `--strict-mcp-config` and the fleet's MCP list the rest. The dialog this
+    # mode opens at start is pre-accepted by the pod's settings (`Pod.Assets`).
+    permission_mode: bypassPermissions
     # null: direct execution (get_work_item -> work -> submit_result). Same G24-11 note as
     # the engineer: with `lifetime_scope: pipe`, a subagent_template would violate the rule.
     subagent_template: null

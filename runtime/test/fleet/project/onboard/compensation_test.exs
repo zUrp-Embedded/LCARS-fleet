@@ -8,6 +8,7 @@ defmodule Fleet.Project.OnboardCompensationTest do
   use ExUnit.Case, async: false
 
   alias Fleet.Project.Onboard, as: ProjectOnboard
+  alias Fleet.Project.Onboard.Faces
 
   @moduletag :tmp_dir
 
@@ -306,6 +307,100 @@ defmodule Fleet.Project.OnboardCompensationTest do
     assert FileForge.branch_exists?("fleet/stuck", "ops", []) == {:ok, true}
   end
 
+  describe "a project HALF on the machine — import completes what is missing, touches nothing else" do
+    # LCARS-beta, 2026-10-18: the system project had its code face (seeded by the installer) and a
+    # forge repo with `main` only; import refused on the code face and nothing else made the rest.
+    defp half_installed(tmp, name) do
+      o = opts(tmp)
+      {:ok, full} = FileForge.create_repo(name, [])
+      code = Path.join(o[:code_root], name)
+      File.mkdir_p!(o[:code_root])
+      bare = "file://" <> Path.join([tmp, "forge", "fleet", "#{name}.git"])
+      {_, 0} = System.cmd("git", ["clone", "-q", bare, code], stderr_to_stdout: true)
+      File.write!(Path.join(code, "WORK-IN-PROGRESS"), "someone's")
+      {o, full, code}
+    end
+
+    test "code face ours, writer faces absent → both made and published, the code face untouched",
+         %{tmp_dir: tmp} do
+      {o, full, code} = half_installed(tmp, "moitie")
+      head = System.cmd("git", ["-C", code, "rev-parse", "HEAD"]) |> elem(0)
+
+      assert {:ok, %{repo: ^full, project_dir: ^code}} = ProjectOnboard.import(full, o)
+
+      assert File.dir?(Path.join([o[:ops_root], "moitie", ".git"]))
+      assert File.dir?(Path.join([o[:workshop_root], "moitie", ".git"]))
+      assert FileForge.branch_exists?(full, "ops", []) == {:ok, true}
+      assert FileForge.branch_exists?(full, "workshop", []) == {:ok, true}
+      assert File.read!(Path.join(code, "WORK-IN-PROGRESS")) == "someone's"
+      assert System.cmd("git", ["-C", code, "rev-parse", "HEAD"]) |> elem(0) == head
+
+      # completed, the project is a landed import: the next call is the idempotent answer
+      assert {:ok, %{repo: ^full, idempotent: true}} = ProjectOnboard.import(full, o)
+    end
+
+    test "only the workshop face missing → only it is made; a writer branch already there is cloned",
+         %{tmp_dir: tmp} do
+      {o, full, _code} = half_installed(tmp, "presque")
+      bare = Path.join([tmp, "forge", "fleet", "presque.git"])
+      {_, 0} = System.cmd("git", ["-C", bare, "branch", "ops", "main"], stderr_to_stdout: true)
+      ops = Path.join(o[:ops_root], "presque")
+      File.mkdir_p!(o[:ops_root])
+
+      {_, 0} =
+        System.cmd("git", ["clone", "-q", "--branch", "ops", "file://" <> bare, ops],
+          stderr_to_stdout: true
+        )
+
+      File.write!(Path.join(ops, "MINE"), "x")
+
+      assert {:ok, %{repo: ^full}} = ProjectOnboard.import(full, o)
+      assert File.read!(Path.join(ops, "MINE")) == "x"
+      assert File.dir?(Path.join([o[:workshop_root], "presque", ".git"]))
+      assert FileForge.branch_exists?(full, "workshop", []) == {:ok, true}
+    end
+
+    test "a present face that is NOT ours (homonym) → still refused, nothing made", %{
+      tmp_dir: tmp
+    } do
+      {o, full, code} = half_installed(tmp, "homonyme")
+
+      {_, 0} =
+        System.cmd(
+          "git",
+          ["-C", code, "remote", "set-url", "origin", "file:///ailleurs/autre/homonyme.git"],
+          stderr_to_stdout: true
+        )
+
+      assert {:error, {:already_exists, ^code}} = ProjectOnboard.import(full, o)
+      refute File.exists?(Path.join(o[:ops_root], "homonyme"))
+      assert FileForge.branch_exists?(full, "ops", []) == {:ok, false}
+    end
+
+    test "a completion that fails undoes only what it made — the face already here stays", %{
+      tmp_dir: tmp
+    } do
+      {o, full, code} = half_installed(tmp, "rate")
+      Process.put(:protect_result, {:error, {:http, 500, "boom"}})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:protect_main, _}} = ProjectOnboard.import(full, o)
+        end)
+
+      assert log =~ "completing #{full} FAILED"
+      assert File.read!(Path.join(code, "WORK-IN-PROGRESS")) == "someone's"
+      refute File.exists?(Path.join(o[:ops_root], "rate"))
+      refute File.exists?(Path.join(o[:workshop_root], "rate"))
+      assert FileForge.branch_exists?(full, "ops", []) == {:ok, false}
+      assert FileForge.branch_exists?(full, "workshop", []) == {:ok, false}
+      refute_received {:forge_deleted, _}
+
+      Process.put(:protect_result, {:ok, :created})
+      assert {:ok, %{repo: ^full}} = ProjectOnboard.import(full, o)
+    end
+  end
+
   describe "convergent re-emit — a mutation whose effect landed answers with it, never a refusal" do
     # A caller can time out after creation has completed and then repeat the request.
 
@@ -434,6 +529,19 @@ defmodule Fleet.Project.OnboardCompensationTest do
       assert face_mode(Path.join(o[:ops_root], "neuf")) == 0o2755
     end
 
+    # ⚠ LE CHEMIN DE LA CREATION L'OUBLIAIT. `build_writer_face` appelait `init_face` sans chmod,
+    # alors que l'import le posait : la face naissait sous l'umask du BEAM (mesure du 2026-09-16 sur
+    # LCARS-beta, atelier en 2755). Le mode se pose desormais dans `init_face`, par ou les trois
+    # chemins passent.
+    test "CREEES par un projet neuf : le mode est pose la aussi", %{tmp_dir: tmp} do
+      o = opts(tmp)
+
+      assert {:ok, %{repo: "fleet/tout-neuf"}} = ProjectOnboard.onboard("tout-neuf", o)
+
+      assert face_mode(Path.join(o[:workshop_root], "tout-neuf")) == 0o2775
+      assert face_mode(Path.join(o[:ops_root], "tout-neuf")) == 0o2755
+    end
+
     test "CLONEES : le mode est pose sur l'autre branche aussi", %{tmp_dir: tmp} do
       # Existing branches exercise clone-path chmod as well as creation-path chmod.
       o = opts(tmp)
@@ -448,6 +556,55 @@ defmodule Fleet.Project.OnboardCompensationTest do
 
       assert face_mode(Path.join(o[:workshop_root], "rejoint")) == 0o2775
       assert face_mode(Path.join(o[:ops_root], "rejoint")) == 0o2755
+    end
+
+    # A chmod clamps the mask of any ACL the deployment placed on the face, so a conforming mode is
+    # measured and left alone. ctime moves on a metadata write and on that write only; the second
+    # assertion is the control that proves the instrument can see a write at all.
+    defp ctime(dir),
+      do: dir |> then(&System.cmd("stat", ["-c", "%.9Z", &1])) |> elem(0) |> String.trim()
+
+    # ⚠ THE FILE SYSTEM CLOCK ADVANCES IN TICKS, and both halves of this test depend on it. Two
+    # metadata writes inside one tick carry the SAME ctime: without waiting, a spurious chmod would
+    # be invisible AND a real one could look like no write at all (measured under load, both
+    # timestamps equal to the nanosecond). Waiting on a neighbouring file leaves `dir` untouched.
+    defp apres_le_tick(voisin, stamp, restant \\ 2_000) do
+      sentinelle = Path.join(voisin, ".tick")
+      File.touch!(sentinelle)
+      bouge? = ctime(sentinelle) != stamp
+      File.rm!(sentinelle)
+
+      cond do
+        bouge? -> :ok
+        restant == 0 -> flunk("l'horloge du systeme de fichiers n'a pas avance en 2 s")
+        true -> Process.sleep(1) && apres_le_tick(voisin, stamp, restant - 1)
+      end
+    end
+
+    test "un mode deja conforme n'est pas reecrit", %{tmp_dir: tmp} do
+      dir = Path.join(tmp, "face")
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o2775)
+      avant = ctime(dir)
+      # passe la graduation : toute écriture qui suit porterait un ctime différent de `avant`
+      apres_le_tick(tmp, avant)
+
+      assert :ok = Faces.chmod_face(dir, 0o2775)
+      assert ctime(dir) == avant
+      assert face_mode(dir) == 0o2775
+
+      apres_le_tick(tmp, ctime(dir))
+
+      assert :ok = Faces.chmod_face(dir, 0o2755)
+      assert ctime(dir) != avant
+      assert face_mode(dir) == 0o2755
+    end
+
+    test "un dossier illisible est un refus nomme, jamais un mode pose a l'aveugle", %{
+      tmp_dir: tmp
+    } do
+      assert {:error, {:face_mode_unreadable, _dir, :enoent}} =
+               Faces.chmod_face(Path.join(tmp, "absente"), 0o2775)
     end
   end
 end

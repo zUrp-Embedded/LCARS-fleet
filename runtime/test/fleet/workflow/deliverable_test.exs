@@ -1,15 +1,20 @@
 defmodule Fleet.Workflow.DeliverableTest do
-  # O5: payload/native publication against isolated local bare remotes. These fixtures cover
-  # selected gate failures, not every unsafe deliverable or remote partial-failure behavior.
+  # O5: native publication against isolated local bare forges, read through the engine's
+  # quarantine, and the validation of the options. deliverable_quarantine_test.exs holds the
+  # quarantine's own safety witnesses. These fixtures cover selected gate failures, not every unsafe
+  # deliverable or remote partial-failure behavior.
   use ExUnit.Case, async: true
 
   alias Fleet.Workflow.Deliverable
 
   @moduletag :tmp_dir
+  @moduletag :requires_git
+  @moduletag :requires_bwrap
+  @moduletag :requires_prlimit
 
   defp g(dir, args), do: System.cmd("git", ["-C", dir] ++ args, stderr_to_stdout: true)
 
-  # Separately initialized workspace and bare remote, seeded with the same base by push.
+  # A pod workspace and the bare forge it started from, seeded with the same base.
   defp setup_ws(tmp, name) do
     bare = Path.join(tmp, "#{name}.git")
     File.mkdir_p!(bare)
@@ -20,70 +25,154 @@ defmodule Fleet.Workflow.DeliverableTest do
     {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", ws], stderr_to_stdout: true)
     {_, 0} = g(ws, ["config", "user.email", "engineer@lcars.local"])
     {_, 0} = g(ws, ["config", "user.name", "LCARS-engineer"])
-    {_, 0} = g(ws, ["remote", "add", "origin", bare])
     File.write!(Path.join(ws, "base.txt"), "base")
     {_, 0} = g(ws, ["add", "."])
     {_, 0} = g(ws, ["commit", "-q", "-m", "base"])
-    {_, 0} = g(ws, ["push", "-q", "origin", "main"])
+    {_, 0} = g(ws, ["push", "-q", bare, "main"])
     {out, 0} = g(ws, ["rev-parse", "HEAD"])
     {ws, bare, String.trim(out)}
   end
 
-  # Distinct fixture author/committer emails exercise membership independently. Production identity
-  # comes from ForgeIdentity, with human author and role coauthor trailer.
-  defp payload_identity do
-    %{
-      author_name: "LCARS-engineer",
-      author_email: "engineer@lcars.local",
-      committer_name: "Fixture Committer",
-      committer_email: "committer@fixture.test"
-    }
+  defp commit(ws, file, content, email \\ "engineer@lcars.local") do
+    File.write!(Path.join(ws, file), content)
+    {_, 0} = g(ws, ["add", "."])
+    {_, 0} = g(ws, ["-c", "user.email=#{email}", "-c", "user.name=n", "commit", "-q", "-m", file])
+    {out, 0} = g(ws, ["rev-parse", "HEAD"])
+    String.trim(out)
   end
 
-  defp payload_allowed, do: ["engineer@lcars.local", "committer@fixture.test"]
-
-  describe "mode :payload" do
-    test "writes + commits (system) + gate OK + push onto the system-chosen branch (F-04)",
-         %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "payload-ok")
-
-      opts = %{
-        mode: :payload,
+  defp delivery(ws, bare, base, extra \\ %{}) do
+    Map.merge(
+      %{
+        mode: :git_native,
         workspace: ws,
         base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/engineer/m-42",
-        files: [%{"path" => "src/blink.py", "content" => "def blink(): pass  # GPIO5\n"}],
-        identity: payload_identity(),
-        message: "feat: blink"
-      }
+        allowed_emails: ["engineer@lcars.local"],
+        remote: bare,
+        target_branch: "deliverables/engineer/native",
+        delivery_opts: [scratch_root: Path.join(Path.dirname(ws), "scratch")]
+      },
+      extra
+    )
+  end
 
-      assert {:ok, %{commit_sha: <<_::binary-size(40)>> = sha, pushed?: true, mode: :payload}} =
-               Deliverable.publish(opts)
+  describe "publication from the quarantine" do
+    test "the agent committed → gate OK + push (system rewrites nothing)", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "native-ok")
+      sha = commit(ws, "feature.py", "x = 1\n")
 
-      # F-04: the pushed ref is the one chosen by the system, not "main".
-      {pushed, 0} = g(bare, ["rev-parse", "deliverables/engineer/m-42"])
+      assert {:ok, %{pushed?: true, mode: :git_native, commit_sha: ^sha}} =
+               Deliverable.publish(delivery(ws, bare, base))
+
+      {pushed, 0} = g(bare, ["rev-parse", "deliverables/engineer/native"])
       assert String.trim(pushed) == sha
-      # base/main on the remote did not move.
-      {main, 0} = g(bare, ["rev-parse", "main"])
-      assert String.trim(main) == base
-
-      {who, 0} = g(ws, ["log", "-1", "--format=%ae|%ce"])
-      assert String.trim(who) == "engineer@lcars.local|committer@fixture.test"
     end
 
+    test "no commit produced (HEAD == base) → :no_deliverable_commit", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "native-empty")
+      assert {:error, :no_deliverable_commit} = Deliverable.publish(delivery(ws, bare, base))
+    end
+
+    test "identity forged by the agent → gate BLOCKS, NO push", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "native-fraud")
+      commit(ws, "x.py", "x = 1\n", "architect@lcars.local")
+
+      assert {:error, {:bad_identity, ["architect@lcars.local"], _commits}} =
+               Deliverable.publish(delivery(ws, bare, base, %{target_branch: "deliverables/x"}))
+
+      assert {_, 128} = g(bare, ["rev-parse", "--verify", "deliverables/x"])
+    end
+
+    test "a secret in the delivery → gate BLOCKS, NO push", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "native-secret")
+      # Split: the secret scan reads this file's text, and must not find the fake key whole.
+      commit(ws, "config.py", "KEY = \"sk-ant-" <> "AAAABBBBCCCCDDDDEEEE\"\n")
+
+      assert {:error, {:secret_detected, "anthropic_key", _}} =
+               Deliverable.publish(delivery(ws, bare, base))
+
+      {_, rc} = g(bare, ["rev-parse", "--verify", "-q", "deliverables/engineer/native"])
+      assert rc != 0
+    end
+
+    test "a held path in the delivery → gate BLOCKS, NO push", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "native-held")
+      commit(ws, "LICENSE", "GPL\n")
+
+      assert {:error, {:off_limits_path, "LICENSE"}} =
+               Deliverable.publish(delivery(ws, bare, base, %{off_limits: ["LICENSE"]}))
+
+      {_, rc} = g(bare, ["rev-parse", "--verify", "-q", "deliverables/engineer/native"])
+      assert rc != 0
+    end
+
+    test "held paths that cannot be told → the engine's unavailability, nothing fetched", %{
+      tmp_dir: tmp
+    } do
+      {ws, bare, base} = setup_ws(tmp, "native-held-unknown")
+      commit(ws, "a.txt", "a\n")
+
+      assert {:error, {:delivery_unavailable, {:off_limits_unknown, :org_unreadable}}} =
+               Deliverable.publish(
+                 delivery(ws, bare, base, %{off_limits: {:unknown, :org_unreadable}})
+               )
+
+      assert {:error, {:bad_opt, {:off_limits, [:x]}}} =
+               Deliverable.publish(delivery(ws, bare, base, %{off_limits: [:x]}))
+
+      # counted before anything freezes: a timeout or an edit in progress clears on its own
+      assert Deliverable.transient_unavailability?({:off_limits_unknown, :org_unreadable})
+    end
+
+    test "push? false → verified, no push, target_branch optional", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "no-push")
+      commit(ws, "a.txt", "a\n")
+
+      opts = ws |> delivery(bare, base, %{push?: false}) |> Map.delete(:target_branch)
+      assert {:ok, %{pushed?: false, mode: :git_native}} = Deliverable.publish(opts)
+      assert {_, 128} = g(bare, ["rev-parse", "--verify", "deliverables/engineer/native"])
+    end
+  end
+
+  describe "without a base (:root): every commit the forge does not have" do
+    test "a secret in the ROOT commit of a history the forge has none of is refused", %{
+      tmp_dir: tmp
+    } do
+      bare = Path.join(tmp, "empty.git")
+      {_, 0} = System.cmd("git", ["init", "-q", "--bare", "-b", "main", bare])
+      ws = Path.join(tmp, "root-ws")
+      {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", ws])
+      # Split: the secret scan reads this file's text, and must not find the fake key whole.
+      commit(ws, "config.py", "KEY = \"sk-ant-" <> "AAAABBBBCCCCDDDDEEEE\"\n")
+      commit(ws, "readme.md", "clean\n")
+
+      assert {:error, {:secret_detected, "anthropic_key", _}} =
+               Deliverable.publish(delivery(ws, bare, :root, %{target_branch: "main"}))
+
+      assert {_, 128} = g(bare, ["rev-parse", "--verify", "main"])
+    end
+
+    test "what the forge already has is not judged, what it lacks is, root commit included", %{
+      tmp_dir: tmp
+    } do
+      {ws, bare, _base} = setup_ws(tmp, "root-range")
+      sha = commit(ws, "feature.py", "x = 1\n")
+
+      assert {:ok, %{pushed?: true, commit_sha: ^sha}} =
+               Deliverable.publish(delivery(ws, bare, :root))
+
+      # Nothing new since: the target branch of the forge holds the head.
+      assert {:error, :no_deliverable_commit} = Deliverable.publish(delivery(ws, bare, :root))
+
+      # Held on another branch only: still delivered to this one, nothing left to judge.
+      assert {:ok, %{pushed?: true, commit_sha: ^sha}} =
+               Deliverable.publish(delivery(ws, bare, :root, %{target_branch: "main"}))
+    end
+  end
+
+  describe "validation" do
     test "R2-07/10 : a MISTYPED required field → {:error, {:bad_opt, _}} (types validated, not just presence)" do
-      # the type-check cuts BEFORE the git ops → no real ws needed
-      base = %{
-        mode: :payload,
-        workspace: "/tmp/ws",
-        base_sha: "abc",
-        allowed_emails: ["e@x"],
-        files: [],
-        identity: %{},
-        message: "m"
-      }
+      base = delivery("/tmp/ws", "/tmp/forge.git", String.duplicate("a", 40))
 
       assert {:error, {:bad_opt, {:workspace, _}}} = Deliverable.publish(%{base | workspace: 42})
       assert {:error, {:bad_opt, {:base_sha, _}}} = Deliverable.publish(%{base | base_sha: nil})
@@ -95,37 +184,31 @@ defmodule Fleet.Workflow.DeliverableTest do
                Deliverable.publish(%{base | allowed_emails: [42]})
     end
 
-    test "JG-076 : un `base_sha` BIEN TYPE mais malforme est refuse — le type n'est pas la forme" do
-      # JG-076: reject option-like or malformed revisions before interpolating Git ranges.
-      base = %{
-        mode: :payload,
-        workspace: "/tmp/ws",
-        base_sha: "abc",
-        allowed_emails: ["e@x"],
-        files: [],
-        identity: %{},
-        message: "m"
-      }
+    test "JG-076 : un `base_sha` ni commit ni :root est refuse — le type ne fait pas la forme" do
+      base = delivery("/tmp/ws", "/tmp/forge.git", String.duplicate("a", 40))
 
-      for hostile <- ["--upload-pack=touch /tmp/pwned", "-x", "a b", "..HEAD", ""] do
+      for hostile <-
+            [
+              "--upload-pack=touch /tmp/pwned",
+              "-x",
+              "a b",
+              "..HEAD",
+              "",
+              "main",
+              "HEAD",
+              "abc1234"
+            ] do
         assert {:error, {:bad_opt, {:base_sha, ^hostile}}} =
                  Deliverable.publish(%{base | base_sha: hostile}),
                "#{inspect(hostile)} a franchi la porte de publication"
       end
     end
 
-    test "TEMOIN JG-076 : un sha et un ref valides passent la validation de forme" do
-      # Positive form control: only excludes the base_sha rejection; incomplete identity fails later.
-      base = %{
-        mode: :payload,
-        workspace: "/tmp/ws-inexistant-#{System.unique_integer([:positive])}",
-        allowed_emails: ["e@x"],
-        files: [],
-        identity: %{},
-        message: "m"
-      }
+    test "TEMOIN JG-076 : un sha complet et :root passent la validation de forme" do
+      base =
+        delivery("/tmp/ws-inexistant-#{System.unique_integer([:positive])}", "/tmp/f.git", "x")
 
-      for ok <- ["abc1234", "0123456789abcdef0123456789abcdef01234567", "refs/heads/main", "HEAD"] do
+      for ok <- ["0123456789abcdef0123456789abcdef01234567", :root] do
         refute match?(
                  {:error, {:bad_opt, {:base_sha, _}}},
                  Deliverable.publish(Map.put(base, :base_sha, ok))
@@ -134,329 +217,66 @@ defmodule Fleet.Workflow.DeliverableTest do
       end
     end
 
-    test "secret in the payload → gate BLOCKS, NO push", %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "payload-secret")
-      {before, 0} = g(bare, ["rev-parse", "main"])
+    test "the system never writes a deliverable: only native commits are published", %{
+      tmp_dir: tmp
+    } do
+      {ws, bare, base} = setup_ws(tmp, "no-payload")
 
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [%{"path" => "leak.txt", "content" => "TOKEN=sk-ant-api03-LEAKED123456\n"}],
-        identity: payload_identity(),
-        message: "oops"
-      }
-
-      assert {:error, {:secret_detected, "anthropic_key", _}} = Deliverable.publish(opts)
-
-      # Remote main is unchanged and the target ref absent; local commit presence is not asserted here.
-      {after_push, 0} = g(bare, ["rev-parse", "main"])
-      assert before == after_push
-      assert {_, 1} = g(bare, ["rev-parse", "--verify", "-q", "deliverables/x"])
-    end
-
-    test "payload without files → :no_files_in_payload", %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "payload-empty")
-
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [],
-        identity: payload_identity(),
-        message: "nothing"
-      }
-
-      assert {:error, :no_files_in_payload} = Deliverable.publish(opts)
-    end
-
-    test ".git/hooks/ planted by the pod do NOT execute world-side (commit+push)",
-         %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "payload-hooks")
-      sentinel = Path.join(tmp, "pwned")
-      hooks = Path.join([ws, ".git", "hooks"])
-      File.mkdir_p!(hooks)
-      # The pod (adversary) plants pre-commit AND pre-push hooks that would run code world-side.
-      for h <- ["pre-commit", "pre-push"] do
-        p = Path.join(hooks, h)
-        File.write!(p, "#!/bin/sh\ntouch #{sentinel}\n")
-        File.chmod!(p, 0o755)
+      for mode <- [:payload, :wat] do
+        assert {:error, {:invalid_mode, ^mode}} =
+                 Deliverable.publish(delivery(ws, bare, base, %{mode: mode}))
       end
 
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [%{"path" => "a.txt", "content" => "a\n"}],
-        identity: payload_identity(),
-        message: "feat: a"
-      }
-
-      assert {:ok, %{pushed?: true}} = Deliverable.publish(opts)
-      # core.hooksPath=/dev/null on the system-side ops → no hook executed.
-      refute File.exists?(sentinel)
-      # The deliverable is still properly pushed (the fix does not break publication).
-      {_pushed, 0} = g(bare, ["rev-parse", "deliverables/x"])
+      # The working tree is no source any more: Git never runs in a pod's repository.
+      for source <- [:working_tree, :elsewhere] do
+        assert {:error, {:bad_opt, {:source, ^source}}} =
+                 Deliverable.publish(delivery(ws, bare, base, %{source: source}))
+      end
     end
 
-    test "path traversal in the payload → BLOCKS before any write", %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "payload-traversal")
+    test "a forge URL, commits for base and expected head, branch names", %{tmp_dir: tmp} do
+      {ws, _bare, base} = setup_ws(tmp, "native-quarantine-shape")
+      opts = delivery(ws, "origin", base, %{target_branch: "deliverables/x"})
 
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [%{"path" => "../escape.txt", "content" => "x"}],
-        identity: payload_identity(),
-        message: "evil"
-      }
+      assert {:error, {:missing_opts, [:remote]}} =
+               Deliverable.publish(opts |> Map.delete(:remote) |> Map.put(:push?, false))
 
-      assert {:error, {:path_traversal, "../escape.txt"}} = Deliverable.publish(opts)
-    end
+      assert {:error, {:bad_opt, {:base_sha, "main"}}} =
+               Deliverable.publish(%{opts | base_sha: "main"})
 
-    test "WI-1 — payload `.gitattributes filter=` + armed clean filter → REFUSED, the filter does NOT run",
-         %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "payload-clean-filter")
+      assert {:error, {:bad_opt, {:expected_head, "HEAD"}}} =
+               Deliverable.publish(Map.put(opts, :expected_head, "HEAD"))
 
-      # Payload would activate a repository clean filter during world-side git add.
-      sentinel = Path.join(tmp, "clean_filter_ran")
-      File.rm(sentinel)
+      assert {:error, {:bad_opt, {:remote, 42}}} = Deliverable.publish(%{opts | remote: 42})
 
-      {_, 0} =
-        g(ws, ["config", "filter.pwn.clean", "sh -c 'touch #{sentinel}; cat'"])
+      assert {:error, {:invalid_ref, "refs/heads/x"}} =
+               Deliverable.publish(%{opts | target_branch: "refs/heads/x"})
 
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [
-          %{"path" => ".gitattributes", "content" => "*.txt filter=pwn\n"},
-          %{"path" => "x.txt", "content" => "hello\n"}
-        ],
-        identity: payload_identity(),
-        message: "evil filter"
-      }
+      assert {:error, {:invalid_ref, "HEAD"}} =
+               Deliverable.publish(%{opts | target_branch: "HEAD"})
 
-      assert {:error, {:dangerous_gitattributes, ".gitattributes"}} = Deliverable.publish(opts)
+      for ref <- ["refs/heads/x", "HEAD~1"] do
+        assert {:error, {:invalid_ref, ^ref}} =
+                 Deliverable.publish(Map.merge(opts, %{local_ref: ref, push?: false}))
+      end
 
-      refute File.exists?(sentinel)
-      # Both proposed files remain absent, alongside the execution sentinel.
-      refute File.exists?(Path.join(ws, ".gitattributes"))
-      refute File.exists?(Path.join(ws, "x.txt"))
-    end
+      # push? nil skips publication and passes validation; "origin" is no forge the engine can
+      # read: the engine's refusal, not the pod's.
+      assert {:error, {:delivery_unavailable, {:forge, {:unsafe_forge_url, "origin"}}}} =
+               Deliverable.publish(Map.put(opts, :push?, nil))
 
-    test "WI-1 — payload writing under `.git/` (e.g. `.git/config`) → REFUSED before any write",
-         %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "payload-dotgit")
-
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [
-          %{
-            "path" => ".git/config",
-            "content" => "[filter \"pwn\"]\n\tclean = touch /tmp/pwned\n"
-          }
-        ],
-        identity: payload_identity(),
-        message: "evil config"
-      }
-
-      assert {:error, {:dotgit_path, ".git/config"}} = Deliverable.publish(opts)
-    end
-
-    test "WI-1 — a BENIGN `.gitattributes` (no filter=/diff=) stays allowed",
-         %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "payload-benign-attrs")
-
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/benign",
-        # `text`/`eol` execute no external command → not blocked (no false positive).
-        files: [%{"path" => ".gitattributes", "content" => "*.txt text eol=lf\n"}],
-        identity: payload_identity(),
-        message: "benign attrs"
-      }
-
-      assert {:ok, %{pushed?: true}} = Deliverable.publish(opts)
-      {_pushed, 0} = g(bare, ["rev-parse", "deliverables/benign"])
-    end
-
-    test "F081 — checked-in symlink in the workspace → BLOCKS (no escape via File.write)",
-         %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "payload-symlink")
-
-      # Untracked symlink planted in the workspace; unlike the title, no commit records it.
-      # Lexical path validation alone would not stop File.write following it outside.
-      escape = Path.join(tmp, "escape-target")
-      File.mkdir_p!(escape)
-      File.ln_s!(escape, Path.join(ws, "out"))
-
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "deliverables/x",
-        files: [%{"path" => "out/escape.txt", "content" => "x"}],
-        identity: payload_identity(),
-        message: "evil"
-      }
-
-      assert {:error, {:symlink_escape, "out/escape.txt"}} = Deliverable.publish(opts)
-      refute File.exists?(Path.join(escape, "escape.txt"))
-    end
-  end
-
-  describe "mode :git_native" do
-    test "the agent committed → gate OK + push (system rewrites nothing)", %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "native-ok")
-      # Fixture commits locally with configured identity; no pod isolation is exercised.
-      File.write!(Path.join(ws, "feature.py"), "x = 1\n")
-      {_, 0} = g(ws, ["add", "."])
-      {_, 0} = g(ws, ["commit", "-q", "-m", "feat: agent work"])
-
-      opts = %{
-        mode: :git_native,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: ["engineer@lcars.local"],
-        remote: "origin",
-        target_branch: "deliverables/engineer/native"
-      }
-
-      assert {:ok, %{pushed?: true, mode: :git_native, commit_sha: sha}} =
-               Deliverable.publish(opts)
-
-      {pushed, 0} = g(bare, ["rev-parse", "deliverables/engineer/native"])
-      assert String.trim(pushed) == sha
-    end
-
-    test "no commit produced (HEAD == base) → :no_deliverable_commit", %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "native-empty")
-
-      opts = %{
-        mode: :git_native,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: ["engineer@lcars.local"],
-        remote: "origin",
-        target_branch: "deliverables/x"
-      }
-
-      assert {:error, :no_deliverable_commit} = Deliverable.publish(opts)
-    end
-
-    test "identity forged by the agent → gate BLOCKS, NO push", %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "native-fraud")
-      {before, 0} = g(bare, ["rev-parse", "main"])
-      File.write!(Path.join(ws, "x.py"), "x = 1\n")
-      {_, 0} = g(ws, ["add", "."])
-
-      {_, 0} =
-        g(ws, [
-          "-c",
-          "user.email=architect@lcars.local",
-          "-c",
-          "user.name=evil",
-          "commit",
-          "-q",
-          "-m",
-          "fraud"
-        ])
-
-      opts = %{
-        mode: :git_native,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: ["engineer@lcars.local"],
-        remote: "origin",
-        target_branch: "deliverables/x"
-      }
-
-      assert {:error, {:bad_identity, ["architect@lcars.local"]}} = Deliverable.publish(opts)
-      # This checks main only, not absence of deliverables/x or the number of push attempts.
-      {after_push, 0} = g(bare, ["rev-parse", "main"])
-      assert before == after_push
-    end
-  end
-
-  describe "validation" do
-    test "unknown mode → :invalid_mode", %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "bad-mode")
-
-      assert {:error, {:invalid_mode, :wat}} =
-               Deliverable.publish(%{
-                 mode: :wat,
-                 workspace: ws,
-                 base_sha: base,
-                 allowed_emails: []
-               })
-    end
-
-    test "malformed target_branch (F-04 kept) → :invalid_ref, no write", %{tmp_dir: tmp} do
-      {ws, _bare, base} = setup_ws(tmp, "bad-ref")
-
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        remote: "origin",
-        target_branch: "../evil",
-        files: [%{"path" => "a.txt", "content" => "a\n"}],
-        identity: payload_identity(),
-        message: "x"
-      }
-
-      assert {:error, {:invalid_ref, "../evil"}} = Deliverable.publish(opts)
-      # Worktree/index remain clean; this assertion alone does not count commits.
       {st, 0} = g(ws, ["status", "--porcelain"])
       assert String.trim(st) == ""
     end
 
-    test "push? false → local commit, no push, target_branch optional", %{tmp_dir: tmp} do
-      {ws, bare, base} = setup_ws(tmp, "no-push")
-      {before, 0} = g(bare, ["rev-parse", "main"])
+    test "malformed target_branch (F-04 kept) → :invalid_ref, no write", %{tmp_dir: tmp} do
+      {ws, bare, base} = setup_ws(tmp, "bad-ref")
 
-      opts = %{
-        mode: :payload,
-        workspace: ws,
-        base_sha: base,
-        allowed_emails: payload_allowed(),
-        push?: false,
-        files: [%{"path" => "a.txt", "content" => "a\n"}],
-        identity: payload_identity(),
-        message: "local only"
-      }
+      assert {:error, {:invalid_ref, "../evil"}} =
+               Deliverable.publish(delivery(ws, bare, base, %{target_branch: "../evil"}))
 
-      assert {:ok, %{pushed?: false, mode: :payload}} = Deliverable.publish(opts)
-      {after_push, 0} = g(bare, ["rev-parse", "main"])
-      assert before == after_push
+      {st, 0} = g(ws, ["status", "--porcelain"])
+      assert String.trim(st) == ""
     end
   end
 end

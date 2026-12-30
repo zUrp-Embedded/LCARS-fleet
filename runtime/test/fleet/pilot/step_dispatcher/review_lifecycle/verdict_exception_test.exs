@@ -68,7 +68,7 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.VerdictExceptionTest do
       refute_received {:comment, _, _, "[verdict-gatekeeper:pr-7:round-1]"}
       assert_received {:label, "lcars-awaits-arch"}
 
-      assert_received {:comment, 4, body, "[merge-blocked-escalation:pr-7]"}
+      assert_received {:comment, 4, body, "[merge-blocked-escalation:pr-7:verdict_gray_zone]"}
       assert body =~ "n'est PAS armée"
     end
 
@@ -109,7 +109,7 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.VerdictExceptionTest do
 
       refute_received {:comment, _, _, "[verdict-gatekeeper:pr-7:round-1]"}
 
-      assert_received {:comment, 4, body, "[merge-blocked-escalation:pr-7]"}
+      assert_received {:comment, 4, body, "[merge-blocked-escalation:pr-7:verdict_gray_zone]"}
       assert body =~ "déjà été dépensée"
       assert body =~ "Aucun conflit git"
     end

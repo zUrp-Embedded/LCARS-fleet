@@ -1,0 +1,40 @@
+{
+  "hasCompletedOnboarding": true,
+  "hasAcknowledgedCostThreshold": true,
+  "crossSessionInbound": "accept",
+  "skipDangerousModePermissionPrompt": true,
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'd=\"${LCARS_POD_DIR:-$HOME}\"; exec bash \"$d/wake_hook.sh\" session-start \"$d/turn.flag\"'"
+          }
+        ]
+      }
+    ],
+    "CwdChanged": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'd=\"${LCARS_POD_DIR:-$HOME}\"; exec bash \"$d/wake_hook.sh\" cwd-changed \"$d/turn.flag\"'"
+          }
+        ]
+      }
+    ],
+    "FileChanged": [
+      {
+        "matcher": "turn\\.flag",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'd=\"${LCARS_POD_DIR:-$HOME}\"; exec bash \"$d/wake_hook.sh\" file-changed \"$d/turn.flag\"'",
+            "asyncRewake": true
+          }
+        ]
+      }
+    ]
+  }
+}

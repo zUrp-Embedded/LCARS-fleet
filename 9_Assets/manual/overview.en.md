@@ -1,0 +1,91 @@
+## 1. Function
+
+LCARS-fleet puts Claude Code agents to work on your projects, and checks their work before merging it.
+
+| | |
+|---|---|
+| Input | a request, dictated in plain language |
+| Output | a merged pull request, or a question put to you |
+| Place | your machine, your Gitea forge |
+| Agents | Claude Code, on your Anthropic account |
+
+## 2. Functional diagram
+
+```
+          request                 ticket
+ YOU -------------> ARCHITECT -------------> SCOPER
+   ^                     ^                     |
+   |                     |  refusal            | approval
+   |                     +---------------------+
+   |                     |                     v
+   |                     |  2 reworks       ENGINEER
+   |                     |  no agreement       |
+   |                     |                     v
+   |                     +------------- CI + 2 JUDGES
+   |                                           |
+   |            merged pull request            | approval
+   +-------------------------------------------+
+```
+
+| Block | Function |
+|---|---|
+| Architect | talks with you, writes the tickets, calls you when a decision is needed |
+| Scoper | sends back a ticket that is too vague, before any production |
+| Engineer | writes the code and its tests |
+| CI | runs the project's tests, on the runner of your forge |
+| Judges | one checks the evidence, the other conformity to the request |
+
+This path is that of one card. A card sets the steps, the judges and the CI. Others are shipped:
+documentation, exploration, working notes. They have no judge. You choose the project's card when it is
+created.
+
+## 3. Operating characteristics
+
+| Parameter | Min | Typ | Max | Unit |
+|---|---:|---:|---:|---|
+| Duration of a delivered ticket (1) | 0.5 | 3.3 | 19 | h |
+| Simultaneous tickets per project | 1 | 5 | 15 | |
+| Reworks before calling you | | | 2 | |
+| Tokens consumed per ticket | | n.c. | | |
+
+(1) From opening to merge, waits included: 10th, 50th and 90th percentiles of 599 tickets from 4 projects,
+read on 2026-12-30 on one machine.
+
+n.c.: not characterized. The consumption is charged to your Anthropic account.
+
+## 4. Guarantees
+
+| Property | Mechanism |
+|---|---|
+| The author does not merge its own work (1) | it has neither a forge token nor the right to push |
+| The author does not judge itself | the judges are other agents, under other accounts |
+| A judge who disagrees blocks the merge | the approval of every judge of the card is required |
+| An outage does not lose the state of a ticket | it is written on the forge |
+| The fleet publishes only where you allow it | you link each GitHub or GitLab repository yourself |
+
+(1) Except the architect of the `lcars-fleet` project, the code of the fleet itself: [isolation](../../docs/isolation.md).
+
+## 5. Limiting values
+
+Beyond these, behaviour is not guaranteed.
+
+| Limit | Consequence |
+|---|---|
+| Machine shared or exposed to the internet | not recommended: trusted network only |
+| Machine that holds your personal data | not recommended: prefer a dedicated machine or distribution |
+| Project without tests | the CI and the judge of evidence have nothing to measure |
+| Request without a completion criterion | the scoper sends it back |
+
+The agents can reach the internet and your local network, and read the Claude login they use.
+
+## 6. What it does not do
+
+- It does not guarantee code without defects. On a card with judges, agents other than the author judged it.
+- It works only with Claude Code and Gitea.
+- It does not install directly on Windows or macOS. Windows goes through WSL 2.
+
+## 7. Next
+
+- [Installation](setup.en.md)
+- [Use](usage.en.md)
+- [The code and its documentation](../../README.md)

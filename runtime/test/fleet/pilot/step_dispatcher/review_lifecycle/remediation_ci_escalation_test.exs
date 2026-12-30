@@ -46,7 +46,7 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.RemediationCiEscalationTest
     refute body =~ "non classifié"
   end
 
-  test "ci_stalled/5 with {:ci_impossible, :no_workflow} → the CI rail, not a rebase" do
+  test "ci_stalled/5 with {:ci_impossible, :no_workflow} → the CI rail, not a conflict" do
     assert {:skipped, {:merge_blocked_escalated, 6}} =
              Remediation.ci_stalled(
                6,

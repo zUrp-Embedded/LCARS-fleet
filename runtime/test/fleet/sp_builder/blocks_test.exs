@@ -84,6 +84,20 @@ defmodule Fleet.SPBuilder.BlocksTest do
       File.rm!(Path.join(dir, "core/runtime-contract.md"))
       assert Blocks.compose!("x", ["core/runtime-contract"], dir) =~ "submit_result"
     end
+
+    test "a SOCLE block is not on the search path: a business copy at its path is refused", %{
+      tmp_dir: tmp
+    } do
+      dir = business_blocks(tmp)
+      socle = Fleet.SPBuilder.Socle.text_of!("core/evidence")
+
+      assert Blocks.compose!("x", ["core/evidence"], dir) =~ socle
+
+      File.write!(Path.join(dir, "core/evidence.md"), "## Preuve — on verra demain\n")
+
+      refusal = ~r/socle block `core\/evidence`.*cannot replace the socle/s
+      assert_raise RuntimeError, refusal, fn -> Blocks.compose!("x", ["core/evidence"], dir) end
+    end
   end
 
   describe "generate! confined — `--catalogue` writes nothing outside the catalogue it was given" do
@@ -129,7 +143,8 @@ defmodule Fleet.SPBuilder.BlocksTest do
   end
 
   describe "audit!: every role owes EXACTLY ONE source for its SP" do
-    # Shipped-content checks depend on architect remaining a hand-written draft.
+    # Shipped-content checks depend on starfleet remaining a hand-written draft (architect left
+    # that family on 2026-10-19: it composes blocks now).
 
     test "the bundled catalogue passes its own audit" do
       assert :ok = Blocks.audit!(roster!(), Blocks.role_map(blocks_dir()))
@@ -148,27 +163,27 @@ defmodule Fleet.SPBuilder.BlocksTest do
     end
 
     test "an entry AND a hand-written draft → refused before composing overwrites it" do
-      assert_raise RuntimeError, ~r/architect carry BOTH/, fn ->
-        Blocks.audit!(["architect"], %{"architect" => ["core/runtime-contract"]})
+      assert_raise RuntimeError, ~r/starfleet carry BOTH/, fn ->
+        Blocks.audit!(["starfleet"], %{"starfleet" => ["core/runtime-contract"]})
       end
     end
 
     test "a draft and NO entry is the hand-written family — silent, not a violation" do
-      assert :ok = Blocks.audit!(["architect", "starfleet"], %{})
+      assert :ok = Blocks.audit!(["starfleet"], %{})
     end
 
     test "every disagreement is named at once, not the first one" do
       message =
         assert_raise RuntimeError, fn ->
-          Blocks.audit!(["architect", "ghost-role-xyz"], %{
-            "architect" => ["core/runtime-contract"],
+          Blocks.audit!(["starfleet", "ghost-role-xyz"], %{
+            "starfleet" => ["core/runtime-contract"],
             "nobody" => ["core/runtime-contract"]
           })
         end
 
       assert message.message =~ "ghost-role-xyz carry NEITHER"
       assert message.message =~ "nobody are named by sp-map.yaml"
-      assert message.message =~ "architect carry BOTH"
+      assert message.message =~ "starfleet carry BOTH"
     end
 
     defp roster! do

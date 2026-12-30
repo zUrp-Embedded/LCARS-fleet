@@ -1,9 +1,5 @@
 #!/bin/bash
-#
-# SOURCE: test/integration/sandbox_notrace_test.sh
-# AUTHOR: starfleet
-# STARDATE: 2026-06-14
-# STATUS: MANUAL INTEGRATION PROBE — standalone, outside mix gate (needs bwrap+userns+tmux). Run by hand.
+# MANUAL INTEGRATION PROBE — standalone, outside mix gate (needs bwrap+userns+tmux). Run by hand.
 #
 # F094 (a CARDINAL invariant, not testable hermetically): "the agent sees NO LCARS trace". It depends on
 # the bwrap sandbox VIEW, so only a REAL bwrap can prove it. This test runs `bin/bwrap_launch.sh` — the
@@ -72,7 +68,7 @@ WORK="$(mktemp -d)"
 POD_DIR="$WORK/pod"
 SOCK_BASE="$WORK/sock"
 CLAUDE_DIR="$WORK/claudedir"
-GIT_MIRROR="$WORK/gitmirror"
+PODS_LOGIN_DIR="$WORK/claude-pods"
 VENDOR_SHARE="$WORK/vendor-share"
 VENDOR_BIN="$WORK/fake-claude"
 MCP_SOCK_BASE="$WORK/mcp-sock"
@@ -94,10 +90,10 @@ trap cleanup EXIT
 # Without this the probe dies at the boundary on the /run/lcars/mcp default, before a sandbox is ever
 # projected -- which is how it had been failing: a manual probe nobody ran had gone stale against a
 # launcher precondition added with the AF_UNIX transport.
-mkdir -p "$POD_DIR" "$SOCK_BASE" "$CLAUDE_DIR" "$GIT_MIRROR" "$VENDOR_SHARE" "$MCP_SOCK_BASE/$POD_ID"
+mkdir -p "$POD_DIR" "$SOCK_BASE" "$CLAUDE_DIR" "$PODS_LOGIN_DIR" "$VENDOR_SHARE" "$MCP_SOCK_BASE/$POD_ID"
 # `:bind` auth (ADR-F, the only mode since token_arg was removed): the launcher binds THIS file, so it
 # must exist host-side or the launcher fails at the boundary. Empty fixture — we only prove the view.
-: > "$CLAUDE_DIR/.credentials.json"
+: > "$PODS_LOGIN_DIR/.credentials.json"
 printf '#!/bin/sh\necho fake-vendor\n' > "$VENDOR_BIN"; chmod +x "$VENDOR_BIN"
 
 # FAKE COMMAND (standing in for claude_launch.sh). It lives UNDER POD_DIR (RW bind → visible inside the
@@ -146,7 +142,7 @@ LCARS_TMUX_BIN="$TMUX_BIN" \
 LCARS_TMUX_SOCK_BASE="$SOCK_BASE" \
 LCARS_FLEET_MCP_SOCK_BASE="$MCP_SOCK_BASE" \
 CLAUDE_DIR="$CLAUDE_DIR" \
-LCARS_GIT_MIRROR="$GIT_MIRROR" \
+LCARS_PODS_LOGIN_DIR="$PODS_LOGIN_DIR" \
 LCARS_VENDOR_NAME="claude" \
 LCARS_VENDOR_BIN="$VENDOR_BIN" \
 LCARS_VENDOR_SHARE="$VENDOR_SHARE" \

@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/human.d/human_converger.bats
-# AUTHOR: DrDree
-# STARDATE: (posee par /push-github)
-# STATUS: bats tests for services/human-converger.sh — l'ADMISSION, et elle seule
+# bats tests for services/human-converger.sh — l'ADMISSION, et elle seule
 #
 # CE QUI EST EPINGLE, ET POURQUOI CE N'EST PAS DE LA PARANOIA. Ce convergeur cree des users Linux a
 # partir de noms choisis par des inconnus sur une page d'inscription ouverte. Les deux alphabets ne
@@ -24,6 +21,8 @@
 # doivent atteindre l'outil TELS QUELS — les developper chercherait la valeur dans CE shell au lieu
 # du texte audite. Les quotes simples sont l'instrument, pas un oubli.
 # shellcheck disable=SC2016
+
+load ../../support/refute
 
 setup() {
   SUT="$BATS_TEST_DIRNAME/../../../services/human-converger.sh"
@@ -62,6 +61,20 @@ EOF
   # malformees pour le garde d'arithmetique). Fermer le canal fichier rend leur declaration
   # effective ; y poser une valeur les ecraserait toutes par une seule.
   export LCARS_SEAT_UID_FILE="$BATS_TEST_TMPDIR/aucun-siege-pose/seat.uid"
+
+  # ⚠ LE QUATRIEME SEAM : LE ROSTER DE ROLES VIENT DU PRODUIT (⚖ decision 2). Le SUT ne porte plus
+  # de liste ecrite a la main — il la demande au release (`lcars tool roles`) — et un roster
+  # ILLISIBLE lui fait reserver TOUT nom, par la meme doctrine que les bornes d'uid. Sans cette
+  # CLI de banc, ce fichier ne mesurerait plus l'admission mais le refus global : tous ses temoins
+  # « passe » rougiraient sur du code juste. La liste est celle que ses propres cas attendent.
+  cat > "$BATS_TEST_TMPDIR/lcars" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == tool && "$2" == roles ]] || exit 64
+printf '%s\n' system_architect system_chief system_gatekeeper fleet_engineer fleet_scribe \
+              fleet_qualifier fleet_reviewer fleet_scoper fleet_vulcan
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/lcars"
+  export LCARS_CLI="$BATS_TEST_TMPDIR/lcars"
 }
 
 # Helper: source the SUT in a fresh shell and run a predicate on <login>.
@@ -71,7 +84,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # rendaient rien. `|| rc=$?` fait de l'appel une condition, l'exception que `set -e` prevoit.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI'
     source '$SUT'
     reserved '$1' && exit 1
     valid_login '$1' || exit 1
@@ -181,6 +194,26 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   done
 }
 
+# B-06 : un login que l'admission refuse ne recoit pas non plus le substrat de la passe lente. Un
+# seul predicat pour les deux chemins ; `zoe` est le temoin que la passe atteint bien quelqu'un.
+# `reconcile_humans` est definie APRES le garde de sourcing : extraite, comme `converge_once`.
+@test "un login RESERVE n'est pas reconcilie — la passe lente passe par le meme predicat que l'admission" {
+  GESTES="$BATS_TEST_TMPDIR/gestes.log"; : > "$GESTES"
+  local fn="$BATS_TEST_TMPDIR/reconcile.sh"
+  sed -n '/^reconcile_humans() {/,/^}/p' "$SUT" > "$fn"
+  [ -s "$fn" ]
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI'
+    source '$SUT'
+    source '$fn'
+    id() { return 0; }
+    converge_human() { echo \"CONVERGE \$1\" >> '$GESTES'; }
+    reconcile_humans zoe fleet_engineer system_starfleet sshd FLEET_SCRIBE"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GESTES")" = "CONVERGE zoe" ]
+}
+
 # ─── L'UID EST DURABLE, ET RIEN NE LE GARANTISSAIT ──────────────────────────────────────────────
 # Mesure du 2026-08-12, premier boot a froid : `/etc/passwd` meurt avec le conteneur, `/home` survit
 # dans un volume. Les users etaient donc recrees dans l'ordre ou la team les rend — pas l'ordre de
@@ -191,7 +224,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
 @test "un home existant IMPOSE son uid — le chemin fait foi, pas l'ordre d'iteration" {
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     mkdir -p \"\$LCARS_HOME_ROOT/zoe\"
     source '$SUT'
     uid_of_home zoe"
@@ -207,7 +240,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
 @test "sans home, uid_of_home ne rend RIEN — il ne devine pas" {
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     mkdir -p \"\$LCARS_HOME_ROOT\"
     source '$SUT'
     echo \"[\$(uid_of_home jamaisvue)]\""
@@ -237,7 +270,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # epingle donc les deux moities : pas de derivation, et jamais l'uid du siege.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     export LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map' LCARS_SYSADMIN_UID=1000
     mkdir -p \"\$LCARS_HOME_ROOT\"
     # \`getent\` double : sans ca ce temoin rend un uid libre de la MACHINE qui le joue.
@@ -258,7 +291,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # l'ID de forge, pas sur le nom : Gitea conserve l'id au renommage.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     export LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
     mkdir -p \"\$LCARS_HOME_ROOT\"
     printf '7\t1042\tancien_nom\n' > \"\$LCARS_UID_MAP_FILE\"
@@ -273,7 +306,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # couple qui correspond au home REELLEMENT pose sur le disque.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     export LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid2.map' GROUP='$(id -gn)'
     source '$SUT'
     uid_map_record 12 1012 zoe
@@ -290,7 +323,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # remis a l'endroit. La forge fait autorite sur QUI EST LA ; le disque sur ce qui est deja ecrit.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     mkdir -p \"\$LCARS_HOME_ROOT/zoe\"
     source '$SUT'
     home_uid=\$(uid_of_home zoe)
@@ -311,7 +344,7 @@ admits() { # admits <login>  -> exit 0 if the converger would create that user
   # un chemin de trop.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes'
     export LCARS_SYSADMIN_UID=1000
     mkdir -p \"\$LCARS_HOME_ROOT\"
     mkdir -p \"$BATS_TEST_TMPDIR/b6\"
@@ -380,12 +413,12 @@ once_with() { # once_with <script> — source le convergeur + converge_once extr
   mkdir -p "$BATS_TEST_TMPDIR/homes"
   run bash -c "
     set -uo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_SYSADMIN_UID=1000
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_SYSADMIN_UID=1000
     export LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes' LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
     export LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused' LCARS_CONSOLE=0
     source '$SUT'
     team_id() { echo 7; }
-    api() { printf '[{\"id\":3,\"login\":\"zoe\"}]'; }
+    api() { [[ \"\$1\" == *'page=1&'* ]] && printf '[{\"id\":3,\"login\":\"zoe\"}]' || printf '[]'; }
     id() { return 1; }
     getent() { case \"\$1\" in passwd) [[ \"\$2\" == 1000 ]] ;; group) echo 'fleet:x:2000:' ;; esac; }
     useradd() { echo \"USERADD \$*\" >> '$GESTES'; }
@@ -415,6 +448,107 @@ once_with() { # once_with <script> — source le convergeur + converge_once extr
   [ "$(grep -c 'rien converge ce tour' <<<"$output")" -eq 2 ]
   [[ "$output" == *"n'est pas etablie"* ]]
   [[ "$output" == *"repare $PASSWD_DEFS"* ]]
+}
+
+# Les comptes de role d'un catalogue installe ou mis a jour pendant que le demon tourne sont
+# reserves des le tour qui le voit. Le roster se relit quand un YAML des catalogues installes
+# change — installation, ou mise a jour en place (`fetch` + `reset --hard` ajoute un profil sans
+# toucher catalogue.yaml) — et seulement alors : ni a chaque tour, ni pour un mouvement de `.git`.
+@test "un catalogue INSTALLE ou MIS A JOUR a chaud fait relire le roster au tour suivant, et rien d'autre" {
+  local appels="$BATS_TEST_TMPDIR/appels.log"; : > "$appels"
+  cat > "$BATS_TEST_TMPDIR/lcars-compte" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> '$appels'
+printf '%s\n' fleet_engineer system_architect
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/lcars-compte"
+  export LCARS_CLI="$BATS_TEST_TMPDIR/lcars-compte"
+  export LCARS_CATALOGUES_DIR="$BATS_TEST_TMPDIR/catalogues"; mkdir -p "$LCARS_CATALOGUES_DIR"
+  once_with "converge_once; converge_once
+    [ \"\$(wc -l < '$appels')\" -eq 1 ] || { echo 'relu sans changement'; exit 9; }
+    mkdir -p '$LCARS_CATALOGUES_DIR/web'; : > '$LCARS_CATALOGUES_DIR/web/catalogue.yaml'
+    converge_once
+    mkdir -p '$LCARS_CATALOGUES_DIR/web/cap_profile/cap-profiles'
+    : > '$LCARS_CATALOGUES_DIR/web/cap_profile/cap-profiles/designer.yaml'
+    converge_once
+    mkdir -p '$LCARS_CATALOGUES_DIR/web/.git'; : > '$LCARS_CATALOGUES_DIR/web/.git/x.yaml'
+    mkdir -p '$LCARS_CATALOGUES_DIR/autre.tmp'; : > '$LCARS_CATALOGUES_DIR/autre.tmp/catalogue.yaml'
+    converge_once"
+  [ "$status" -eq 0 ]
+  [ "$(grep -cx 'tool roles' "$appels")" -eq 3 ]
+  [ "$(grep -cx "tool roles $LCARS_CATALOGUES_DIR/web" "$appels")" -eq 2 ]
+}
+
+# Gitea plafonne `limit` (MAX_RESPONSE_ITEMS) : un membre absent d'une liste partielle passe pour
+# sorti, et `revoke_absent` le revoque. La liste se lit en entier, deux fois a l'identique, ou pas.
+members_with() { # members_with <corps de api()> — source le convergeur, joue team_members 7
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI'
+    source '$SUT'
+    api() { echo \"\$1\" >> '$BATS_TEST_TMPDIR/api.log'; $1; }
+    team_members 7"
+}
+
+@test "team_members lit TOUTES les pages, jusqu'a la premiere vide" {
+  members_with 'case "$1" in *"page=1&"*) echo "[{\"id\":1,\"login\":\"alice\"}]" ;;
+                *"page=2&"*) echo "[{\"id\":2,\"login\":\"bob\"}]" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '1\talice\n2\tbob')" ]
+}
+
+@test "team_members : UNE page illisible et c'est RIEN, rc 1 — jamais la liste des pages lues" {
+  members_with 'case "$1" in *"page=1&"*) echo "[{\"id\":1,\"login\":\"alice\"}]" ;;
+                *"page=2&"*) echo "" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
+@test "team_members : une forge qui ignore la pagination (meme page a chaque fois) est refusee a la 2e page, pas au bout du budget" {
+  members_with 'echo "[{\"id\":1,\"login\":\"alice\"}]"'
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/api.log")" -eq 2 ]
+}
+
+@test "team_members : une liste qui CHANGE entre les deux lectures est refusee — les pages ne sont pas un instantane" {
+  # 1re lecture : alice ; 2e lecture : alice et bob (un membre ajoute pendant la lecture)
+  members_with 'n=$(grep -c "page=1&" "'"$BATS_TEST_TMPDIR"'/api.log")
+                case "$1" in *"page=1&"*) [ "$n" -le 1 ] && echo "[{\"id\":1,\"login\":\"alice\"}]" \
+                  || echo "[{\"id\":1,\"login\":\"alice\"},{\"id\":2,\"login\":\"bob\"}]" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
+@test "team_members : un corps que jq lit comme PLUSIEURS valeurs est un refus, jamais une fin de liste" {
+  members_with 'case "$1" in *"page=1&"*) echo "[{\"id\":1,\"login\":\"alice\"}]" ;;
+                *"page=2&"*) echo "[] [{\"id\":2,\"login\":\"bob\"}]" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
+@test "team_members : un champ VOLATIL (last_login) qui change entre les deux lectures ne refuse pas" {
+  members_with 'n=$(grep -c "page=1&" "'"$BATS_TEST_TMPDIR"'/api.log")
+                case "$1" in *"page=1&"*) echo "[{\"id\":1,\"login\":\"alice\",\"last_login\":\"t$n\"}]" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '1\talice')" ]
+}
+
+@test "team_members : une liste STABLE est lue deux fois, et rendue" {
+  members_with 'case "$1" in *"page=1&"*) echo "[{\"id\":1,\"login\":\"alice\"}]" ;; *) echo "[]" ;; esac'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '1\talice')" ]
+  [ "$(grep -c 'page=1&' "$BATS_TEST_TMPDIR/api.log")" -eq 2 ]
+}
+
+@test "membres ILLISIBLES : le tour ne revoque personne, et le dit" {
+  once_with "revoke_absent() { echo \"REVOKE \$*\" >> '$BATS_TEST_TMPDIR/revocations'; }
+    api() { case \"\$1\" in *'page=1&'*) printf '[{\"id\":3,\"login\":\"zoe\"}]' ;; *) printf '' ;; esac; }
+    converge_once"
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/revocations" ]
+  [ ! -s "$GESTES" ]
+  [[ "$output" == *"membres de "*" non lus en entier ("*") — rien converge ce tour"* ]]
 }
 
 # ─── la revocation : QUI, jamais COMMENT ────────────────────────────────────────────────────────
@@ -447,7 +581,7 @@ EOF
 converged() { # converged -> la liste calculee
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
     # ⚠ 1000 EN DUR, ET C'ETAIT '\${LCARS_SYSADMIN_UID:-1000}'. Le repli lisait l'environnement du
     # LANCEUR : un operateur qui exporte cette variable pour tout autre motif retunait la premisse
     # des deux GUARD A sans le savoir. Mesure : \`LCARS_SYSADMIN_UID=1001\` a l'appel de la suite,
@@ -460,7 +594,7 @@ converged() { # converged -> la liste calculee
 absent() { # absent <membres de la team…>
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
     source '$SUT'
     absent_humans $*"
 }
@@ -517,8 +651,9 @@ EOF
   export PASSWD_DEFS="$BATS_TEST_TMPDIR/nulle-part/login.defs"
   converged
   [ "$status" -eq 0 ]
-  [[ "$output" != *"alice"* ]]
-  [[ "$output" != *"bob"* ]]
+  # des LIGNES, pas des sous-chaines : le message cite des chemins, qui peuvent contenir un login
+  refute grep -qx 'alice' <<<"$output"
+  refute grep -qx 'bob' <<<"$output"
   [[ "$output" == *"n'est pas etablie"* ]]
 }
 
@@ -545,6 +680,45 @@ EOF
   [ -z "$output" ]
 }
 
+# C3 : un login de role membre de la team n'est JAMAIS designe a la revocation : le login est
+# derive des catalogues, pas prouve etre le compte de role, et revoquer tue une session.
+@test "EPINGLE : un login de ROLE membre de la team n'est pas designe a la revocation" {
+  passwd_fixture
+  printf 'fleet_engineer:x:1004:1004::/home/fleet_engineer:/bin/bash\n' >> "$PASSWD_FILE"
+  group_fixture "alice,fleet_engineer"
+  absent alice fleet_engineer
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+refuse_with() { # refuse_with <login> — source le convergeur et joue refuse_existing
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
+    export LCARS_SYSADMIN_UID=1000 LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused'
+    source '$SUT'
+    gpasswd() { echo \"GESTE gpasswd \$*\"; }; usermod() { echo \"GESTE usermod \$*\"; }
+    pkill() { echo \"GESTE pkill \$*\"; }
+    refuse_existing '$1'"
+}
+
+@test "refus d'un login de ROLE existant HORS du groupe : la cause vraie, sans geste a proposer" {
+  passwd_fixture
+  printf 'fleet_scribe:x:1005:1005::/home/fleet_scribe:/usr/sbin/nologin\n' >> "$PASSWD_FILE"
+  group_fixture "alice"
+  refuse_with fleet_scribe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"au login d'un compte de role"*"il n'est pas reintegre"* ]]
+  [[ "$output" != *"sudo gpasswd"* && "$output" != *"uid hors"* ]]
+}
+
+@test "refus d'un compte SYSTEME existant : la cause reste « uid hors plage », sans geste a proposer" {
+  passwd_fixture; group_fixture "alice"
+  refuse_with svc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"uid hors [UID_MIN..UID_MAX]"* && "$output" != *"sudo gpasswd"* ]]
+}
+
 # ⚠ CES DEUX-LA COUVRENT LE RACCORD, PAS LA FONCTION. Tous les tests ci-dessus appellent
 # `absent_humans` avec des logins deja nus — ils restaient verts pendant qu'un humain etait revoque
 # puis reintegre toutes les 30 s sur le banc, parce que l'APPELANT lui passait la charge brute de la
@@ -555,7 +729,7 @@ EOF
 @test "6-surface: roster_of ne rend que les logins — la charge de la forge porte l'id devant" {
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
     source '$SUT'
     printf '15\talice\n3\tbob\n' | roster_of"
   [ "$status" -eq 0 ]
@@ -569,7 +743,7 @@ EOF
   # brute en roster, `absent_humans` ne retrouvait aucun login et les designait TOUS LES DEUX.
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
     source '$SUT'
     mapfile -t roster < <(printf '1001\talice\n1002\tbob\n' | roster_of)
     absent_humans \"\${roster[@]}\""
@@ -581,7 +755,7 @@ EOF
   passwd_fixture; group_fixture "alice,bob,carol"
   run bash -c "
     set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
     source '$SUT'
     mapfile -t roster < <(printf '1001\talice\n' | roster_of)
     absent_humans \"\${roster[@]}\""
@@ -596,6 +770,148 @@ EOF
   absent alice dave erin
   [ "$status" -eq 0 ]
   [ -z "$output" ]
+}
+
+# ─── LE GESTE REFUSE SUR UN COMPTE D'ADMINISTRATION DE LA MACHINE ───────────────────────────────
+#
+# Mesure sur banc (2026-09-14) : un compte de test membre de `sudo`, absent de la forge, mis dans
+# fleet par une passe de l'installeur, a ete revoque par le convergeur — shell nologin. La selection
+# ci-dessus le designe, et c'est juste : il est dans fleet et pas dans la team. C'est le GESTE qui
+# refuse. `revoke_absent` est extrait (il vit apres le garde de sourcing) et `revoke_human`, qui
+# touche gpasswd/pkill/usermod, est double : ce qui se mesure est QUI serait revoque et ce qui est dit.
+#
+# Le `sudo` du decor n'accepte qu'UNE forme, `-n -l -U <login> /bin/sh` sous `LC_ALL=C` : toute autre
+# est consignee dans SUDO_FORMES et rend 64, et chaque temoin exige ce journal vide. Il repond
+# ensuite selon SUDO_TABLE (`login:rc`, rc du vrai sudo mesure dans l'image, sudo 1.9.17p2 : groupe
+# sudo et `ALL=(ALL) ALL` rendent 0 ; regle etroite, regle vers un autre compte que root, membre de
+# wheel et aucune regle rendent 1). Un login hors de la table rend 1. Il ne lit jamais le seul
+# dernier argument : ce serait `/bin/sh` pour tout le monde.
+sudo_stub() {
+  cat > "$BATS_TEST_TMPDIR/sudo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$#" -ne 5 || "$1" != -n || "$2" != -l || "$3" != -U || -z "$4" || "$5" != /bin/sh || "${LC_ALL:-}" != C ]]; then
+  printf 'LC_ALL=%s %s\n' "${LC_ALL:-}" "$*" >> "$SUDO_FORMES"
+  exit 64
+fi
+for entree in ${SUDO_TABLE:-}; do
+  if [[ "${entree%%:*}" == "$4" ]]; then
+    [[ "${entree#*:}" == 0 ]] && { echo /bin/sh; exit 0; }
+    exit 1
+  fi
+done
+exit 1
+EOF
+  chmod 0755 "$BATS_TEST_TMPDIR/sudo"
+}
+
+revoke_with() { # revoke_with <script> — source le convergeur + revoke_absent extrait, revoke_human double
+  local fn="$BATS_TEST_TMPDIR/revoke.sh"
+  sed -n '/^revoke_absent() {/,/^}/p' "$SUT" > "$fn"
+  [ -s "$fn" ] || { echo "revoke_absent introuvable dans $SUT" >&2; return 1; }
+  sudo_stub
+  REVOQUES="$BATS_TEST_TMPDIR/revoques.log"; : > "$REVOQUES"
+  SUDO_FORMES="$BATS_TEST_TMPDIR/sudo-formes.log"; : > "$SUDO_FORMES"
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE'
+    export LCARS_SYSADMIN_UID=1000 LCARS_SUDO_BIN=\"\${LCARS_SUDO_BIN:-$BATS_TEST_TMPDIR/sudo}\"
+    export SUDO_FORMES='$SUDO_FORMES' SUDO_TABLE='${SUDO_TABLE:-}'
+    source '$SUT'
+    revoke_human() { echo \"REVOKE \$1\" >> '$REVOQUES'; }
+    source '$fn'
+    $1"
+}
+
+@test "revocation: la doublure de sudo refuse toute autre forme que -n -l -U <login> /bin/sh, et repond selon sa table" {
+  sudo_stub
+  export SUDO_FORMES="$BATS_TEST_TMPDIR/sudo-formes.log" SUDO_TABLE="bob:0 carol:1"; : > "$SUDO_FORMES"
+  run env LC_ALL=C "$BATS_TEST_TMPDIR/sudo" -n -l -U bob /bin/sh
+  [ "$status" -eq 0 ]
+  run env LC_ALL=C "$BATS_TEST_TMPDIR/sudo" -n -l -U carol /bin/sh
+  [ "$status" -eq 1 ]
+  run env LC_ALL=C "$BATS_TEST_TMPDIR/sudo" -n -l -U dave /bin/sh
+  [ "$status" -eq 1 ]
+  [ ! -s "$SUDO_FORMES" ]
+  run env LC_ALL=C "$BATS_TEST_TMPDIR/sudo" -n -l -U bob
+  [ "$status" -eq 64 ]
+  run env LC_ALL=C "$BATS_TEST_TMPDIR/sudo" -l -U bob /bin/sh
+  [ "$status" -eq 64 ]
+  run env LC_ALL=fr_FR.UTF-8 "$BATS_TEST_TMPDIR/sudo" -n -l -U bob /bin/sh
+  [ "$status" -eq 64 ]
+  [ "$(wc -l < "$SUDO_FORMES")" -eq 3 ]
+}
+
+@test "revocation: un compte a qui sudo ouvre un shell root, absent de la team, n'est PAS revoque — refus nomme, une fois par processus" {
+  # Le siege d'aujourd'hui est 1000 (GUARD A) ; `bob` (1002) administre la machine, par le groupe
+  # sudo ou par une regle a son nom : pour sudo, c'est la meme reponse.
+  passwd_fixture; group_fixture "alice,bob,carol"
+  SUDO_TABLE="bob:0 carol:1" revoke_with 'revoke_absent alice; revoke_absent alice'
+  [ "$status" -eq 0 ]
+  [ ! -s "$SUDO_FORMES" ]
+  refute grep -qx 'REVOKE bob' "$REVOQUES"
+  grep -qx 'REVOKE carol' "$REVOQUES"
+  [ "$(grep -c 'REFUS de révoquer bob' <<<"$output")" -eq 1 ]
+  [[ "$output" == *"REFUS de révoquer bob — compte d'administration de la machine (sudo lui ouvre un shell root) : absent de lcars/humans, il garde son groupe fleet, son shell et ses processus."*"« sudo gpasswd -d bob fleet » (sur un poste ; dans un conteneur, depuis « deploy/container shell »)"* ]]
+}
+
+@test "revocation: une regle sudoers etroite ne sauve pas — le compte est revoque, meme membre de wheel ou d'admin" {
+  # carol : `ALL=(root) NOPASSWD: /usr/bin/systemctl …` et membre de wheel ; dave : une regle vers
+  # `lcars-authority` et membre d'admin. Aucun des deux n'ouvre de shell root.
+  passwd_fixture
+  printf 'dave:x:1004:1004::/home/dave:/bin/bash\n' >> "$PASSWD_FILE"
+  GROUP_FILE="$BATS_TEST_TMPDIR/group"
+  printf 'fleet:x:2000:alice,carol,dave\nwheel:x:10:carol\nadmin:x:11:dave\n' > "$GROUP_FILE"
+  SUDO_TABLE="carol:1 dave:1" revoke_with 'revoke_absent alice'
+  [ "$status" -eq 0 ]
+  [ ! -s "$SUDO_FORMES" ]
+  grep -qx 'REVOKE carol' "$REVOQUES"
+  grep -qx 'REVOKE dave' "$REVOQUES"
+  refute grep -q 'REFUS de' <<<"$output"
+}
+
+@test "revocation: sans sudo sur la machine, aucun compte n'est epargne — un membre du groupe sudo est revoque" {
+  passwd_fixture
+  GROUP_FILE="$BATS_TEST_TMPDIR/group"
+  printf 'fleet:x:2000:alice,bob,carol\nsudo:x:27:bob\n' > "$GROUP_FILE"
+  LCARS_SUDO_BIN="$BATS_TEST_TMPDIR/aucun-sudo" revoke_with 'revoke_absent alice'
+  [ "$status" -eq 0 ]
+  grep -qx 'REVOKE bob' "$REVOQUES"
+  grep -qx 'REVOKE carol' "$REVOQUES"
+  refute grep -q 'REFUS de' <<<"$output"
+}
+
+# ─── LE RATTRAPAGE : LE CONVERGEUR SEUL REMET UN HUMAIN DE LA FORGE DANS FLEET ──────────────────
+#
+# Seul juge de l'appartenance a fleet : il cree, ajoute et revoque d'apres la team. Un humain de la
+# team dont le compte existe mais qui a perdu le groupe (ou porte le shell d'un revoque) y est remis
+# a chaque tour ; un humain en bonne sante n'est pas touche ; le siege ne l'est jamais (GUARD A).
+@test "rattrapage: un humain de la team hors de fleet, ou revoque, est remis dans fleet ; ni un humain sain ni le siege ne sont touches" {
+  passwd_fixture; group_fixture "bob,carol"
+  local fn="$BATS_TEST_TMPDIR/once.sh"
+  sed -n '/^converge_once() {/,/^}/p' "$SUT" > "$fn"
+  GESTES="$BATS_TEST_TMPDIR/gestes.log"; : > "$GESTES"
+  mkdir -p "$BATS_TEST_TMPDIR/homes"
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' GROUP_FILE='$GROUP_FILE' LCARS_SYSADMIN_UID=1000
+    export LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes' LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
+    export LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused' LCARS_CONSOLE=0
+    source '$SUT'
+    team_id() { echo 7; }
+    api() { [[ \"\$1\" == *'page=1&'* ]] && printf '[{\"id\":1,\"login\":\"lcars\"},{\"id\":2,\"login\":\"alice\"},{\"id\":3,\"login\":\"bob\"},{\"id\":4,\"login\":\"carol\"}]' || printf '[]'; }
+    id() { return 0; }
+    useradd() { echo \"USERADD \$*\" >> '$GESTES'; }
+    restore_human() { echo \"RESTORE \$1\" >> '$GESTES'; }
+    ensure_console() { :; }
+    revoke_absent() { :; }; reconcile_humans() { :; }; ensure_all_consoles() { :; }
+    source '$fn'
+    converge_once"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -qx 'RESTORE alice' "$GESTES"
+  grep -qx 'RESTORE carol' "$GESTES"
+  refute grep -qx 'RESTORE bob' "$GESTES"
+  refute grep -qx 'RESTORE lcars' "$GESTES"
+  refute grep -q '^USERADD' "$GESTES"
 }
 
 # ─── L'ADMINITE N'EST PLUS PROJETEE — SEPT TEMOINS SONT PARTIS AVEC LEUR SUJET ─────────────────
@@ -672,7 +988,7 @@ EOF
 # demarraient sa console ; le troisieme faisait `continue`.
 #
 # Mesure du 2026-08-17 sur le banc `lcars-l6` : un compte cree A LA MAIN (uid 1042, groupe `fleet`,
-# shell `/bin/bash`) puis ajoute a `fleet:humans` traverse un tour complet EN SILENCE — pas de ligne
+# shell `/bin/bash`) puis ajoute a `lcars:humans` traverse un tour complet EN SILENCE — pas de ligne
 # dans le log, pas de repertoire dans `/run/lcars/console/`. Le deck lui affiche alors l'adresse d'un
 # terminal qui n'existe pas et le navigateur ecrit « [connexion impossible] ».
 #
@@ -832,7 +1148,7 @@ exit 2'
 # bornes lisibles, RIEN (2026-09-05), jamais un defaut.
 floor() { # floor <expr>  → source le convergeur avec le decor, evalue <expr>
   run bash -c "set -euo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS'
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI'
     source '$SUT' >/dev/null 2>&1
     $1"
 }
@@ -925,6 +1241,42 @@ floor() { # floor <expr>  → source le convergeur avec le decor, evalue <expr>
   [ "$output" = "1002" ]
 }
 
+@test "un compte EXISTANT au login de ROLE, membre de la team : ni reintegre, ni console, ni reconcilie — un refus, une fois" {
+  local fn="$BATS_TEST_TMPDIR/once.sh"
+  sed -n '/^converge_once() {/,/^}/p' "$SUT" > "$fn"
+  GESTES="$BATS_TEST_TMPDIR/gestes.log"; : > "$GESTES"
+  mkdir -p "$BATS_TEST_TMPDIR/homes"
+  passwd_fixture
+  printf 'fleet_engineer:x:1004:1004::/home/fleet_engineer:/bin/bash\n' >> "$PASSWD_FILE"
+  group_fixture "fleet_engineer"
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_SYSADMIN_UID=1000
+    export GROUP_FILE='$GROUP_FILE' LCARS_CONVERGER_RECONCILE=0
+    export LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes' LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
+    export LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused' LCARS_CONSOLE=0
+    source '$SUT'
+    team_id() { echo 7; }
+    api() { [[ \"\$1\" == *'page=1&'* ]] && printf '[{\"id\":4,\"login\":\"fleet_engineer\"}]' || printf '[]'; }
+    id() { [[ \"\$*\" == *fleet_engineer* ]]; }
+    useradd() { echo \"USERADD \$*\" >> '$GESTES'; }
+    usermod() { echo \"USERMOD \$*\" >> '$GESTES'; }
+    gpasswd() { echo \"GPASSWD \$*\" >> '$GESTES'; }
+    pkill() { echo \"PKILL \$*\" >> '$GESTES'; }
+    restore_human() { echo \"RESTORE \$1\" >> '$GESTES'; }
+    ensure_console() { echo \"CONSOLE \$1\" >> '$GESTES'; }
+    converge_human() { echo \"CONVERGE \$1\" >> '$GESTES'; }
+    ensure_all_consoles() { :; }
+    source '$fn'
+    source <(sed -n '/^reconcile_humans() {/,/^}/p' '$SUT')
+    source <(sed -n '/^revoke_absent() {/,/^}/p' '$SUT')
+    converge_once; converge_once"
+  [ "$status" -eq 0 ]
+  [ ! -s "$GESTES" ] || { echo "un geste a ete joue :"; cat "$GESTES"; return 1; }
+  [ "$(grep -c 'REFUS fleet_engineer' <<<"$output")" -eq 1 ]
+  [[ "$output" == *"compte EXISTANT au login d'un compte de role"* ]]
+}
+
 @test "un compte EXISTANT reserve (sshd, uid 100) inscrit sur la forge n'est PAS reintegre — refus nomme, une fois, pas de console" {
   # Trou nomme par le lot 14b : la branche « le compte existe » restaurait sans consulter `reserved`.
   local fn="$BATS_TEST_TMPDIR/once.sh"
@@ -933,12 +1285,12 @@ floor() { # floor <expr>  → source le convergeur avec le decor, evalue <expr>
   mkdir -p "$BATS_TEST_TMPDIR/homes"
   run bash -c "
     set -uo pipefail
-    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_SYSADMIN_UID=1000
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$LCARS_CLI' LCARS_SYSADMIN_UID=1000
     export LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes' LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
     export LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused' LCARS_CONSOLE=0
     source '$SUT'
     team_id() { echo 7; }
-    api() { printf '[{\"id\":4,\"login\":\"sshd\"}]'; }
+    api() { [[ \"\$1\" == *'page=1&'* ]] && printf '[{\"id\":4,\"login\":\"sshd\"}]' || printf '[]'; }
     id() { [[ \"\$*\" == *sshd* ]]; }
     getent() { case \"\$1\" in passwd) [[ \"\$2\" == 1000 ]] ;; group) echo 'fleet:x:2000:' ;; esac; }
     useradd() { echo \"USERADD \$*\" >> '$GESTES'; }
@@ -954,4 +1306,91 @@ floor() { # floor <expr>  → source le convergeur avec le decor, evalue <expr>
   [ "$(grep -c 'REFUS sshd' <<<"$output")" -eq 1 ]
   [[ "$output" == *"compte EXISTANT reserve"* ]]
   grep -q '^sshd	' "$BATS_TEST_TMPDIR/refused"
+}
+
+# Roster ILLISIBLE = « je ne sais pas », pas « tout est interdit » : aucun geste, et surtout aucun
+# REFUS publie au deck sous une fausse raison — il y resterait jusqu'au reboot.
+_passe_alice() { # _passe_alice <LCARS_CLI au source> <LCARS_CLI au 2e tour> -> run
+  local fn="$BATS_TEST_TMPDIR/once.sh" pw="$BATS_TEST_TMPDIR/passwd-alice"
+  sed -n '/^converge_once() {/,/^}/p' "$SUT" > "$fn"
+  { cat "$PASSWD_FILE"; echo 'alice:x:1001:1001::/home/alice:/bin/bash'; } > "$pw"
+  GESTES="$BATS_TEST_TMPDIR/gestes.log"; : > "$GESTES"
+  mkdir -p "$BATS_TEST_TMPDIR/homes"
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$pw' PASSWD_DEFS='$PASSWD_DEFS' LCARS_CLI='$1' LCARS_SYSADMIN_UID=1000
+    export LCARS_HOME_ROOT='$BATS_TEST_TMPDIR/homes' LCARS_UID_MAP_FILE='$BATS_TEST_TMPDIR/uid.map'
+    export LCARS_CONVERGER_REFUSED='$BATS_TEST_TMPDIR/refused' LCARS_CONSOLE=0
+    source '$SUT'
+    team_id() { echo 7; }
+    api() { [[ \"\$1\" == *'page=1&'* ]] && printf '[{\"id\":4,\"login\":\"alice\"}]' || printf '[]'; }
+    id() { [[ \"\$*\" == *alice* ]]; }
+    getent() { case \"\$1\" in passwd) [[ \"\$2\" == 1000 ]] ;; group) echo 'fleet:x:2000:' ;; esac; }
+    useradd() { echo \"USERADD \$*\" >> '$GESTES'; }
+    usermod() { echo \"USERMOD \$*\" >> '$GESTES'; }
+    restore_human() { echo \"RESTORE \$1\" >> '$GESTES'; }
+    ensure_console() { echo \"CONSOLE \$1\" >> '$GESTES'; }
+    converge_human() { echo \"CONVERGE \$1\" >> '$GESTES'; }
+    revoke_absent() { echo \"REVOKE_ABSENT \$*\" >> '$BATS_TEST_TMPDIR/revocations'; }
+    reconcile_humans() { :; }; ensure_all_consoles() { :; }
+    source '$fn'
+    converge_once
+    echo '--- tour 2'
+    export LCARS_CLI='$2'
+    converge_once"
+}
+
+@test "roster ILLISIBLE : ni creation, ni restauration, ni reconciliation, ni console — aucun REFUS publie" {
+  _passe_alice "$BATS_TEST_TMPDIR/pas-de-cli" "$BATS_TEST_TMPDIR/pas-de-cli"
+  [ "$status" -eq 0 ]
+  [ ! -s "$GESTES" ] || { echo "un geste a ete joue :"; cat "$GESTES"; return 1; }
+  [[ "$output" == *"creation, restauration et reconciliation suspendues ce tour"* ]]
+  [[ "$output" != *"REFUS alice"* ]]
+  [ ! -s "$BATS_TEST_TMPDIR/refused" ]
+}
+
+# La revocation des SORTIS ne lit pas le roster de roles : un catalogue casse ne la suspend pas,
+# sinon chaque humain retire de la team garderait son shell et sa console tant qu'il le reste.
+# Ce temoin-ci prouve l'APPEL, sur la liste des membres ; celui d'apres, QUI est designe.
+@test "roster ILLISIBLE : la revocation des sortis est quand meme appelee, sur la liste des membres" {
+  _passe_alice "$BATS_TEST_TMPDIR/pas-de-cli" "$BATS_TEST_TMPDIR/pas-de-cli"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/revocations")" = "$(printf 'REVOKE_ABSENT alice\nREVOKE_ABSENT alice')" ]
+  [[ "$output" == *"seuls les humains sortis de"*"sont revoques ce tour"* ]]
+}
+
+@test "roster ILLISIBLE : la revocation designe les sortis, jamais un membre, ni le siege, ni un sudoer" {
+  passwd_fixture
+  printf 'dave:x:1005:1005::/home/dave:/bin/bash\nfleet_engineer:x:1004:1004::/home/fleet_engineer:/bin/bash\n' >> "$PASSWD_FILE"
+  group_fixture "lcars,alice,bob,dave,fleet_engineer"
+  local sudo_stub="$BATS_TEST_TMPDIR/sudo"
+  printf '#!/usr/bin/env bash\n[[ "$*" == "-n -l -U dave /bin/sh" ]]\n' > "$sudo_stub"; chmod +x "$sudo_stub"
+  run bash -c "
+    set -uo pipefail
+    export PASSWD_FILE='$PASSWD_FILE' PASSWD_DEFS='$PASSWD_DEFS' GROUP_FILE='$GROUP_FILE'
+    export LCARS_CLI='$BATS_TEST_TMPDIR/pas-de-cli' LCARS_SYSADMIN_UID=1000 LCARS_SUDO_BIN='$sudo_stub'
+    source '$SUT' 2>/dev/null
+    [[ -z \"\$ROLES\" ]] || { echo 'premisse : le roster devait etre illisible'; exit 9; }
+    revoke_human() { echo \"REVOQUE \$1\"; }
+    source <(sed -n '/^revoke_absent() {/,/^}/p' '$SUT')
+    revoke_absent alice fleet_engineer 2>/dev/null"
+  [ "$status" -eq 0 ]
+  [ "$output" = "REVOQUE bob" ]
+}
+
+@test "roster relu a CHAQUE tour tant qu'il manque — la release posee apres le demarrage est vue" {
+  _passe_alice "$BATS_TEST_TMPDIR/pas-de-cli" "$LCARS_CLI"
+  [ "$status" -eq 0 ]
+  local apres="${output#*--- tour 2}"
+  [[ "$apres" != *"ILLISIBLE"* ]] || { echo "$output"; return 1; }
+  grep -q '^CONSOLE alice$' "$GESTES"
+}
+
+@test "un refus publie se RETIRE quand le login converge — le deck ne ment pas jusqu'au reboot" {
+  printf 'alice\tancienne raison\nbob\tsa raison\n' > "$BATS_TEST_TMPDIR/refused"
+  _passe_alice "$LCARS_CLI" "$LCARS_CLI"
+  [ "$status" -eq 0 ]
+  grep -q '^CONSOLE alice$' "$GESTES"
+  refute grep -q '^alice	' "$BATS_TEST_TMPDIR/refused"
+  grep -q '^bob	sa raison$' "$BATS_TEST_TMPDIR/refused"
 }

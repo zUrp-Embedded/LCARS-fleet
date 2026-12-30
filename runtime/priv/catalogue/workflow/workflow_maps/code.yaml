@@ -1,0 +1,44 @@
+# La carte `code` — la carte du code, celle qui recevra ses durcissements.
+#
+# Elle naît IDENTIQUE à `brief-gate` : même `spec`, clé par clé. C'est voulu, et ce n'est pas un
+# doublon à fusionner :
+#   - un projet migre de `brief-gate` à `code` sans changer de comportement ;
+#   - les durcissements du code iront dans `code` seule, sans toucher les projets restés sur
+#     `brief-gate`, qui reste la carte par défaut du catalogue (`catalogue.yaml`, `default_card`)
+#     jusqu'à la migration.
+# L'identité est tenue par `Fleet.Workflow.CodeCardTest` : il compare les deux cartes chargées et
+# échoue le jour où elles divergent. Faire diverger `code` est donc un geste exprès : on change sa
+# `spec` ET ce test, dans le même ticket.
+#
+# Le commentaire de chaque clé de `spec` vit dans `brief-gate.yaml` ; il vaut ici mot pour mot.
+#
+# De portée projet (ni `choice_only`, ni `scope: ticket`, aucun producteur d'atelier) : un projet la
+# déclare dans le `pipeline_default` de son `.lcars.json`, et un architecte la choisit au ticket.
+
+kind: WorkflowMap
+metadata:
+  name: code
+  description: "La carte du code : aujourd'hui identique à brief-gate (scoper sur le brief, puis engineer, jury qualifier + reviewer, CI exigée). Elle recevra les durcissements du code ; brief-gate reste le défaut."
+  presentation: "La carte DU CODE. Aujourd'hui identique à brief-gate, elle en fait exactement le travail : un scoper valide le brief AVANT l'engineer (brief flou → escalade), puis jury qualifier + reviewer sur la PR, CI exigée. C'est elle, et elle seule, qui recevra les durcissements propres au code ; d'ici la migration des projets, brief-gate reste la carte par défaut, celle d'un projet qui n'en déclare aucune."
+
+spec:
+  jury: [qualifier, reviewer]
+  ci: required
+  verdict_policy:
+    block_at: important
+  max_rework_rounds: 2
+  steps:
+
+    brief-review:
+      role: scoper
+      brief_kind: judge
+      judge_target: brief
+      needs: []
+      inputs:
+        - ticket.body
+
+    build:
+      role: engineer
+      needs: [brief-review]
+      inputs:
+        - ticket.body

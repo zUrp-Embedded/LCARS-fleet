@@ -20,6 +20,7 @@ Dockerfile text eol=lf
 *.ico   binary
 *.jpg   binary
 *.jpeg  binary
+*.webp  binary
 *.gz    binary
 *.zip   binary
 *.woff  binary
@@ -46,3 +47,34 @@ runtime/vendor/*/lcars_tests/**       linguist-generated=false
 runtime/vendor/*/run_tests.sh         linguist-vendored=false
 runtime/vendor/*/update_vendor.sh     linguist-vendored=false
 runtime/vendor/*/VENDOR.md            linguist-vendored=false
+
+# ── Modern Web Guidance, vendorisée dans le catalogue web-demo ──────────────
+# Tenue à l'OCTET contre son archive npm épinglée (vendor/modern-web-guidance/vendor.sh) : aucune
+# conversion de fin de ligne, ni à l'entrée ni à la sortie, et ses index binaires (.i8, .f32) ne
+# passent jamais pour du texte. Le code tiers est replié dans les diffs, comme runtime/vendor.
+catalogues/web-demo/skills/modern-web-guidance/** -text linguist-vendored=true
+catalogues/web-demo/vendor/modern-web-guidance/*.tgz binary
+
+# ── Le moteur de Modern Web Guidance, vendorisé dans le catalogue fleet (regles-embarquees) ──
+# Les fichiers que vendor/modern-web-guidance/pin reprend de l'archive npm sont tenus à l'OCTET contre
+# elle (vendor.sh) : aucune conversion de fin de ligne, repliés dans les diffs. L'index que
+# genere-index.mjs construit (gen/) est binaire ; les unités (guides/) et le SKILL.md sont à nous, du
+# texte ordinaire.
+runtime/priv/catalogue/skills/regles-embarquees/modern-web.mjs -text linguist-vendored=true
+runtime/priv/catalogue/skills/regles-embarquees/search.mjs -text linguist-vendored=true
+runtime/priv/catalogue/skills/regles-embarquees/package.json -text linguist-vendored=true
+runtime/priv/catalogue/skills/regles-embarquees/LICENSE -text linguist-vendored=true
+runtime/priv/catalogue/skills/regles-embarquees/THIRD_PARTY_NOTICES -text linguist-vendored=true
+runtime/priv/catalogue/skills/regles-embarquees/gen/** binary linguist-generated=true
+
+# ── Le catalogue embedded, GÉNÉRÉ depuis fleet et son overlay (catalogues/embedded-overlay) ──
+# Jamais écrit à la main : replié dans les diffs comme ce que produit un outil. Ses copies des
+# fichiers de fleet portent les attributs de leur original, pour sortir d'un checkout à l'octet près
+# comme lui — le témoin de non-dérive compare les octets.
+catalogues/embedded/** linguist-generated=true
+catalogues/embedded/skills/regles-embarquees/modern-web.mjs -text linguist-vendored=true
+catalogues/embedded/skills/regles-embarquees/search.mjs -text linguist-vendored=true
+catalogues/embedded/skills/regles-embarquees/package.json -text linguist-vendored=true
+catalogues/embedded/skills/regles-embarquees/LICENSE -text linguist-vendored=true
+catalogues/embedded/skills/regles-embarquees/THIRD_PARTY_NOTICES -text linguist-vendored=true
+catalogues/embedded/skills/regles-embarquees/gen/** binary linguist-generated=true

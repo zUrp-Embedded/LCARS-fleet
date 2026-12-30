@@ -9,14 +9,14 @@ defmodule Fleet.Credentials.ForgeIdentityTest do
 
   # `:identity` short-circuits the OS derivation (and the config override) → testable assembly.
   defp opts,
-    do: [human: "lordzurp", identity: %{name: "Lord Zurp", email: "lordzurp.dev@gmail.com"}]
+    do: [human: "lordzurp", identity: %{name: "Lord Zurp", email: "lordzurp@example.com"}]
 
   test "for_role: author/committer = the human (not the role)" do
     assert {:ok, id} = ForgeIdentity.for_role("engineer", opts())
     assert id.author_name == "Lord Zurp"
-    assert id.author_email == "lordzurp.dev@gmail.com"
+    assert id.author_email == "lordzurp@example.com"
     assert id.committer_name == "Lord Zurp"
-    assert id.committer_email == "lordzurp.dev@gmail.com"
+    assert id.committer_email == "lordzurp@example.com"
     assert id.human == "lordzurp"
     assert id.role == "engineer"
   end
@@ -55,15 +55,9 @@ defmodule Fleet.Credentials.ForgeIdentityTest do
     refute email =~ ~r/[\x00-\x1F]/, "role_email: no control char"
   end
 
-  test "allowed_emails: git_native = human only; payload = human + system" do
-    assert ForgeIdentity.allowed_emails(:git_native, "h@x.tld") == ["h@x.tld"]
+  test "system identity: one literal, shared by its accessors" do
     # Pin the system literal once, then check policy and identity accessors agree with it.
     assert ForgeIdentity.system_email() == "system_starfleet@lcars.local"
-
-    assert ForgeIdentity.allowed_emails(:payload, "h@x.tld") == [
-             "h@x.tld",
-             ForgeIdentity.system_email()
-           ]
 
     assert ForgeIdentity.system_identity() == %{
              name: "system_starfleet",

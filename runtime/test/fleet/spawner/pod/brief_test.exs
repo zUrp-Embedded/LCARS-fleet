@@ -18,6 +18,34 @@ defmodule Fleet.Spawner.Pod.BriefTest do
     end
   end
 
+  describe "default_brief/1 — the order rides the work item" do
+    # als-app #318: the note said « Cite `cefbdc8` — that is the version you acted on » while the
+    # same pod's SP said it had no version to cite. The SP holds (the runtime engraves the pin).
+    test "the note sends the pod to get_work_item and asks it to cite no version" do
+      sha = "cefbdc8a1b2c3d4e5f60718293a4b5c6d7e8f901"
+
+      state = %{
+        pod_id: "fleet-als-app-issue-318-chief",
+        issue_id: "issue-318",
+        opts: [brief_ref: "briefs/issue-318-chief.md", brief_sha: sha],
+        cap_profile: %Fleet.CapProfile{
+          kind: "CapabilityProfile",
+          metadata: %{"name" => "chief"},
+          spec: %{}
+        }
+      }
+
+      note = Brief.default_brief(state)
+
+      assert note =~ "get_work_item"
+      assert note =~ "role chief"
+      assert note =~ "no version to cite"
+      refute note =~ "Cite `"
+      refute note =~ String.slice(sha, 0, 7)
+      refute note =~ "version you acted on"
+    end
+  end
+
   describe "enqueue_by_slot/3 — F-C035 (fail-closed on unverifiable slot)" do
     test ":unknown (broker unreachable) → {:error, {:brief_slot_unknown, pod_id}}, NOT :ok (else idle pod without brief)" do
       # Admin spawn has no dispatcher to enqueue later; an unverifiable slot must fail before launch.

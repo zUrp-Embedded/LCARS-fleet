@@ -32,15 +32,17 @@ metadata:
   # elle existe pour des tests du runtime, et la porte de spawn la refuse.
   containment: bwrap
 
-  # Un entier 0..15, UNIQUE sur tout le DEPLOIEMENT — pas seulement dans ce fichier,
-  # pas seulement dans ce catalogue. Il sert d'identifiant de role dans l'identifiant
-  # de session, et il porte UNE semantique a connaitre :
+  # Un entier 0..15, UNIQUE dans ce catalogue, catalogue systeme compris — un catalogue
+  # voisin (celui de LCARS aussi) ne compte pas : l'unicite est verifiee catalogue par
+  # catalogue (GUIDE §6). Il sert d'identifiant de role dans l'identifiant de session,
+  # et il porte UNE semantique a connaitre :
   #   0  = orchestrateur de niveau flotte, JAMAIS tue par le menage automatique.
   #   1+ = role ordinaire.
   #
-  # ⚠ « SUR TOUT LE DEPLOIEMENT » : votre catalogue tourne a cote du catalogue systeme,
-  # qui occupe deja 0 (starfleet), 1 (architect), 2 (gatekeeper) et 9 (chief). Prenez
-  # vos index AILLEURS. Deux roles sur le meme slot fabriquent la MEME UUID de session
+  # ⚠ « CATALOGUE SYSTEME COMPRIS » : votre catalogue tourne par-dessus le catalogue
+  # systeme, qui occupe deja plusieurs slots (0 compris, pour starfleet). Ne recopiez pas la liste
+  # ici — elle serait fausse le jour ou un role bouge : posez un numero, et le demarrage
+  # refuse une collision en nommant les deux roles (GUIDE §6). Deux roles sur le meme slot fabriquent la MEME UUID de session
   # des qu'ils partagent aussi leur classe de cycle de vie — et un pod reprend alors la
   # conversation d'un autre.
   #
@@ -54,14 +56,15 @@ spec:
   # C'est la cle la PLUS importante du catalogue, et la moins evidente.
   #
   # Le runtime ne connait aucun nom de role. Il ne sait pas ce qu'est un « dev ».
-  # Quand il a besoin de savoir QUI produit, QUI signe une fusion, QUI tranche un
+  # Quand il a besoin de savoir QUI produit, QUI decide d'une fusion, QUI tranche un
   # conflit, il cherche le role qui DECLARE la capacite correspondante ici.
   #
   # Les cinq capacites, et la regle de cardinalite que le demarrage verifie :
   #
   #   producer          celui qui fabrique le livrable     >= 1 (plusieurs est normal)
-  #   exception_judge   celui qui signe la fusion          == 1 exactement
-  #   conflict_resolver celui qui tranche un blocage       == 1 exactement
+  #   exception_judge   celui qui decide de la fusion      == 1 exactement
+  #   conflict_resolver celui qui tranche un blocage,      == 1 exactement
+  #                     et sous le compte duquel la fusion s'execute
   #   project_delegate  celui qui arbitre pour un projet   == 1 exactement
   #   onboarder         celui qui peut accueillir un projet
   #
@@ -82,22 +85,25 @@ spec:
       - Grep
       - Edit
       - Write
-      # Monitor + ToolSearch : le rail par lequel le runtime reveille le pod et lui
-      # remet du travail. Un role qui recoit des taches en a besoin.
+      # ToolSearch charge les outils differes (mcp__fleet__*, Monitor). Le reveil ne demande
+      # aucun outil (hook du harnais) ; Monitor sert a suivre un process lance en fond.
       - Monitor
       - ToolSearch
       # Bash GENERIQUE, et c'est delibere : npm, git local, les tests, le build.
       # Ne PAS restreindre Bash a une liste de commandes — la moindre commande hors
       # liste declenche une demande de permission a laquelle personne ne repond, et
       # le pod se fige. Ce qui borne reellement l'agent est ailleurs :
-      #   - le bac a sable, qui decide des dossiers accessibles ;
-      #   - `git_ops_denied` ci-dessous, qui coupe les operations git dangereuses.
+      #   - le bac a sable, qui decide des dossiers accessibles et des hotes joignables ;
+      #   - l'absence de tout identifiant de forge dans le pod.
+      # `git_ops_denied`, ci-dessous, est une CONSIGNE, pas une barriere.
       - Bash
       - TaskCreate
       - TaskUpdate
       - TaskList
       - TaskGet
       - TaskStop
+      # L'essai CI : faire jouer la CI du projet sur son commit avant de livrer.
+      - mcp__fleet__ci_trial
 
     disallowedTools:
       # Ce dev ne navigue pas sur le web. Les noms vont par PAIRES : les minuscules
@@ -114,19 +120,28 @@ spec:
       - tool_search_python
       - tool_search_bash
 
-    # Operations git INTERDITES a l'agent, meme s'il a Bash.
+    # Operations git que l'agent ne doit pas faire, meme s'il a Bash.
+    #
+    # C'est une CONSIGNE a l'outil, pas un verrou : le motif `git push` ne voit pas
+    # `git -C . push`, ni un script qui ferait la meme chose. Elle dit la regle a
+    # l'agent ; elle ne la tient pas. Ce qui la tient : le pod ne porte aucun
+    # identifiant de forge, et ce role (sans cle `network`) n'atteint que les hotes
+    # du fournisseur du modele. Ne donnez jamais un jeton de forge a un pod en
+    # comptant sur cette ligne.
     #
     # `push` merite son explication, parce que c'est un choix d'architecture et pas
     # une precaution : le dev commite dans son espace de travail, et c'est le SYSTEME
     # qui pousse, apres avoir verifie l'identite de l'auteur et l'absence de secrets.
-    # L'agent ne voit donc jamais la forge. Il ne peut pas ouvrir de ticket, pas
-    # commenter, pas fusionner — il code, il rend, le systeme publie.
+    # L'agent n'ecrit donc jamais sur la forge : pas de ticket, pas de commentaire,
+    # pas de fusion — il code, il rend, le systeme publie.
     git_ops_denied: [push]
 
   # --- Ce que l'agent sait --------------------------------------------------
   knowledge:
     # Les skills (skills/) montees dans ce pod. Liste blanche : [] = aucune.
-    skills: []
+    # modern-web-guidance : les bonnes pratiques actuelles du web, cherchees AVANT d'ecrire du
+    # HTML/CSS/JS client. Vendorisee telle quelle, hors ligne (skills/README.md).
+    skills: [modern-web-guidance]
     # Deux mecanismes de memoire longue, non utilises par ce catalogue.
     monk_registry: null
     monk_instance: null

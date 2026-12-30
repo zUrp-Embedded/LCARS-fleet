@@ -332,6 +332,19 @@ defmodule Fleet.CatalogueTest do
       assert_raise RuntimeError, ~r/LCARS_CATALOGUE_ROOT/, fn -> Catalogue.verify!() end
     end
 
+    # Measured on the release: a root under `a{b}/` listed no role at all ("no role declares a
+    # forge identity") — Path.wildcard read the braces as a pattern.
+    test "a root holding a glob character is refused, naming it", %{tmp_dir: tmp} do
+      for dir <- ["a{b}", "c[d]", "e*f", "g?h"] do
+        root = fake_root(Path.join(tmp, dir))
+        Fleet.TestEnv.put_env_restoring(:lcars_fleet, :catalogue_root, root)
+
+        err = assert_raise RuntimeError, fn -> Catalogue.verify!() end
+        assert err.message =~ "glob character"
+        assert err.message =~ dir
+      end
+    end
+
     test "a directory without a manifest is not a catalogue", %{tmp_dir: tmp} do
       bare = Path.join(tmp, "bare")
       File.mkdir_p!(bare)
@@ -397,6 +410,18 @@ defmodule Fleet.CatalogueTest do
       err = assert_raise RuntimeError, fn -> Catalogue.verify!() end
       assert err.message =~ "my_cat"
       assert err.message =~ "_"
+    end
+
+    test "the system tier's name is no catalogue name: its accounts would be the system's", %{
+      tmp_dir: tmp
+    } do
+      root = fake_root(tmp)
+      File.write!(Path.join(root, "catalogue.yaml"), "api_version: 1\nname: system\n")
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :catalogue_root, root)
+
+      err = assert_raise RuntimeError, fn -> Catalogue.verify!() end
+      assert err.message =~ ~s(name "system")
+      assert err.message =~ "system_<role>"
     end
 
     test "a manifest with no api_version is refused like a foreign one", %{tmp_dir: tmp} do

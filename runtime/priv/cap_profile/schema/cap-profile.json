@@ -49,7 +49,7 @@
         },
         "forge_identity": {
           "type": "boolean",
-          "description": "Does this role hold a forge identity (account + role token)? Absent = true. The four-list equality check (roles.provisioning_locked, BL-6-45) counts only forge_identity roles against forge.tf/ROLES/PROV_ROLES. false is the EXPLICIT declaration of the asymmetry (starfleet: an orchestrator whose forge writes all go through the system account)."
+          "description": "Does this role hold a forge identity (account + role token)? Absent = true. The three-list equality check (roles.provisioning_locked, BL-6-45) counts only forge_identity roles against forge.tf/ROLES. false is the EXPLICIT declaration of the asymmetry (starfleet: an orchestrator whose forge writes all go through the system account)."
         },
         "mounts": {
           "type": "array",
@@ -191,7 +191,7 @@
             },
             "remote_control": {
               "type": "boolean",
-              "description": "Claude Desktop visibility: false makes the launcher omit --remote-control (pod functional but invisible). Default (absent) = true. Set false on ephemeral judges (qualifier/reviewer)."
+              "description": "Claude Desktop visibility: false makes the launcher omit --remote-control (pod functional but invisible). Absent = derived by the runtime: true for a project slot, false for an instance slot (Fleet.CapProfile.remote_control?/1); the launcher follows the runtime's decision, and an undeclared pod is invisible. Only the human's seats (starfleet, architects, admiral) declare true; `fleet start --debug` widens it."
             },
             "wake_send_keys": {
               "type": "boolean",
@@ -206,6 +206,14 @@
                 "plan"
               ],
               "description": "Claude CLI permission mode per role (catalogue chantier L2, B-06 2026-07-20 — the reader existed in Pod.LaunchSpec but the schema rejected the field, so it always fell to `default`). Absent = `default` (allow/deny lists ENFORCED). `bypassPermissions` re-opens yolo explicitly. Write enforcement is the MOUNT (RO/RW), not this — a judge keeps Write/Edit for its report, bounded by the mount."
+            },
+            "system_prompt_mode": {
+              "type": "string",
+              "enum": [
+                "replace",
+                "append"
+              ],
+              "description": "How bin/claude_launch.sh hands the composed SP to the vendor CLI. `replace` = `--system-prompt-file`: our SP REPLACES the vendor's, and whatever discipline the vendor carries goes with it. `append` = `--append-system-prompt-file`: the vendor's SP stays upstream and ours is added. Absent = `replace`, the mode of every role that does not declare it. The launcher reads THIS field, never the profile's name, and passes exactly one of the two flags; it refuses a present value outside the enum rather than picking a mode, because a profile posted without the fleet's runtime (the probe's) reaches it unvalidated. Only a mode, no vendor value: the SP file stays out of the argv in both."
             },
             "model": {
               "type": "string"
@@ -230,7 +238,7 @@
             },
             "output_compression": {
               "type": "boolean",
-              "description": "INERT TODAY — declaring this changes nothing, in either direction: the composed verdict (LaunchSpec.output_compression?/1) reaches no launch, because the token-saver hook rides a PreToolUse tier a pod CANNOT load — the sanctuary mounts only plugins/ and skills/, pod_settings_json/1 writes no hooks key, and the human .claude is excluded BECAUSE of its hooks. No carrier was ever lost: the v1 one targeted the user tier that --setting-sources excludes unconditionally, so it would never have fired either (measured 2026-08-07). The brick itself IS shipped and tested; wiring it means INVENTING a vehicle in a sanctuary designed to mount none — a feature with a design decision behind it, not a fix. See vendor/token_saver/VENDOR.md. INTENDED semantics, kept so the field means the same thing the day it is wired: compress this role's Bash output before it enters the agent's context. Default (absent) = true. Set false where the FULL output is the work: a judge reading a diff, a debug run. Composed with the fleet knob by an AND — the fleet may only CUT compression, never force it on a role that declared false, because compression LOSES information and the safe direction is toward less of it."
+              "description": "Compress this role's Bash output (token_saver, a PreToolUse hook on Bash) before it enters the agent's context. OFF BY DEFAULT for every pod: a pod is compressed only when its role is the engineer (Fleet.Spawner.Pod.OutputCompression, the scope of the trial), this field is not false, the fleet knob :spawner_output_compression is not false, AND the administrator named the pod's project in output_compression_projects of /etc/lcars/fleet.json (Fleet.SystemConfig). Then the pod's settings carry the hook (Pod.Assets.pod_settings_json/4), which calls token_saver_hook.sh beside the Claude launcher, and the brick is mounted read-only (LaunchSpec.pod_mounts_env/4). See vendor/token_saver/VENDOR.md. Default (absent) = true: the field can only REFUSE compression. Set false where the FULL output is the work: a judge reading a diff, a debug run. Composed by an AND — neither the fleet nor the administrator may force compression on a role that declared false, because compression LOSES information and the safe direction is toward less of it."
             }
           }
         },
@@ -308,12 +316,6 @@
             },
             "branch_isolation": {
               "type": "boolean"
-            },
-            "reference_repo_path": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           }
         },
@@ -323,7 +325,7 @@
             "payload",
             "git_native"
           ],
-          "description": "Shape of the role's deliverable, entry condition of Fleet.Workflow.Deliverable.publish/1 (differentiation by catalogue, not by code branch). `payload`: the pod produces a file payload, the SYSTEM writes+commits (verdict roles). `git_native`: the pod commits itself in its workspace, the system verifies (I-CBC gate) then pushes (code roles). Absent: the `payload` default is applied code-side (only relevant to steps with post_extract.git). OPTIONAL-with-default is DELIBERATE, the inverse of its dual `brief_kind` (REQUIRED): a wrong `payload` default is fail-SAFE (`StepRunConsumer.default_deliverable_mode` treats an unresolved role as `payload` = NON-producer, so its output is NEVER pushed as unverified code; only an EXPLICIT `git_native` enters the I-CBC gate), while a wrong `brief_kind` default (`worker`) would be fail-OPEN (a judge would execute attacking content) — hence `brief_kind` required and `deliverable_mode` not. Only the producer (engineer) declares `git_native`; judges/system omit it = correct `payload` default."
+          "description": "Shape of the role's deliverable (differentiation by catalogue, not by code branch). `git_native`: a PRODUCER (code and document roles) - the pod commits in its workspace, the system judges that commit (I-CBC gate) in an engine quarantine, then pushes it (Fleet.Workflow.Deliverable.publish/1). `payload`: a NON-producer (verdict roles) - the pod returns a result, never a commit; nothing of it is pushed as a deliverable, and the system never writes one in its place. Absent: `payload` (Fleet.CapProfile.deliverable_mode/2). OPTIONAL-with-default is DELIBERATE, the inverse of its dual `brief_kind` (REQUIRED): a missing `git_native` is fail-SAFE (the role is a NON-producer, so its output is NEVER pushed as unverified code; only an EXPLICIT `git_native` enters the I-CBC gate), while a wrong `brief_kind` default (`worker`) would be fail-OPEN (a judge would execute attacking content) - hence `brief_kind` required and `deliverable_mode` not. A role whose cap-profile does not load is not classified at all: `StepRunConsumer.default_deliverable_mode` fails loud. Producers declare `git_native`; judges and system roles omit it."
         },
         "brief_kind": {
           "type": "string",

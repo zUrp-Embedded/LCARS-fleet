@@ -1,5 +1,9 @@
 defmodule Fleet.Forge.ClientTest do
-  use ExUnit.Case, async: true
+  # ⚠ SERIAL : ce module pose une clef de l'env de l'APPLICATION, qui est global. En async, tout
+  # temoin qui la lit pendant la fenetre recoit la valeur du voisin et rougit ailleurs, sans
+  # rapport avec ce qu'il mesure (`test_helper.exs` le dit deja : « tests changing that global
+  # configuration must serialize and restore it »). Restaurer ne suffit pas : c'est la FENETRE.
+  use ExUnit.Case, async: false
 
   alias Fleet.Forge.PayloadFixture
 
@@ -51,6 +55,24 @@ defmodule Fleet.Forge.ClientTest do
     end
   end
 
+  # Renvoie au test l'en-tete d'autorisation TEL QU'IL EST PARTI — liste vide comprise. Asserter
+  # sur le corps rendu ne distinguerait pas « pas d'en-tete » de « en-tete vide ».
+  defmodule AuthSpy do
+    @behaviour Plug
+
+    @impl Plug
+    def init(o), do: o
+
+    @impl Plug
+    def call(conn, _o) do
+      send(self(), {:auth_spy, Plug.Conn.get_req_header(conn, "authorization")})
+
+      conn
+      |> Plug.Conn.put_resp_header("content-type", "application/json")
+      |> Plug.Conn.send_resp(200, JSON.encode!([%{"id" => 7, "name" => "lcars-dispatched"}]))
+    end
+  end
+
   defp opts(handlers) do
     [
       base_url: "http://fake.test",
@@ -79,7 +101,9 @@ defmodule Fleet.Forge.ClientTest do
                        Fleet.Labels.stage_prefix() <> Fleet.Labels.stage_review(),
                        Fleet.Labels.stage_prefix() <> Fleet.Labels.stage_merged(),
                        # Retired distingue une fermeture sans livraison dans la palette.
-                       Fleet.Labels.stage_prefix() <> Fleet.Labels.stage_retired()
+                       Fleet.Labels.stage_prefix() <> Fleet.Labels.stage_retired(),
+                       # Explored : une exploration close, ni livrée ni abandonnée.
+                       Fleet.Labels.stage_prefix() <> Fleet.Labels.stage_explored()
                      ] ++ Fleet.Labels.visual_types()
 
     # Dériver aussi le label retiré : un renommage ne doit pas rendre le témoin d'absence inopérant.
@@ -887,6 +911,58 @@ defmodule Fleet.Forge.ClientTest do
                ForgeClient.add_label("fleet/lcars", 42, "lcars-dispatched", opts)
     end
 
+    # `allow_anonymous` est la SEULE facon d'atteindre une forge sans jeton, et ces trois temoins
+    # tiennent ensemble sa forme : elle repond a l'ABSENCE de source, elle n'en degrade aucune, et
+    # elle n'envoie PAS « token "" » — que Gitea lit comme un identifiant malforme et refuse en 401
+    # au lieu de servir la ressource publique.
+    test "allow_anonymous sans aucune source → requete SANS en-tete d'autorisation" do
+      opts = [
+        base_url: "http://fake.test",
+        allow_anonymous: true,
+        req_options: [plug: {AuthSpy, %{}}]
+      ]
+
+      assert {:ok, :already_present} =
+               ForgeClient.add_label("fleet/lcars", 42, "lcars-dispatched", opts)
+
+      assert_received {:auth_spy, autorisation}
+      assert autorisation == []
+    end
+
+    test "allow_anonymous ne degrade PAS un jeton nomme : il part authentifie" do
+      opts = [
+        base_url: "http://fake.test",
+        token: "t",
+        allow_anonymous: true,
+        req_options: [plug: {AuthSpy, %{}}]
+      ]
+
+      assert {:ok, :already_present} =
+               ForgeClient.add_label("fleet/lcars", 42, "lcars-dispatched", opts)
+
+      assert_received {:auth_spy, autorisation}
+      assert autorisation == ["token t"]
+    end
+
+    @tag :tmp_dir
+    test "allow_anonymous ne rattrape PAS une source NOMMEE qui echoue — le fichier vide refuse",
+         %{tmp_dir: tmp_dir} do
+      vide = Path.join(tmp_dir, "jeton.vide")
+      File.write!(vide, "   \n")
+
+      opts = [
+        base_url: "http://fake.test",
+        token_file: vide,
+        allow_anonymous: true,
+        req_options: [plug: {AuthSpy, %{}}]
+      ]
+
+      assert {:error, {:config, {:token_file_empty, ^vide}}} =
+               ForgeClient.add_label("fleet/lcars", 42, "lcars-dispatched", opts)
+
+      refute_received {:auth_spy, _}
+    end
+
     test "trims trailing slash on base_url" do
       handlers = %{
         {"GET", "/api/v1/repos/fleet/lcars/issues/42/labels"} =>
@@ -1159,6 +1235,32 @@ defmodule Fleet.Forge.ClientTest do
                )
 
       assert_receive :in_flight_lifted
+    end
+
+    test "close_issue(:explored): stamps `stage/explored` — an exploration says what it is, neither merged nor retired" do
+      handlers = %{
+        {"PATCH", "/api/v1/repos/fleet/lcars/issues/42"} => {200, %{"state" => "closed"}},
+        {"GET", "/api/v1/repos/fleet/lcars/issues/42/labels"} => {200, []},
+        {"POST", "/api/v1/repos/fleet/lcars/issues/42/labels"} =>
+          {200, [%{"id" => 11, "name" => "stage/explored"}]}
+      }
+
+      assert {:ok, :closed} =
+               ForgeClient.close_issue(
+                 "fleet/lcars",
+                 42,
+                 Keyword.put(opts(handlers), :closure, :explored)
+               )
+
+      assert_received {:fake_forge_body, "PATCH", "/api/v1/repos/fleet/lcars/issues/42", patch}
+      assert JSON.decode!(patch) == %{"state" => "closed"}
+
+      assert_received {:fake_forge_body, "POST", "/api/v1/repos/fleet/lcars/issues/42/labels",
+                       stamp}
+
+      assert JSON.decode!(stamp) == %{"labels" => ["stage/explored"]}
+      # The completion lifts its own lock (`StepRunCompleter.unlock/6`), as on a delivery.
+      refute_received {:fake_forge_body, "DELETE", _, _}
     end
 
     test "close_issue(:delivered): does NOT lift in-flight — the seal path already did (hot path untouched)" do
@@ -1487,9 +1589,22 @@ defmodule Fleet.Forge.ClientTest do
       assert body =~ "budget"
     end
 
+    test "the result_timeout brake's own comment is the verdict" do
+      detail = %{reason: "result_timeout", role: "qualifier", count: 3, pod_id: "p-pr-157-qa"}
+      brake = Fleet.Pilot.IncidentConsumer.brake_comment(151, detail)
+
+      handlers = %{
+        {"GET", "/api/v1/repos/fleet/lcars/issues/151/comments"} =>
+          {200, [%{"body" => brake}, %{"body" => "réponse de l'arch"}]}
+      }
+
+      assert {:ok, ^brake} = ForgeClient.escalation_verdict("fleet/lcars", 151, opts(handlers))
+    end
+
     test "no marked comment → nil, which is a RESULT" do
-      # The recurrence brake (`IncidentConsumer.default_brake/3`) poses `lcars-awaits-arch` with NO
-      # comment. "No verdict recorded" is the honest answer; the thread's last comment is not one.
+      # A brake whose comment failed (`IncidentConsumer.default_brake/3`) leaves
+      # `lcars-awaits-arch` with NO comment. "No verdict recorded" is the honest answer;
+      # the thread's last comment is not one.
       handlers = %{
         {"GET", "/api/v1/repos/fleet/lcars/issues/42/comments"} =>
           {200, [%{"body" => "juste une discussion"}]}
@@ -1610,6 +1725,45 @@ defmodule Fleet.Forge.ClientTest do
     end
   end
 
+  # A push to a branch synchronizes every open PR whose head it is, whatever its base: the rework
+  # of `ci_trial` (Fleet.MCP.PodTools.CiTrial) looks it up by head alone.
+  describe "open_pr_for_head/3" do
+    test "the open PR whose head is the branch, whatever its base: its number and head sha" do
+      handlers = %{
+        {"GET", "/api/v1/repos/fleet/proj/pulls"} =>
+          {200,
+           [
+             %{"number" => 3, "head" => %{"ref" => "other", "sha" => "s3"}},
+             %{
+               "number" => 9,
+               "head" => %{"ref" => "feature/x", "sha" => "s9"},
+               "base" => %{"ref" => "lcars/issue-1-writer"}
+             }
+           ]}
+      }
+
+      assert {:ok, %{number: 9, head_sha: "s9"}} =
+               ForgeClient.open_pr_for_head("fleet/proj", "feature/x", opts(handlers))
+    end
+
+    test "no open PR on that head → :pr_not_found; an unreadable list is an error, not « none »" do
+      none = %{
+        {"GET", "/api/v1/repos/fleet/proj/pulls"} =>
+          {200, [%{"number" => 3, "head" => %{"ref" => "other"}}]}
+      }
+
+      assert {:error, :pr_not_found} =
+               ForgeClient.open_pr_for_head("fleet/proj", "feature/x", opts(none))
+
+      broken = %{{"GET", "/api/v1/repos/fleet/proj/pulls"} => {500, %{"message" => "boom"}}}
+
+      assert {:error, reason} =
+               ForgeClient.open_pr_for_head("fleet/proj", "feature/x", opts(broken))
+
+      refute reason == :pr_not_found
+    end
+  end
+
   describe "list_comments/3 — paginated so the NEWEST verdict is the last element" do
     test "the verdict on page 2 (busy issue >50 comments) is returned, not a stale page-1 comment" do
       # Comments are oldest-first: a single 50-comment page returns the OLDEST 50, so the newest
@@ -1710,7 +1864,7 @@ defmodule Fleet.Forge.ClientTest do
 
   # Les consommateurs catalogue utilisent l'existence de l'org ; ce lecteur ne prouve ni
   # provisioning complet ni santé du catalogue. Une panne reste distincte d'un 404.
-  describe "org_exists?/2 — la signature d'un catalogue installe" do
+  describe "org_exists?/2 — l'org d'un catalogue, sans laquelle un projet n'a nulle part ou naitre" do
     test "org presente → {:ok, true}" do
       handlers = %{{"GET", "/api/v1/orgs/fleet"} => {200, %{"username" => "fleet"}}}
       assert {:ok, true} = ForgeClient.Repo.org_exists?("fleet", opts(handlers))
@@ -1942,7 +2096,7 @@ defmodule Fleet.Forge.ClientTest do
     end
   end
 
-  describe "merge_pr/3 (PROMOTE — single-call rebase + transient retry)" do
+  describe "merge_pr/3 (PROMOTE — single-call merge + transient retry)" do
     # ORDERED responses on the merge path (called again on retry) via a counter Agent.
     defp seq_handler(responses) do
       {:ok, agent} = Agent.start_link(fn -> responses end)
@@ -1969,7 +2123,7 @@ defmodule Fleet.Forge.ClientTest do
       }
     end
 
-    test "rebase succeeds first try → :ok" do
+    test "a merge (never a rebase) succeeds first try → :ok" do
       handlers =
         Map.merge(post_merge_handlers(), %{
           {"POST", "/api/v1/repos/fleet/proj/pulls/9/merge"} => {200, %{}}
@@ -1979,7 +2133,57 @@ defmodule Fleet.Forge.ClientTest do
 
       # Le 200 ne prouve pas la méthode envoyée. Vérifier le champ contractuel lowercase do.
       assert_received {:fake_forge_body, "POST", "/api/v1/repos/fleet/proj/pulls/9/merge", raw}
-      assert %{"do" => "rebase"} = JSON.decode!(raw)
+      assert %{"do" => "merge"} = JSON.decode!(raw)
+    end
+
+    # Ticket 24: the body every card but `doc` sends is exactly the one it always was.
+    test ~s(without the forced options the body is exactly {"do": "merge"} — no force_merge) do
+      handlers =
+        Map.merge(post_merge_handlers(), %{
+          {"POST", "/api/v1/repos/fleet/proj/pulls/9/merge"} => {200, %{}}
+        })
+
+      assert :ok = ForgeClient.merge_pr("fleet/proj", 9, merge_opts(handlers))
+
+      assert_received {:fake_forge_body, "POST", "/api/v1/repos/fleet/proj/pulls/9/merge", raw}
+      assert JSON.decode!(raw) == %{"do" => "merge"}
+    end
+
+    test "the doc card's forced merge carries force_merge and the verified head, nothing else" do
+      sha = String.duplicate("a1", 20)
+
+      handlers =
+        Map.merge(post_merge_handlers(), %{
+          {"POST", "/api/v1/repos/fleet/proj/pulls/9/merge"} => {200, %{}}
+        })
+
+      opts = merge_opts(handlers) ++ [force_merge: true, head_commit_id: sha]
+      assert :ok = ForgeClient.merge_pr("fleet/proj", 9, opts)
+
+      assert_received {:fake_forge_body, "POST", "/api/v1/repos/fleet/proj/pulls/9/merge", raw}
+
+      assert JSON.decode!(raw) == %{
+               "do" => "merge",
+               "force_merge" => true,
+               "head_commit_id" => sha
+             }
+    end
+
+    test "a force that names no head, or a head without the force, is refused before any request" do
+      handlers = %{
+        {"POST", "/api/v1/repos/fleet/proj/pulls/9/merge"} => {200, %{}}
+      }
+
+      for extra <- [
+            [force_merge: true],
+            [head_commit_id: String.duplicate("b", 40)],
+            [force_merge: true, head_commit_id: "main"]
+          ] do
+        assert {:error, {:forced_merge_without_head, _}} =
+                 ForgeClient.merge_pr("fleet/proj", 9, merge_opts(handlers) ++ extra)
+      end
+
+      refute_received {:fake_forge_body, "POST", _, _}
     end
 
     test "transient \"try again later\" (405) THEN 200 → retry → :ok (mergeability being computed, live morse)" do
@@ -2083,6 +2287,18 @@ defmodule Fleet.Forge.ClientTest do
                  9,
                  [{:method, "fast-forward-only"} | merge_opts(handlers)]
                )
+    end
+
+    test "a method that rewrites (rebase, squash) is refused before any request" do
+      for method <- ["rebase", "rebase-merge", "squash"] do
+        assert {:error, {:rewriting_merge_method, ^method}} =
+                 ForgeClient.merge_pr("fleet/proj", 9, [{:method, method} | merge_opts(%{})])
+
+        assert {:error, {:rewriting_merge_method, ^method}} =
+                 ForgeClient.schedule_auto_merge("fleet/proj", 9, [{:method, method} | opts(%{})])
+
+        refute_received {:fake_forge_body, _, _, _}
+      end
     end
 
     test "merge OK → head branch deleted as a SEPARATE spaced call (feed-ordered), slash encoded" do

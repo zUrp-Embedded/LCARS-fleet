@@ -24,8 +24,8 @@ const built = new Date().toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 const base = process.env.LCARS_SITE_BASE || '/';
 
 export default defineConfig({
-  // A ajuster au moment de la publication : org/nom du depot decident de l'URL servie.
-  site: 'https://lcars.github.io',
+  // L'hote du site publie (zurp-embedded.github.io/LCARS-fleet/) ; le chemin vient de `base`.
+  site: 'https://zurp-embedded.github.io',
   base,
   vite: { define: { __COMMIT__: JSON.stringify(commit), __BUILT__: JSON.stringify(built) } }
 });

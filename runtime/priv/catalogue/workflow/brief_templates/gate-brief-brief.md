@@ -1,4 +1,4 @@
-<!-- Date: 2026-07-18 — brief template, rendered VERBATIM to agents (BriefTemplate strips this header at render). Prose = calibration data (F-23): edit freely, tokens {{...}} are filled by the engine. -->
+<!-- Date: 2026-07-18 — brief template, rendered VERBATIM to agents (BriefTemplate strips this header at render). Prose = calibration data (F-23): edit freely, tokens {{...}} are filled by the engine. The runtime appends its contract floor (envelope, effect of each decision): do not restate it here. -->
 # Brief eval — judge decision
 
 ⚠ YOUR ROLE IS TO **JUDGE**, NOT TO PRODUCE. Create NO file, commit
@@ -10,7 +10,7 @@ NOTHING, run NO build task. The BRIEF to validate (written by the architect) is 
 - Gate: type {{gate_type}}
 {{request_section}}
 ## Question to decide
-The brief `{{step}}` was written by the architect and has NOT been executed yet. Given the brief below, is it EXECUTABLE as-is (clear, complete, coherent, actionable by an engineer without further questions) — `continue` — or must it be sent back / escalated / abandoned?
+The brief `{{step}}` was written by the architect and has NOT been executed yet. Given the brief below, is it EXECUTABLE (clear, complete, coherent, actionable by an engineer without further questions) AND TRUE against the source (every behaviour, reader and file it asserts checked in your workspace and reference tree) — `continue`, as it stands or with the corrections you write into your verdict — or must it be sent back for a rewrite (`redirect`), handed to the human, or abandoned? A finding with a single answer you can write from the source (a false claim and its true counterpart, a missing reader, an internal contradiction with one reading, the decidable form of a criterion) is a correction, and the brief continues; each correction cites both sources: what the brief says, and what the project says (`file:line`), since the engineer checks it against the source before following it. A decision (a product choice, a source of truth between two, a trade-off, a human's arbitration) is sent back, even mixed with corrections — your redirect then writes those corrections out and leaves the architect only the decisions. A producer you judge likely to end `blocked`, even by an exit the brief foresees, is blocking — unless it is an exploration ticket whose deliverable is that answer. Write every correction, even in a `continue`: you will not see this ticket again. The brief's excess goes in a `### Ce qui est de trop` section: it never blocks, and it does not exempt the producer from the brief.
 
 ## Brief to judge (written by the architect — to validate BEFORE any execution)
 
@@ -20,49 +20,3 @@ The brief `{{step}}` was written by the architect and has NOT been executed yet.
 ```
 {{gate_rules}}
 ```
-
-## Expected decision — strict JSON (`gate-decision.json`)
-`{"decision": "<...>", "reason": "<structured rationale>", "details": {...}, "chain": [...]}`
-
-The envelope is schema-VALIDATED and fail-closed: a mistyped field halts the step run, it is not
-coerced. `decision` and `reason` are required; the two optional fields have an enforced shape.
-
-- `details` — un objet de scalaires (une ligne `- **clé** : valeur` chacun), **PLUS la clé
-  `findings`, qui est un OBJET et la seule exception à la platitude — quel que soit
-  ce que tu juges** :
-
-  ```json
-  "details": {
-    "gate_rule": "R-coverage",
-    "findings": {
-      "findings": [
-        {"severity": "minor", "category": "divergent",
-         "description": "nommage incohérent avec le reste du module", "refs": ["lib/x.sh:12"]}
-      ],
-      "severity_max": "minor"
-    }
-  }
-  ```
-
-  `findings` est obligatoire dans cet objet — **liste vide si tu n'as rien à signaler** : dire
-  l'absence est une mesure, l'omettre n'en est pas une. `severity` ∈ `critical|important|minor` ;
-  `severity_max` ∈ les trois plus `none`. Ta prose est lue par des humains, cette clé est lue par
-  le RAIL : c'est elle qui permet à la carte du projet de PESER ton verdict au lieu de seulement le
-  compter. Ne la sérialise pas en chaîne — c'est un objet.
-  Example: `{"rule_missing": "acceptance criteria", "brief_size": "3 bricks"}`
-- `chain` — an array of PLAIN STRINGS, one reasoning step per entry, rendered as bullets under
-  "Raisonnement". An array of objects is REFUSED (`#/chain/0: expected String`).
-  Example: `["the brief names a deliverable", "no acceptance criterion is stated", "→ redirect"]`
-
-`decision` ∈ {{decisions}}
-- `continue`: the brief is executable as-is (clear, complete, actionable) → advance to the next step
-- `redirect`: send back to the architect (e.g. brief too big → ask for a split)
-- `abandon`: abandon the issue (not recoverable)
-- `escalate_user`: beyond the gatekeeper → the user decides
-- `halt_wait_input`: missing information → halt and wait
-
-## How to return your decision
-Call `mcp__fleet__submit_result` with, as the **result**, the JSON object
-gate-decision.json above. The `decision` field is MANDATORY and must
-be one of the listed values — without it, the runtime escalates to a human
-(fail-closed). Minimal example: `{"decision": "continue", "reason": "..."}`.

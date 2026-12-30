@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/console.sh
-# AUTHOR: consultant
-# STARDATE: 2026-07-31
-# STATUS: la console web du conteneur — un shell dans le navigateur, SOUS L'IDENTITE de l'humain
+# la console web du conteneur — un shell dans le navigateur, SOUS L'IDENTITE de l'humain
 #
 # La porte d'entree que ni ssh ni Claude Desktop ne donnent : ssh demande une cle, Desktop exige un
 # pod DEJA vivant. Ici, une page web, un shell, et `claude` lancable dedans. ssh reste la porte
@@ -21,15 +18,26 @@
 #
 # USAGE : console.sh [--human USER | --all] [--foreground]
 # EXIT  : 0 lance · 1 erreur d'usage/identite
-#
 
 set -euo pipefail
+
+# ⚖ Decision 3 : le groupe qui traverse les sockets de console est un FAIT de la machine, lu ici,
+# ecrit dans `etc/facts.env`. Ce script n'est pas un module et ne source pas leur protocole.
+FACTS_SH="${LCARS_FACTS_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/facts.sh}"
+[[ -r "$FACTS_SH" ]] || FACTS_SH=/opt/lcars/services/lib/facts.sh
+# shellcheck source=lib/facts.sh
+. "$FACTS_SH"
 
 # Pas de defaut : il n'y a pas d'humain unique (`LCARS_HUMAN`). Une console vise un login
 # EXPLICITE (`--human`) ou toute la liste (`--all`) ; une invocation nue se refuse au lieu de deviner.
 HUMAN=""
 FOREGROUND=0
 ALL=0
+# LA LOCALE DES CONSOLES, POSEE ICI ET NULLE PART AILLEURS : ttyd, le tmux de la console et le `tmux attach`
+# d'un pod en heritent. Un client tmux sans locale UTF-8 rend chaque accent en « _ », a la saisie comme a
+# l'affichage. L'appelant ne la garantit pas : le daemon la tient de systemd ou de l'image, mais la passe de
+# l'installeur (env -i) n'en porte aucune, et ses consoles survivent au demarrage du daemon.
+CONSOLE_LOCALE="LANG=C.UTF-8"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,7 +72,7 @@ command -v ttyd >/dev/null || { echo "console.sh: ttyd absent de l'image" >&2; e
 # que c'est lui qui rend la socket groupe-inscriptible : le prochain bug de permission se
 # chercherait du mauvais cote.
 CONSOLE_SOCK_ROOT="${LCARS_CONSOLE_SOCK_ROOT:-/run/lcars/console}"
-CONSOLE_GROUP="${LCARS_CONSOLE_GROUP:-lcars-console}"
+CONSOLE_GROUP="$LCARS_CONSOLE_GROUP"
 
 # ─── UNE CONSOLE VIVANTE SE MESURE EN S'Y CONNECTANT ────────────────────────────────────────────
 #
@@ -204,6 +212,36 @@ sock_dir_for() {
   printf '%s\n' "$dir"
 }
 
+# ─── LANCEE N'EST PAS VIVANTE, ET LENTE N'EST PAS MORTE ─────────────────────────────────────────
+#
+# On mesure LA SOCKET autant que le processus : un pid vivant dont la socket n'existe pas est
+# exactement l'etat d'une console injoignable. Le processus n'est que le producteur ; ce que le deck
+# ira ouvrir, c'est le fichier.
+#
+# ⚠ ON ATTEND, ON NE JUGE PAS SUR UN INSTANT : un ttyd qui demarre sur une machine chargee (le boot
+# d'un conteneur, deux jobs de CI) pose sa socket une seconde plus tard, vivant. Un verdict pris a un
+# instant fixe le declarait « injoignable » — code 1 pour la console de l'humain, alors qu'elle sert.
+# Seules deux choses arretent l'attente avant la socket : la mort du processus (rien ne viendra), ou
+# la borne.
+#
+# LA BORNE EST UNE BORNE, PAS UN DELAI : une console saine rend la main des que sa socket existe. Elle
+# ne coute entiere qu'a un ttyd vivant qui ne pose jamais rien — et ce script tourne a l'entree du
+# conteneur, ou sshd doit demarrer quoi qu'il arrive, et dans chaque tour du convergeur.
+CONSOLE_SOCK_WAIT_S=5
+
+now_us() { local t="${EPOCHREALTIME//[!0-9]/}"; printf '%s' "$(( 10#$t ))"; }
+
+await_socket() { # <pid> <socket> — 0 socket posee, processus vivant · 1 processus mort · 2 borne atteinte
+  local pid="$1" sock="$2" deadline
+  deadline=$(( $(now_us) + CONSOLE_SOCK_WAIT_S * 1000000 ))
+  while :; do
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ -S "$sock" ]] && return 0
+    [[ "$(now_us)" -lt "$deadline" ]] || return 2
+    sleep 0.1
+  done
+}
+
 # ─── Lancement d'UNE console ────────────────────────────────────────────────────────────────────
 launch_one() {
   local human="$1" home_dir tmux_conf primary_gid
@@ -229,7 +267,7 @@ launch_one() {
 
   # `-f` : sans cette config, tmux possede l'ecran et le scrollback du navigateur ne voit RIEN.
   tmux_conf="${LCARS_CONSOLE_TMUX_CONF:-/opt/lcars/console.tmux.conf}"
-  tmux_args=(-u)
+  tmux_args=()
   [[ -r "$tmux_conf" ]] && tmux_args+=(-f "$tmux_conf")
 
   local sock_dir sock
@@ -250,6 +288,7 @@ launch_one() {
       fi
     fi
     launch_pod_console "$human" "$home_dir" "$login_shell" "$sock_dir" "$primary_gid"
+    launch_probe_console "$human" "$home_dir" "$login_shell" "$sock_dir" "$primary_gid"
     return 0
   fi
 
@@ -267,7 +306,7 @@ launch_one() {
   # LIMITE CONNUE, NON MITIGEE : deux onglets sur la meme console partagent la session tmux, et tmux
   # clampe l'affichage a la taille du plus PETIT client. Le `-m 1` qui l'eviterait refuserait aussi
   # le nouvel onglet tant que l'ancien traine au rechargement.
-  cmd=(env "HOME=$home_dir" "USER=$human" "LOGNAME=$human" "SHELL=$login_shell"
+  cmd=(env "$CONSOLE_LOCALE" "HOME=$home_dir" "USER=$human" "LOGNAME=$human" "SHELL=$login_shell"
        ttyd --writable -i "$sock" -H X-LCARS-Human -t titleFixed="LCARS console — $human"
        -t fontSize=15 -t 'theme={"background":"#000000","foreground":"#FF9900"}'
        tmux "${tmux_args[@]}" new-session -A -s console)
@@ -280,24 +319,24 @@ launch_one() {
 
   # Detache : l'entrypoint continue son travail (sshd doit demarrer quoi qu'il arrive). La sortie va
   # dans les logs du conteneur — une console qui meurt doit se voir, pas disparaitre en silence.
-  ( cd "$home_dir" && setpriv --reuid "$human" --regid "$primary_gid" --init-groups -- "${cmd[@]}" ) &
-  local pid=$!
+  # `exec` : le pid que l'attente surveille est celui de ttyd, pas celui d'un sous-shell qui l'attend.
+  ( cd "$home_dir" && exec setpriv --reuid "$human" --regid "$primary_gid" --init-groups -- "${cmd[@]}" ) &
+  local pid=$! rc=0
 
-  # « Lancee » n'est pas « vivante », et on mesure LA SOCKET autant que le processus : un pid vivant
-  # dont la socket n'existe pas est exactement l'etat d'une console injoignable. Le processus n'est
-  # que le producteur ; ce que le deck ira ouvrir, c'est le fichier.
-  sleep 0.4
-  if ! kill -0 "$pid" 2>/dev/null; then
+  # « Lancee » n'est pas « vivante » : on attend la socket (await_socket, plus haut).
+  await_socket "$pid" "$sock" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
     say "console de $human MORTE au demarrage — socket $sock impossible a poser ? (motif au-dessus)"
     return 1
   fi
-  if [[ ! -S "$sock" ]]; then
-    say "console de $human : processus vivant mais AUCUNE socket en $sock — injoignable"
+  if [[ "$rc" -ne 0 ]]; then
+    say "console de $human : processus vivant mais AUCUNE socket en $sock apres ${CONSOLE_SOCK_WAIT_S} s — injoignable"
     return 1
   fi
   say "console de $human vivante (pid $pid, $(stat -c '%A %U:%G' "$sock"))"
 
   launch_pod_console "$human" "$home_dir" "$login_shell" "$sock_dir" "$primary_gid"
+  launch_probe_console "$human" "$home_dir" "$login_shell" "$sock_dir" "$primary_gid"
 }
 
 # ─── LA CONSOLE D'UN POD : UN SEUL TTYD POUR TOUS LES AGENTS ────────────────────────────────────
@@ -319,24 +358,92 @@ launch_pod_console() {
 
   rm -f "$sock"
 
-  local cmd=(env "HOME=$home_dir" "USER=$human" "LOGNAME=$human" "SHELL=$login_shell"
+  local cmd=(env "$CONSOLE_LOCALE" "HOME=$home_dir" "USER=$human" "LOGNAME=$human" "SHELL=$login_shell"
              ttyd --writable --url-arg -i "$sock" -H X-LCARS-Human
              -t titleFixed="LCARS pod — $human" -t fontSize=15
              -t 'theme={"background":"#000000","foreground":"#FF9900"}'
              "$pod_sh")
 
-  ( cd "$home_dir" && setpriv --reuid "$human" --regid "$primary_gid" --init-groups -- "${cmd[@]}" ) &
-  local pid=$!
-  sleep 0.4
-  if ! kill -0 "$pid" 2>/dev/null; then
+  ( cd "$home_dir" && exec setpriv --reuid "$human" --regid "$primary_gid" --init-groups -- "${cmd[@]}" ) &
+  local pid=$! rc=0
+  await_socket "$pid" "$sock" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
     say "consoles de pod de $human MORTES au demarrage — socket $sock impossible a poser ? (motif au-dessus)"
     return 0
   fi
-  if [[ ! -S "$sock" ]]; then
-    say "consoles de pod de $human : processus vivant mais AUCUNE socket en $sock — injoignables"
+  if [[ "$rc" -ne 0 ]]; then
+    say "consoles de pod de $human : processus vivant mais AUCUNE socket en $sock apres ${CONSOLE_SOCK_WAIT_S} s — injoignables"
     return 0
   fi
   say "consoles de pod de $human sur $sock (un onglet par agent, via le deck)"
+}
+
+# ─── LE TERMINAL DES PROBES : UN TTYD POUR TOUTES LES PROBES DE LA FLEET (D21) ──────────────────
+#
+# Meme forme que la console des pods : un ttyd `--url-arg` sous l'humain, sur SA socket, derriere le
+# relais du deck. Sa commande est une garde (`console-probe.py`) qui valide le nom, le cherche dans
+# la liste des probes de la fleet de CET humain, puis `exec ssh` vers le compte de l'agent de la
+# probe — ou la commande forcee de son `authorized_keys` n'ouvre que l'attache du tmux.
+#
+# ⚠ LA CLE DU SIEGE EST CELLE DE L'HUMAIN, PAS UNE CLE COMMUNE : sa paire vit dans SON home,
+# `~/.lcars/probe-ssh/`, creee PAR LUI (setpriv) — la partie privee ne passe par aucun argv, aucun
+# ecran, et `/home` est un tmpfs dans les pods : aucun ne la voit. Une cle commune ferait de chaque
+# humain un visiteur possible des probes des autres fleets, a cote du deck. La partie publique est
+# publiee a cote de son deck (`probe-ssh.pub`, groupe des consoles), d'ou le deck la remet a une
+# probe qui s'enregistre dans cette fleet.
+ensure_probe_key() { # <humain> <home> <repertoire de socket> <gid primaire> — 0 si la cle est publiee
+  local human="$1" home_dir="$2" sock_dir="$3" primary_gid="$4"
+  local key_dir="$home_dir/.lcars/probe-ssh"
+  local key="$key_dir/id_ed25519"
+  local -a as_human=(setpriv --reuid "$human" --regid "$primary_gid" --init-groups --)
+
+  "${as_human[@]}" mkdir -p -m 0700 "$key_dir" </dev/null || return 1
+  if [[ ! -s "$key" ]]; then
+    # `-q` : ni empreinte ni dessin a l'ecran ; la partie privee va dans le fichier, nulle part ailleurs.
+    "${as_human[@]}" ssh-keygen -q -t ed25519 -N "" -C "lcars-seat:$human@$(uname -n)" -f "$key" \
+      </dev/null >/dev/null || return 1
+    say "cle du siege pour les probes de $human creee ($key)"
+  fi
+  # Publiee PAR l'humain : root ne lit pas un fichier que l'humain controle pour l'ecrire ailleurs.
+  # Le repertoire de socket est setgid : le fichier y nait dans le groupe des consoles, que le deck porte.
+  "${as_human[@]}" install -m 0640 "$key.pub" "$sock_dir/probe-ssh.pub" </dev/null || return 1
+}
+
+launch_probe_console() {
+  local human="$1" home_dir="$2" login_shell="$3" sock_dir="$4" primary_gid="$5"
+  local probe_py="${LCARS_CONSOLE_PROBE:-/opt/lcars/console-probe.py}"
+  local sock="$sock_dir/probe-term.sock"
+
+  [[ -x "$probe_py" ]] || { say "terminal des probes indisponible pour $human ($probe_py absent)"; return 0; }
+  command -v ssh >/dev/null && command -v ssh-keygen >/dev/null \
+    || { say "terminal des probes indisponible pour $human (client ssh absent)"; return 0; }
+
+  ensure_probe_key "$human" "$home_dir" "$sock_dir" "$primary_gid" \
+    || { say "terminal des probes de $human : la cle du siege n'a pas pu etre posee (motif au-dessus)"; return 0; }
+
+  console_alive "$sock" && return 0
+
+  rm -f "$sock"
+
+  local cmd=(env "$CONSOLE_LOCALE" "HOME=$home_dir" "USER=$human" "LOGNAME=$human" "SHELL=$login_shell"
+             "LCARS_CONSOLE_SOCK_ROOT=$CONSOLE_SOCK_ROOT"
+             ttyd --writable --url-arg -i "$sock" -H X-LCARS-Human
+             -t titleFixed="LCARS probe — $human" -t fontSize=15
+             -t 'theme={"background":"#000000","foreground":"#FF9900"}'
+             "$probe_py")
+
+  ( cd "$home_dir" && exec setpriv --reuid "$human" --regid "$primary_gid" --init-groups -- "${cmd[@]}" ) &
+  local pid=$! rc=0
+  await_socket "$pid" "$sock" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
+    say "terminal des probes de $human MORT au demarrage — socket $sock impossible a poser ? (motif au-dessus)"
+    return 0
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    say "terminal des probes de $human : processus vivant mais AUCUNE socket en $sock apres ${CONSOLE_SOCK_WAIT_S} s — injoignable"
+    return 0
+  fi
+  say "terminal des probes de $human sur $sock (un onglet par probe, via le deck)"
 }
 
 # ─── Mode ───────────────────────────────────────────────────────────────────────────────────────

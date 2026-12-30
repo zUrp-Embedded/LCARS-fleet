@@ -54,25 +54,75 @@ defmodule Fleet.Spawner.Pod.StateFs do
   end
 
   @doc """
-  Removes the state and pod directories, refusing any path outside their configured roots. Returns
+  Removes the pod's workspace and its salvage copy, the pod directory, then — only when all of
+  those are gone — the state directory, refusing any path outside their configured roots. Returns
   all removal failures after logging them. The caller must establish that the pod is terminal.
   """
   @spec rm_terminal_artifacts(String.t(), String.t(), keyword()) :: :ok | {:error, [term()]}
   def rm_terminal_artifacts(state_dir, pod_dir, opts \\ [])
       when is_binary(state_dir) and is_binary(pod_dir) and is_list(opts) do
-    results = [
-      safe_rm_rf(state_dir, Paths.state_fs_root_for(opts), :state_dir),
-      safe_rm_rf(pod_dir, Paths.pod_dir_root(opts), :pod_dir)
-    ]
+    # Transcripts outlive the pod: removing its directory must not remove how it worked.
+    :ok = Fleet.Spawner.Pod.TranscriptArchive.archive(pod_dir)
 
+    # The workspace and its salvage copy live beside the pod directory, not in it: removed with it.
+    # The state directory (the tombstone) goes LAST: while any of the others fails to go, the
+    # tombstone stays and the warden retries at its next tick.
+    root = Paths.pod_dir_root(opts)
+
+    results = rm_workspace_disk(pod_dir, root) ++ [safe_rm_rf(pod_dir, root, :pod_dir)]
+
+    results =
+      if Enum.all?(results, &(&1 == :ok)),
+        do: results ++ [safe_rm_rf(state_dir, Paths.state_fs_root_for(opts), :state_dir)],
+        else: results
+
+    errors_of(results)
+  end
+
+  @doc """
+  Removes the disk of a pod's workspace only — the workspace home, the engine's directory for it
+  and the salvage copy — under the same guards as `rm_terminal_artifacts/3`. The pod directory
+  stays: without a state, a pod relaunched under the same id resumes the conversation it holds.
+  No state directory is touched. The caller must establish that the pod has no state and no live
+  process.
+  """
+  @spec rm_orphan_workspace(String.t(), keyword()) :: :ok | {:error, [term()]}
+  def rm_orphan_workspace(pod_dir, opts \\ []) when is_binary(pod_dir) and is_list(opts),
+    do: pod_dir |> rm_workspace_disk(Paths.pod_dir_root(opts)) |> errors_of()
+
+  defp rm_workspace_disk(pod_dir, root) do
+    home = Fleet.Layout.pod_workspace_home(pod_dir)
+
+    [
+      rm_workspace(home, root, :workspace),
+      safe_rm_rf(Fleet.PodRepo.Workspace.engine_dir(home), root, :workspace_kept),
+      rm_workspace(Fleet.Layout.pod_workspace_morgue_path(pod_dir), root, :workspace_morgue)
+    ]
+  end
+
+  defp errors_of(results) do
     case Enum.reject(results, &(&1 == :ok)) do
       [] -> :ok
       errors -> {:error, errors}
     end
   end
 
+  # A pod-written tree is emptied in the sandbox FIRST (Workspace.purge): a host rm_rf lists what
+  # it removes by path, and a writer still alive could swap a directory for a link in between. It
+  # also removes directories the pod made unwritable. rm_rf then only finishes.
+  defp rm_workspace(dir, root, label) do
+    _ =
+      if under_root?(dir, root) and match?({:ok, %File.Stat{type: :directory}}, File.lstat(dir)),
+        do: Fleet.PodRepo.Workspace.purge(dir)
+
+    safe_rm_rf(dir, root, label)
+  end
+
+  defp under_root?(dir, root),
+    do: String.starts_with?(Path.expand(dir), Path.expand(root) <> "/")
+
   defp safe_rm_rf(dir, root, label) do
-    if String.starts_with?(Path.expand(dir), Path.expand(root) <> "/") do
+    if under_root?(dir, root) do
       case File.rm_rf(dir) do
         {:ok, _} ->
           :ok
@@ -112,8 +162,16 @@ defmodule Fleet.Spawner.Pod.StateFs do
       "boot_id" => Fleet.Spawner.BootEpoch.id(),
       # PoolSlot needs occupancy after a BEAM crash, while orphaned holders await the warden.
       # Persist the allocated slot directly rather than maintaining a second UUID-format decoder.
-      "slot" => slot_payload(state)
+      "slot" => slot_payload(state),
+      # The launch decision of this life: a failure before the CLI takes it again
+      # (`Pod.recover_from_snapshot/3`).
+      "resume" => Map.get(state, :resume) == true
     }
+
+    payload =
+      if state.phase == :failed and Map.get(state, :failed_before_cli) == true,
+        do: Map.put(payload, "failed_before_cli", true),
+        else: payload
 
     tmp = state.state_fs_path <> ".tmp"
 

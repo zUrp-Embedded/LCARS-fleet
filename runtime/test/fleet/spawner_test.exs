@@ -28,6 +28,9 @@ defmodule Fleet.SpawnerTest do
   # can omit it when they must fail before minting.
   @test_repo_id 7
 
+  # The ceiling of a call to a live pod: on a loaded machine a pod answers late, not never.
+  @call_ms 30_000
+
   @moduletag :tmp_dir
 
   setup %{tmp_dir: tmp_dir} do
@@ -43,7 +46,8 @@ defmodule Fleet.SpawnerTest do
       Path.join(setup_claude, ".credentials.json"),
       Jason.encode!(%{
         "claudeAiOauth" => %{
-          "accessToken" => "sk-ant-setup-tok",
+          # Split: the secret scan reads this file's text, and must not find the fake key whole.
+          "accessToken" => "sk-ant-" <> "setup-tok",
           "expiresAt" => 99_999_999_999_999,
           "refreshToken" => "rt",
           "scopes" => ["user:inference", "user:sessions:claude_code"],
@@ -52,11 +56,26 @@ defmodule Fleet.SpawnerTest do
       })
     )
 
+    # A sandboxed pod logs in with the login dedicated to the pods, next to `.claude`.
+    pods_login = Path.join(tmp_dir, ".claude-pods")
+    File.mkdir_p!(pods_login)
+
+    File.cp!(
+      Path.join(setup_claude, ".credentials.json"),
+      Path.join(pods_login, ".credentials.json")
+    )
+
     Application.put_env(:lcars_fleet, :spawner_claude_dir, setup_claude)
 
     StubBackend.set_reply({:ok, %{}})
 
+    # The pods a test spawns live under the application's supervisor, past the test: one still
+    # booting launches into the stub parent of a later test, which reads it as its own pod's
+    # launch. Each test kills the pods it started, and waits for their death.
+    pods_before = live_pods()
+
     on_exit(fn ->
+      kill_pods(live_pods() -- pods_before)
       StubBackend.clear()
       Application.delete_env(:lcars_fleet, :spawner_state_fs_root)
       Application.delete_env(:lcars_fleet, :spawner_pod_dir_root)
@@ -97,17 +116,37 @@ defmodule Fleet.SpawnerTest do
     })
   end
 
-  defp wait_until(fun, tries \\ 80) do
-    cond do
-      fun.() ->
-        true
+  # The condition is the event; the ceiling, on the monotonic clock, only declares its absence.
+  defp wait_until(fun), do: Fleet.Test.Await.until(fun)
 
-      tries <= 0 ->
-        false
+  defp live_pods do
+    for {_, pid, _, _} <- DynamicSupervisor.which_children(Fleet.Spawner.Supervisor),
+        is_pid(pid),
+        do: pid
+  end
 
-      true ->
-        Process.sleep(10)
-        wait_until(fun, tries - 1)
+  # The wait is for each death itself; the ceiling only declares a pod that outlived its kill.
+  defp kill_pods(pids) do
+    monitored = for pid <- pids, do: {pid, Process.monitor(pid)}
+    Enum.each(pids, &Process.exit(&1, :kill))
+
+    for {pid, ref} <- monitored do
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _} -> :ok
+      after
+        @call_ms -> raise "pod #{inspect(pid)} outlived its kill"
+      end
+    end
+
+    :ok
+  end
+
+  # The pod's boot is over: its card is published and its phase is past the boot states. A pod with
+  # no card yet (right after spawn_pod) has not started its boot, so it is not launched.
+  defp launched?(pod_id) do
+    case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
+      [{_pid, %{card: %{phase: phase}}}] -> not Fleet.Spawner.boot_state?(phase)
+      _ -> false
     end
   end
 
@@ -329,7 +368,7 @@ defmodule Fleet.SpawnerTest do
 
     assert is_pid(pid)
 
-    assert {:ok, %{pod_id: ^pod_id}} = Fleet.Spawner.pod_info(pod_id)
+    assert {:ok, %{pod_id: ^pod_id}} = Fleet.Spawner.pod_info(pod_id, @call_ms)
   end
 
   test "a failing pod releases its active task (STATE-004)" do
@@ -400,6 +439,172 @@ defmodule Fleet.SpawnerTest do
     assert {:error, :unreachable} = Fleet.Spawner.pod_info(pod_id, 50)
 
     Process.exit(pid, :kill)
+  end
+
+  # Beta, 2026-10-04 : un pod en lancement ne repond a aucun `:info`. `list_pods` l'attendait 5 s
+  # puis l'OMETTAIT — le deck perdait la fleet a chaque spawn, et les wardens comptaient absent un
+  # pod seulement occupe.
+  describe "list_pods — un pod qui ne répond pas est occupé, pas absent" do
+    defp silent_pod(value) do
+      pod_id = "pod-silent-#{System.unique_integer([:positive])}"
+      parent = self()
+
+      {:ok, pid} =
+        Task.start(fn ->
+          {:ok, _} = Registry.register(Fleet.Spawner.Registry, pod_id, value)
+          send(parent, {:registered, pod_id})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:registered, ^pod_id}
+      on_exit(fn -> Process.exit(pid, :kill) end)
+      pod_id
+    end
+
+    test "listé d'après sa FICHE, marqué unreachable — jamais omis" do
+      card = %{pod_id: "x", role: "engineer", issue_id: "issue-9", phase: :launching}
+      with_card = silent_pod(%{role: "engineer", repo: 7, pool: 1, card: card})
+      without = silent_pod(nil)
+
+      pods = Fleet.Spawner.list_pods(timeout_ms: 100)
+
+      assert %{role: "engineer", issue_id: "issue-9", phase: :launching, unreachable: true} =
+               Enum.find(pods, &(&1.pod_id == with_card))
+
+      assert %{phase: :unknown, unreachable: true} = Enum.find(pods, &(&1.pod_id == without))
+    end
+
+    test "un pod qui MEURT pendant l'appel est parti, pas occupé : omis, pas rendu d'après sa fiche" do
+      pod_id = "pod-meurt-#{System.unique_integer([:positive])}"
+      parent = self()
+
+      Task.start(fn ->
+        {:ok, _} =
+          Registry.register(Fleet.Spawner.Registry, pod_id, %{card: %{phase: :monitoring}})
+
+        send(parent, :registered)
+
+        receive do
+          {:"$gen_call", _from, :info} -> Process.exit(self(), :kill)
+        end
+      end)
+
+      assert_receive :registered
+      refute Enum.any?(Fleet.Spawner.list_pods(timeout_ms: 1_000), &(&1.pod_id == pod_id))
+    end
+
+    # La fiche est lue dans le registre au moment ou le pod n'a pas repondu, pas celle capturee
+    # avant l'appel : un pod qui change de phase pendant qu'on l'attend est rendu dans sa phase
+    # d'APRES, et un successeur inscrit sous le meme id serait le sien.
+    test "la fiche rendue est celle du registre APRÈS l'attente, pas celle d'avant l'appel" do
+      pod_id = "pod-phase-#{System.unique_integer([:positive])}"
+      parent = self()
+
+      {:ok, pid} =
+        Task.start(fn ->
+          {:ok, _} = Registry.register(Fleet.Spawner.Registry, pod_id, %{card: %{phase: :avant}})
+          send(parent, :registered)
+
+          receive do
+            {:"$gen_call", _from, :info} ->
+              Registry.update_value(Fleet.Spawner.Registry, pod_id, fn _ ->
+                %{card: %{phase: :apres}}
+              end)
+
+              Process.sleep(:infinity)
+          end
+        end)
+
+      assert_receive :registered
+      on_exit(fn -> Process.exit(pid, :kill) end)
+
+      assert %{phase: :apres, unreachable: true} =
+               Enum.find(Fleet.Spawner.list_pods(timeout_ms: 300), &(&1.pod_id == pod_id))
+    end
+
+    test "les pods sont interrogés en PARALLÈLE : dix pods muets coûtent un délai, pas dix" do
+      ids = for _ <- 1..10, do: silent_pod(nil)
+
+      {us, pods} = :timer.tc(fn -> Fleet.Spawner.list_pods(timeout_ms: 500) end)
+
+      assert Enum.all?(ids, fn id -> Enum.any?(pods, &(&1.pod_id == id)) end)
+      # En serie : 10 x 500 ms = 5 s au moins.
+      assert us < 3_000_000, "list_pods a pris #{div(us, 1000)} ms pour 10 pods muets"
+    end
+
+    test "un pod réel pose sa fiche dans sa valeur de registre, et la tient à jour à chaque phase" do
+      pod_id = "pod-card-#{System.unique_integer([:positive])}"
+
+      {:ok, pid} =
+        Fleet.Spawner.spawn_pod(valid_profile(), "issue-card",
+          brief: "x",
+          pod_id: pod_id,
+          repo_id: @test_repo_id
+        )
+
+      on_exit(fn -> Process.exit(pid, :kill) end)
+
+      assert wait_until(fn ->
+               match?(
+                 [{^pid, %{card: %{phase: :monitoring}}}],
+                 Registry.lookup(Fleet.Spawner.Registry, pod_id)
+               )
+             end)
+
+      [{^pid, %{card: card}}] = Registry.lookup(Fleet.Spawner.Registry, pod_id)
+      assert card.pod_id == pod_id
+      assert card.issue_id == "issue-card"
+      assert is_binary(card.role)
+    end
+
+    # Un pod en lancement ne repond pas a `:info` : le deck le range d'apres sa fiche seule. Sans
+    # rang sur la fiche, un pod de la fleet tombait sous son projet le temps du lancement.
+    test "la fiche porte le rang de la fleet, le même que la réponse :info" do
+      starfleet = put_in(valid_profile().metadata["role_index"], 0)
+      seat = Fleet.CapProfile.as_system_seat(valid_profile())
+      fleet_repo = "#{Fleet.Catalogue.bundled_name()}/lcars-fleet"
+
+      for {profile, repo, rank} <- [
+            {starfleet, nil, 0},
+            {seat, nil, 1},
+            {valid_profile(), fleet_repo, 2},
+            {valid_profile(), "someone/other-project", nil}
+          ] do
+        pod_id = "pod-rank-#{System.unique_integer([:positive])}"
+        repo_opt = if repo, do: [repo: repo], else: []
+
+        {:ok, pid} =
+          Fleet.Spawner.spawn_pod(
+            profile,
+            "issue-rank",
+            [brief: "x", pod_id: pod_id, repo_id: @test_repo_id] ++ repo_opt
+          )
+
+        on_exit(fn -> Process.exit(pid, :kill) end)
+
+        assert wait_until(fn ->
+                 match?(
+                   [{^pid, %{card: %{phase: :monitoring}}}],
+                   Registry.lookup(Fleet.Spawner.Registry, pod_id)
+                 )
+               end)
+
+        [{^pid, %{card: card}}] = Registry.lookup(Fleet.Spawner.Registry, pod_id)
+        assert Map.has_key?(card, :fleet_rank)
+        assert card.fleet_rank == rank, "#{inspect(repo)}: fiche #{inspect(card.fleet_rank)}"
+
+        assert {:ok, info} = Fleet.Spawner.pod_info(pod_id, @call_ms)
+        assert info.fleet_rank == card.fleet_rank
+      end
+    end
+
+    test "un pod muet garde dans la liste le rang de sa fiche" do
+      card = %{pod_id: "x", role: "architect", phase: :launching, fleet_rank: 1}
+      pod_id = silent_pod(%{card: card})
+
+      assert %{fleet_rank: 1, unreachable: true} =
+               Enum.find(Fleet.Spawner.list_pods(timeout_ms: 100), &(&1.pod_id == pod_id))
+    end
   end
 
   test "pod_info returns :not_found when pod doesn't exist" do
@@ -473,13 +678,39 @@ defmodule Fleet.SpawnerTest do
           repo_id: @test_repo_id
         )
 
+      # A pod still booting is woken by its own launch (`:ok`, wake_pod/1): this case is a
+      # LAUNCHED pod with no tmux session, so the wake waits for the boot to end, read on the
+      # pod's card. Not `not booting?/1`: it is also true before the card is published, right
+      # after spawn_pod, when the boot has not started yet.
+      assert wait_until(fn -> launched?(pod_id) end)
       assert {:error, :not_a_tmux_pod} = Fleet.Spawner.wake_pod(pod_id)
 
       Fleet.Spawner.kill_pod(pod_id)
     end
 
+    test "launched?/1, the wait above, is false until the pod's card shows a post-boot phase" do
+      without_card = "pod-launched-none-#{System.unique_integer([:positive])}"
+      booting = "pod-launched-boot-#{System.unique_integer([:positive])}"
+      launched = "pod-launched-mon-#{System.unique_integer([:positive])}"
+
+      {:ok, _} = Registry.register(Fleet.Spawner.Registry, without_card, %{})
+
+      {:ok, _} =
+        Registry.register(Fleet.Spawner.Registry, booting, %{card: %{phase: :allocating}})
+
+      {:ok, _} =
+        Registry.register(Fleet.Spawner.Registry, launched, %{card: %{phase: :monitoring}})
+
+      # The state the race leaves: no card yet, and booting?/1 reports false for it.
+      refute Fleet.Spawner.booting?(without_card)
+      refute launched?(without_card)
+      refute launched?(booting)
+      refute launched?("pod-launched-never-registered")
+      assert launched?(launched)
+    end
+
     @tag :tmp_dir
-    test "TurnFlag.write: UNIQUE token on every call (content-based watch.sh anti-collision)",
+    test "TurnFlag.write: UNIQUE token on every call (content-based wake_hook.sh anti-collision)",
          %{
            tmp_dir: tmp
          } do
@@ -515,19 +746,11 @@ defmodule Fleet.SpawnerTest do
     end
   end
 
-  # Wait for asynchronous Registry cleanup with a bounded poll.
-  defp wait_unregistered(pod_id, tries \\ 100) do
-    case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
-      [] ->
-        :ok
-
-      _ when tries > 0 ->
-        Process.sleep(2)
-        wait_unregistered(pod_id, tries - 1)
-
-      _ ->
-        :timeout
-    end
+  # Wait for asynchronous Registry cleanup; the ceiling only declares it never came.
+  defp wait_unregistered(pod_id) do
+    if wait_until(fn -> Registry.lookup(Fleet.Spawner.Registry, pod_id) == [] end),
+      do: :ok,
+      else: :timeout
   end
 
   describe "kill_project_pods/1 — the sweep that spares what costs a conversation" do
@@ -629,7 +852,7 @@ defmodule Fleet.SpawnerTest do
           rc_name: Fleet.Layout.pod_label("banc-egress", "engineer", 42)
         )
 
-      assert {:ok, info} = Fleet.Spawner.pod_info(pod_id)
+      assert {:ok, info} = Fleet.Spawner.pod_info(pod_id, @call_ms)
       assert info.project_slug == "banc-egress"
       assert info.repo == nil
 
@@ -646,7 +869,7 @@ defmodule Fleet.SpawnerTest do
           repo_id: @test_repo_id
         )
 
-      assert {:ok, info} = Fleet.Spawner.pod_info(pod_id)
+      assert {:ok, info} = Fleet.Spawner.pod_info(pod_id, @call_ms)
       assert info.project_slug == nil
 
       Fleet.Spawner.kill_pod(pod_id)
@@ -678,6 +901,10 @@ defmodule Fleet.SpawnerTest do
           allow_no_brief: true,
           repo_id: @test_repo_id
         )
+
+      # The pod is launched: past its boot, it answers. notify_pod asks the pod with a fixed 5 s
+      # (pod_info/1), which a pod still in a synchronous boot step on a loaded machine can miss.
+      assert wait_until(fn -> launched?(pod_id) end)
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->

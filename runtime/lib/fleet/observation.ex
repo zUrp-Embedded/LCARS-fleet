@@ -15,8 +15,15 @@ defmodule Fleet.Observation do
       Fleet.Spawner,
       Fleet.CapProfile,
       Fleet.EventRouter,
+      # GET /api/probes reads the probe list; the list's writes stay behind its own door.
+      Fleet.Probe,
       # Readiness and BuildInfo aggregate diagnostics through API's exported read helpers.
       Fleet.API,
+      # The projects' costs (Costs) read the records of each `ops` branch from the forge, read-only,
+      # for the projects the installed catalogues' orgs hold, at the cadence of a periodic check.
+      Fleet.Forge,
+      Fleet.Catalogue,
+      Fleet.PeriodicCheck,
       Plug,
       Plug.Builder,
       Plug.Conn,

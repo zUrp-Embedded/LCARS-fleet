@@ -86,6 +86,54 @@ defmodule Mix.Tasks.Lcars.CatalogueVerifyTest do
       assert mix_said() == []
     end
 
+    # Une regle de porte qui ne cite pas un fait systeme que l'etape produit : le chargeur la refuse
+    # au boot (`Fleet.Workflow.GateRules`), la verification aussi, par le meme message.
+    for {cas, step} <- [
+          {"un fait qui n'est pas un fait systeme",
+           %{"gate" => %{"type" => "hard", "rules" => ["all_tests_pass"]}}},
+          {"un fait systeme que l'etape ne produit pas",
+           %{"gate" => %{"type" => "terminal", "rules" => ["outputs_exist"]}}},
+          {"une comparaison mal ecrite",
+           %{"gate" => %{"type" => "hard", "rules" => ["tasks count >= 1"]}}}
+        ] do
+      @tag :tmp_dir
+      @tag step: step
+      test "une carte refusee pour #{cas} → exit 1, et le message du chargeur", %{
+        tmp_dir: tmp,
+        step: step
+      } do
+        copy = Path.join(tmp, "catalogue")
+        File.cp_r!(@catalogue, copy, dereference_symlinks: true)
+        maps = Path.join(copy, Fleet.Catalogue.rel(:workflow_maps))
+
+        card = %{
+          "kind" => "WorkflowMap",
+          "metadata" => %{"name" => "fautive"},
+          "spec" => %{
+            "max_rework_rounds" => 1,
+            "jury" => [],
+            "ci" => "ignore",
+            "steps" => %{"s" => Map.put(step, "role", "engineer")}
+          }
+        }
+
+        File.write!(Path.join(maps, "fautive.yaml"), Jason.encode!(card))
+
+        refused =
+          assert_raise(RuntimeError, fn ->
+            Fleet.Workflow.Loader.load!("fautive", workflow_maps_root: maps)
+          end).message
+
+        assert refused =~ "workflow_map fautive step s — gate rule"
+        assert {:shutdown, 1} = catch_exit(Verify.run([copy]))
+
+        said = mix_said()
+
+        assert Enum.any?(said, fn {kind, msg} -> kind == :error and msg =~ refused end),
+               "the loader's refusal is not on the error stream: #{inspect(said)}"
+      end
+    end
+
     test "le catalogue embarque passe : pas d'exit, et le rapport dit ce qu'il PROUVE et ce qu'il SUPPOSE" do
       assert :ok = Verify.run([@catalogue])
 

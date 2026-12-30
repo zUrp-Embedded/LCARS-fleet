@@ -86,7 +86,7 @@ defmodule Fleet.Observation.Deck.View do
       var icon = p.role_icon ? '/media/avatars/'+esc(p.role_icon)+'.svg' : '/media/favicon/favicon-minimal.svg';
       return '<div class="pod-card">'
         + '<div class="pc-head"><img class="pc-icon" src="'+icon+'" alt=""><span class="pc-id">'+esc(p.pod_id)+'</span></div>'
-        + '<div class="pc-row"><span class="pc-k">phase</span><span class="glyph">'+esc(p.phase)+'</span></div>'
+        + '<div class="pc-row"><span class="pc-k">phase</span><span class="glyph">'+esc(p.phase)+(p.unreachable ? ' (ne repond pas)' : '')+'</span></div>'
         + '<div class="pc-row"><span class="pc-k">issue</span>'+esc(p.issue_id)+'</div>'
         + '<div class="pc-row"><span class="pc-k">conditions</span>'+esc((p.conditions||[]).join(', '))+'</div>'
         + '<div class="pc-row"><span class="pc-k">tmux</span>'+esc(p.tmux_session)+'</div>'
@@ -216,7 +216,7 @@ defmodule Fleet.Observation.Deck.View do
       "<tr>" <>
         "<td>#{h(role)}</td>" <>
         "<td>#{h(Map.get(p, :pod_id))}</td>" <>
-        "<td>#{h(Map.get(p, :phase))}</td>" <>
+        "<td>#{h(Map.get(p, :phase))}#{if Map.get(p, :unreachable) == true, do: " (ne repond pas)"}</td>" <>
         "<td>#{h(Map.get(p, :issue_id))}</td>" <>
         "<td>#{h(Enum.join(Map.get(p, :conditions, []), ", "))}</td>" <>
         "<td>#{h(Map.get(p, :tmux_session))}</td>" <>

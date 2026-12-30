@@ -121,4 +121,111 @@ defmodule Fleet.MCP.IdempotencyTest do
     assert_receive :b_ran, 1_000
     assert_receive {:b, {:ok, :from_b}}, 1_000
   end
+
+  # Independent senders are not ordered by `settle/1`: poll the server's state for what we wait on.
+  defp until(cond?, tries \\ 100) do
+    cond do
+      cond?.() ->
+        :ok
+
+      tries == 0 ->
+        flunk("condition never held")
+
+      true ->
+        Process.sleep(10)
+        until(cond?, tries - 1)
+    end
+  end
+
+  # PR #27 (2026-11-01): a waiter's GenServer.call timed out at wait + 30 s and its caller exited —
+  # the MCP acceptor rendered it `tool_crashed`, while the identical call went on by design.
+  describe "a waiter whose wait runs out" do
+    defp blocking_fun(test, result) do
+      fn ->
+        send(test, {:started, self()})
+
+        receive do
+          :proceed -> :ok
+        end
+
+        send(test, :ran)
+        result
+      end
+    end
+
+    test "gets `:on_busy`'s answer — not an exit, and fun is NOT run for it", %{server: s} do
+      test = self()
+      fun = blocking_fun(test, {:ok, :the_result})
+
+      spawn(fn -> send(test, {:a, Idempotency.run(:k, fun, server: s)}) end)
+      assert_receive {:started, a_fun}, 1_000
+
+      b_opts = [server: s, wait_ms: 50, on_busy: fn -> :busy end]
+      spawn(fn -> send(test, {:b, Idempotency.run(:k, fun, b_opts)}) end)
+
+      assert_receive {:b, :busy}, 1_000
+      refute_received {:started, _}
+
+      # The call in flight is untouched by its waiter's expiry.
+      send(a_fun, :proceed)
+      assert_receive {:a, {:ok, :the_result}}, 1_000
+      assert_receive :ran, 1_000
+      refute_receive :ran, 200
+    end
+
+    test "the default answer says an identical call is in flight", %{server: s} do
+      test = self()
+      spawn(fn -> Idempotency.run(:k, blocking_fun(test, {:ok, :r}), server: s) end)
+      assert_receive {:started, a_fun}, 1_000
+
+      assert {:error, :identical_call_in_flight} =
+               Idempotency.run(:k, fn -> flunk("ran for a waiter") end, server: s, wait_ms: 20)
+
+      send(a_fun, :proceed)
+    end
+
+    test "is taken off the key: a later release promotes nobody, a fresh call runs", %{server: s} do
+      test = self()
+      keep_ok = &match?({:ok, _}, &1)
+      rejected = blocking_fun(test, {:error, :no})
+      spawn(fn -> Idempotency.run(:k, rejected, server: s, succeeded?: keep_ok) end)
+      assert_receive {:started, a_fun}, 1_000
+
+      assert {:error, :identical_call_in_flight} =
+               Idempotency.run(:k, fn -> flunk("an expired waiter was promoted") end,
+                 server: s,
+                 wait_ms: 20
+               )
+
+      # The rejected result releases the key with no waiter left: the entry dies with its flight.
+      send(a_fun, :proceed)
+      assert_receive :ran, 1_000
+      until(fn -> map_size(settle(s).entries) == 0 end)
+
+      assert {:ok, :fresh} = Idempotency.run(:k, fn -> {:ok, :fresh} end, server: s, wait_ms: 20)
+    end
+
+    test "served BEFORE its expiry, it shares the result as ever — and a late expiry is harmless",
+         %{server: s} do
+      test = self()
+      fun = blocking_fun(test, {:ok, :shared})
+
+      spawn(fn -> send(test, {:a, Idempotency.run(:k, fun, server: s)}) end)
+      assert_receive {:started, a_fun}, 1_000
+
+      b_opts = [server: s, wait_ms: 300, on_busy: fn -> :busy end]
+      spawn(fn -> send(test, {:b, Idempotency.run(:k, fun, b_opts)}) end)
+
+      # B must be a waiter before A publishes.
+      until(fn -> match?(%{k: {:running, _, _, [_]}}, settle(s).entries) end)
+      send(a_fun, :proceed)
+      assert_receive {:b, {:ok, :shared}}, 1_000
+      assert_receive {:a, {:ok, :shared}}, 1_000
+
+      # B's expiry fires after it was served: nothing is answered twice, nothing breaks.
+      Process.sleep(350)
+      refute_received {:b, _}
+      assert map_size(settle(s).entries) == 0
+    end
+  end
 end

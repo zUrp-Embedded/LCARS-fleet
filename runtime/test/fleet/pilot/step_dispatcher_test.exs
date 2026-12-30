@@ -6,6 +6,7 @@ defmodule Fleet.Pilot.StepDispatcherTest do
   alias Fleet.Pilot.StepDispatcher
   alias Fleet.Pilot.StubTaskQueue
   alias Fleet.Test.BizCatalogueFixture
+  alias Fleet.Test.CompletionHolder
   alias Fleet.Workflow.Loader
 
   import Fleet.Pilot.DispatcherBench
@@ -21,6 +22,17 @@ defmodule Fleet.Pilot.StepDispatcherTest do
     StubSpawnerPipe,
     WallStubForge
   }
+
+  defmodule AlreadyPulledTaskQueue do
+    @moduledoc false
+    # What TaskQueue.Server answers to an order identical to the one its pod already pulled.
+    def enqueue(pod_id, attrs) do
+      send(self(), {:enqueued, pod_id, attrs})
+      {:ok, %{id: "corr-1", state: :assigned}}
+    end
+
+    def pod_status(_pod_id), do: {:ok, :assigned}
+  end
 
   describe "decide/1 (pure gate)" do
     test "unlocked issue → :engage (role AND spawn/onboard action decided downstream)" do
@@ -42,10 +54,22 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       assert {:skip, :awaits_toolchain} = StepDispatcher.decide(payload)
     end
 
+    test "une CAMPAGNE de l'org lcars-org-campaign → {:skip, :org_campaign} — suivie, jamais travaillée" do
+      payload = eng_issue(%{"labels" => [%{"name" => "lcars-org-campaign"}]})
+      assert {:skip, :org_campaign} = StepDispatcher.decide(payload)
+    end
+
     test "F-C066: stage/merged label → {:skip, :merged} (TERMINAL merged brick, never re-engaged)" do
       # A merged marker prevents duplicate delivery if issue closing failed, independently of in-flight.
       payload = eng_issue(%{"labels" => [%{"name" => "stage/merged"}]})
       assert {:skip, :merged} = StepDispatcher.decide(payload)
+    end
+
+    test "stage/retired on an OPEN ticket → {:skip, :retired} — a retirement that could not close never re-dispatches" do
+      # 2026-09-23: #12, retired by a supersede whose close was refused (412), was dispatched again
+      # once its blocker merged. The stamp comes first now; the dispatcher must honour it alone.
+      payload = eng_issue(%{"labels" => [%{"name" => "stage/retired"}]})
+      assert {:skip, :retired} = StepDispatcher.decide(payload)
     end
   end
 
@@ -59,6 +83,16 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       # Role resolution passes its loaded profile onward; decide/1 itself loads nothing.
       assert_received {:f075_loaded, "engineer"}
       refute_received {:f075_loaded, _}
+    end
+
+    test "spawn: the ticket's title rides the producer's spawn opts (it names the PR at completion)" do
+      payload = eng_issue(%{"title" => "Pied de page « Banc 2004 »"})
+
+      assert {:ok, {:spawned, _, "engineer"}} =
+               StepDispatcher.dispatch_issue(payload, dispatch_opts())
+
+      assert_received {:spawned, "issue-42", opts}
+      assert opts[:issue_title] == "Pied de page « Banc 2004 »"
     end
 
     test "spawn: order lock-label → pod (no more comment-lock), returns {:ok, {:spawned, pod, role}}" do
@@ -83,7 +117,7 @@ defmodule Fleet.Pilot.StepDispatcherTest do
 
       # The eng's voice (outgoing info): the brief asks for a `summary` posted on the PR by the system.
       assert opts[:brief] =~ "summary"
-      assert opts[:brief] =~ "Ta voix"
+      assert opts[:brief] =~ "ta voix"
       # Blocked_dep: the brief tells the eng to mark `blocked: true` rather than guess/wedge.
       assert opts[:brief] =~ "blocked"
 
@@ -205,6 +239,39 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       refute_received {:killed, _}
     end
 
+    # The broker keeps the order its pod already pulled when the re-dispatched one is identical
+    # (TaskQueue.Server): the dispatch counts as done, and the working agent is not woken again.
+    test "an identical order already PULLED by its pod → dispatched, NOT re-woken" do
+      woke = fn pod_id, _respawn, _opts ->
+        send(self(), {:wake_recovery, pod_id})
+        :ok
+      end
+
+      assert {:ok, {:spawned, "lordzurp-lcars-test-engineer", "engineer"}} =
+               StepDispatcher.dispatch_issue(
+                 eng_issue(),
+                 dispatch_opts(task_queue: AlreadyPulledTaskQueue, wake_recovery: woke)
+               )
+
+      assert_received {:enqueued, "lordzurp-lcars-test-engineer", _}
+      refute_received {:wake_recovery, _}
+    end
+
+    test "INVERSE TWIN — an order queued pending IS woken" do
+      woke = fn pod_id, _respawn, _opts ->
+        send(self(), {:wake_recovery, pod_id})
+        :ok
+      end
+
+      assert {:ok, {:spawned, _, _}} =
+               StepDispatcher.dispatch_issue(
+                 eng_issue(),
+                 dispatch_opts(wake_recovery: woke)
+               )
+
+      assert_received {:wake_recovery, "lordzurp-lcars-test-engineer"}
+    end
+
     # A successful injected wake retains the normal success result.
     test "MA-17: wake OK → dispatch stays {:ok,{:spawned}} (honest dispatched tally)" do
       payload = eng_issue()
@@ -251,51 +318,208 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       assert_received {:resolver_base, "main"}
     end
 
-    test "a ticket carrying a LOT clones from the lot, and its PR still lands on the FACE" do
-      # Lot matter is the clone/gate starting point; the PR still targets the project face.
-      sha = String.duplicate("ab", 20)
+    # ⚠ asterion#78, 2026-11-29 : un lot est publie orphelin de `main` ; clone comme base d'un
+    # ticket de code, il donnait un arbre sans le code et une tete qu'aucune porte ne laissait livrer.
+    test "a CODE ticket carrying a LOT clones its FACE, the lot pinned beside it" do
+      lot_sha = String.duplicate("ab", 20)
+      main_sha = String.duplicate("cd", 20)
       me = self()
 
       payload =
         eng_issue(%{
-          "body" => "traite le paquet\n\nLot: lcars/lot-morse-ui-v2 @ #{sha}"
+          "body" => "traite le paquet\n\nLot: lcars/lot-morse-ui-v2 @ #{lot_sha}"
         })
 
       capturing_resolver = fn _repo, r_opts ->
-        send(
-          me,
-          {:bases, Keyword.get(r_opts, :base_branch), Keyword.get(r_opts, :gate_base_branch)}
+        branch = Keyword.get(r_opts, :base_branch)
+        send(me, {:bases, branch})
+
+        sha = if branch == "main", do: main_sha, else: lot_sha
+        {:ok, %{"base_branch" => branch, "base_sha" => sha, "gate_base_sha" => sha}}
+      end
+
+      opts =
+        dispatch_opts(
+          project_resolver: capturing_resolver,
+          delivery_resolver: fn _repo, _o -> {:error, :no_ref} end
         )
 
+      assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(payload, opts)
+
+      # The lot's pin is read on the forge, then the face is the clone and the gate base.
+      assert_received {:bases, "lcars/lot-morse-ui-v2"}
+      assert_received {:bases, "main"}
+
+      assert_received {:spawned, "issue-42", spawn_opts}
+      project = spawn_opts[:project]
+      assert project["base_branch"] == "main"
+      assert project["gate_base_sha"] == main_sha
+      assert project["pr_base_branch"] == "main"
+      assert project["lot_branch"] == "lcars/lot-morse-ui-v2"
+      assert project["lot_sha"] == lot_sha
+    end
+
+    test "a WORKSHOP ticket carrying a LOT still clones the lot, and its PR lands on the face" do
+      sha = String.duplicate("ab", 20)
+      me = self()
+      payload = eng_issue(%{"body" => "Lot: lcars/lot-morse-ui-v2 @ #{sha}"})
+
+      capturing_resolver = fn _repo, r_opts ->
+        send(me, {:bases, Keyword.get(r_opts, :base_branch)})
         {:ok, %{"base_sha" => sha}}
       end
 
-      opts = dispatch_opts(project_resolver: capturing_resolver)
+      workshop_loader = fn _name ->
+        %{
+          "steps" => %{"build" => %{"role" => "engineer", "face" => "workshop", "needs" => []}},
+          "max_rework_rounds" => 2,
+          "ci" => "ignore"
+        }
+      end
+
+      opts =
+        dispatch_opts(
+          project_resolver: capturing_resolver,
+          workflow_map_loader: workshop_loader,
+          delivery_resolver: fn _repo, _o ->
+            flunk("a workshop lot is its base, never resumed")
+          end
+        )
+
       assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(payload, opts)
+      assert_received {:bases, "lcars/lot-morse-ui-v2"}
+      refute_received {:bases, _}
 
-      # Gate checks must exclude supplied matter commits and their author identities.
-      assert_received {:bases, "lcars/lot-morse-ui-v2", nil}
-
-      # An explicit destination prevents merging the producer's work back into its lot branch.
       assert_received {:spawned, "issue-42", spawn_opts}
-      assert spawn_opts[:project]["pr_base_branch"] == "main"
+      assert spawn_opts[:project]["pr_base_branch"] == "workshop"
+      refute Map.has_key?(spawn_opts[:project], "lot_sha")
     end
 
-    test "an ordinary ticket names NO gate base — the lot rail costs the common path nothing" do
+    test "an ordinary ticket starts from its face — the lot rail costs the common path nothing" do
       me = self()
 
       capturing_resolver = fn _repo, r_opts ->
-        send(
-          me,
-          {:bases, Keyword.get(r_opts, :base_branch), Keyword.get(r_opts, :gate_base_branch)}
-        )
+        send(me, {:bases, Keyword.get(r_opts, :base_branch)})
 
         {:ok, nil}
       end
 
       opts = dispatch_opts(project_resolver: capturing_resolver)
       assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(eng_issue(), opts)
-      assert_received {:bases, "main", nil}
+      assert_received {:bases, "main"}
+    end
+
+    # ⚠ beta, teenastro#61, 2026-10-18 : un producteur perdu avec son workspace, le suivant reparti
+    # de `main` ne pouvait plus jamais livrer — sa branche de livraison portait deja les poussees
+    # `ci_trial` du premier, et la poussee n'est jamais forcee.
+    test "a ticket whose DELIVERY BRANCH exists resumes it: the clone starts there, the PR lands on the face" do
+      me = self()
+      head = String.duplicate("ef", 20)
+
+      delivery = fn _repo, r_opts ->
+        send(me, {:probed, Keyword.get(r_opts, :base_branch)})
+
+        {:ok,
+         %{
+           "base_branch" => "lcars/issue-42-engineer",
+           "base_sha" => head,
+           "gate_base_sha" => head
+         }}
+      end
+
+      face = fn _repo, r_opts ->
+        send(me, {:face, Keyword.get(r_opts, :base_branch)})
+        {:ok, nil}
+      end
+
+      opts = dispatch_opts(project_resolver: face, delivery_resolver: delivery)
+      assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(eng_issue(), opts)
+
+      assert_received {:probed, "lcars/issue-42-engineer"}
+      refute_received {:face, _}
+      assert_received {:spawned, "issue-42", spawn_opts}
+      assert spawn_opts[:project]["base_branch"] == "lcars/issue-42-engineer"
+      assert spawn_opts[:project]["gate_base_sha"] == head
+      assert spawn_opts[:project]["pr_base_branch"] == "main"
+    end
+
+    test "no delivery branch on the forge: the face, as before" do
+      me = self()
+      delivery = fn _repo, _o -> {:error, :no_ref} end
+
+      face = fn _repo, r_opts ->
+        send(me, {:face, Keyword.get(r_opts, :base_branch)})
+        {:ok, %{"base_branch" => "main", "base_sha" => String.duplicate("ab", 20)}}
+      end
+
+      opts = dispatch_opts(project_resolver: face, delivery_resolver: delivery)
+      assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(eng_issue(), opts)
+      assert_received {:face, "main"}
+      assert_received {:spawned, "issue-42", spawn_opts}
+      refute Map.has_key?(spawn_opts[:project], "pr_base_branch")
+    end
+
+    test "a delivery branch that cannot be READ skips the ticket — never a silent fall back to the face" do
+      delivery = fn _repo, _o -> {:error, :timeout} end
+
+      face = fn _repo, _o ->
+        flunk("the face must not be read when the delivery branch is unknown")
+      end
+
+      opts = dispatch_opts(project_resolver: face, delivery_resolver: delivery)
+
+      assert {:error,
+              {:project_resolution,
+               {:delivery_branch_unreadable, "lcars/issue-42-engineer", :timeout}}} =
+               StepDispatcher.dispatch_issue(eng_issue(), opts)
+
+      refute_received {:spawned, _, _}
+    end
+
+    test "a pod whose completion is still publishing is BUSY: no spawn under its id, its workspace stays" do
+      CompletionHolder.ensure_registry()
+
+      holder =
+        CompletionHolder.hold(
+          "lordzurp/lcars-test",
+          42,
+          "lordzurp-lcars-test-engineer"
+        )
+
+      assert {:skipped, :role_busy} = StepDispatcher.dispatch_issue(eng_issue(), dispatch_opts())
+      refute_received {:spawned, _, _}
+      CompletionHolder.release(holder)
+
+      assert {:ok, {:spawned, _, "engineer"}} =
+               StepDispatcher.dispatch_issue(eng_issue(), dispatch_opts())
+    end
+
+    test "a CODE lot ticket resumes its delivery branch like any ticket, its lot still beside it" do
+      sha = String.duplicate("ab", 20)
+      head = String.duplicate("ef", 20)
+      payload = eng_issue(%{"body" => "Lot: lcars/lot-paquet-4 @ #{sha}"})
+
+      delivery = fn _repo, _o ->
+        {:ok,
+         %{
+           "base_branch" => "lcars/issue-42-engineer",
+           "base_sha" => head,
+           "gate_base_sha" => head
+         }}
+      end
+
+      opts =
+        dispatch_opts(
+          project_resolver: fn _repo, _o -> {:ok, %{"base_sha" => sha}} end,
+          delivery_resolver: delivery
+        )
+
+      assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(payload, opts)
+      assert_received {:spawned, "issue-42", spawn_opts}
+      assert spawn_opts[:project]["base_branch"] == "lcars/issue-42-engineer"
+      assert spawn_opts[:project]["resumed_branch"] == "lcars/issue-42-engineer"
+      assert spawn_opts[:project]["pr_base_branch"] == "main"
+      assert spawn_opts[:project]["lot_sha"] == sha
     end
 
     test "a lot pointer with an out-of-scheme ref STOPS the dispatch, never falls back to the face" do
@@ -318,6 +542,23 @@ defmodule Fleet.Pilot.StepDispatcherTest do
 
       assert {:error, {:lot_moved, {"lcars/lot-paquet-3", ^pinned, ^moved}}} =
                StepDispatcher.dispatch_issue(payload, opts)
+    end
+
+    # ⚠ SANS `:repo` DANS SES OPTS, UN PRODUCTEUR EST NE SANS DEPOT. `Spawner.pod_info/1` ne rend
+    # que `Keyword.get(data.opts, :repo)`, et c'est CE champ que les outils MCP lisent : sans lui,
+    # `request_toolchain` refuse en `:pod_repo_unbound`. Mesure du 2026-09-19, banc 2005 : le rail
+    # d'outillage n'avait jamais ete parcouru parce qu'il ne POUVAIT pas l'etre. Le depot voyageait
+    # bien jusqu'au dispatcher — il ne montait simplement pas dans le pod.
+    test "le pod nait LIE a son depot : `:repo` est dans ses opts" do
+      payload = eng_issue()
+
+      assert {:ok, {:spawned, "lordzurp-lcars-test-engineer", "engineer"}} =
+               StepDispatcher.dispatch_issue(payload, dispatch_opts())
+
+      assert_received {:spawned, "issue-42", spawn_opts}
+      assert spawn_opts[:repo] == "lordzurp/lcars-test"
+      # Le slug reste derive, il ne remplace pas le depot : deux faits, deux champs.
+      assert spawn_opts[:project_slug] == "lcars-test"
     end
 
     test "resolved project → injected into spawn_opts (:project, F-03 pinned base_sha)" do
@@ -401,7 +642,7 @@ defmodule Fleet.Pilot.StepDispatcherTest do
 
       assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(payload, opts)
       assert_received {:spawned, "issue-42", spawn_opts}
-      refute spawn_opts[:brief] =~ "Livraison (git-native)"
+      refute spawn_opts[:brief] =~ "Le contrat de ta livraison"
     end
 
     test "#8.B: without brief_kind at the step → profile default (engineer=worker → worker brief)" do
@@ -420,8 +661,8 @@ defmodule Fleet.Pilot.StepDispatcherTest do
 
       assert {:ok, {:spawned, _, "engineer"}} = StepDispatcher.dispatch_issue(payload, opts)
       assert_received {:spawned, "issue-42", spawn_opts}
-      # "Livraison (git-native)" pins the FR user-facing brief section heading.
-      assert spawn_opts[:brief] =~ "Livraison (git-native)"
+      # The runtime's producer floor is what makes an order a producer's.
+      assert spawn_opts[:brief] =~ "Le contrat de ta livraison"
     end
 
     test "SECURITY: out-of-vocab brief_kind at the step → raise (never silently falls back to worker)" do
@@ -503,7 +744,7 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       assert brief =~ "Brief to judge"
       assert brief =~ "MON BRIEF A JUGER"
       refute brief =~ "Deliverable to judge (step outputs"
-      refute brief =~ "Livraison (git-native)"
+      refute brief =~ "Le contrat de ta livraison"
     end
 
     test "#5.2 D2 — ROUTELESS issue → onboarded onto the default workflow_map (skip), NO eng spawn" do
@@ -878,7 +1119,18 @@ defmodule Fleet.Pilot.StepDispatcherTest do
           forge_opts: [
             _test_route: {:ok, {"poc", "spec-review"}},
             _test_issue_body: "implémente le décodeur morse"
-          ]
+          ],
+          # The engraved step must be one of the card's: the route guard follows no other.
+          workflow_map_loader: fn _name ->
+            %{
+              "steps" => %{
+                "build" => %{"role" => "engineer", "needs" => []},
+                "spec-review" => %{"role" => "qualifier", "needs" => ["build"]}
+              },
+              "max_rework_rounds" => 2,
+              "ci" => "ignore"
+            }
+          end
         )
 
       assert {:ok, {:spawned, "lordzurp-lcars-test-pr-6-qualifier", "qualifier"}} =
@@ -1152,6 +1404,44 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       refute_received {:merged, _}
     end
 
+    # #247: the note is read in ops, at its archived version, under the dispatch's ops root.
+    test "ticket 46: the juror's order joins the note of the producer its PR branch names" do
+      pr = pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}], "number" => 6})
+
+      ops = Fleet.TestEnv.tmp_path("ops")
+      work_dir = Path.join(ops, "lcars-test")
+      File.mkdir_p!(work_dir)
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
+      on_exit(fn -> File.rm_rf(ops) end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, _entry} =
+          Fleet.Workflow.ProducerWord.archive(
+            "lordzurp/lcars-test",
+            :note,
+            42,
+            "engineer",
+            "35 passed sous Pillow 9.5.0",
+            ops_root: ops
+          )
+      end)
+
+      opts =
+        dispatch_opts(
+          ops_root: ops,
+          forge_opts: [
+            _test_verdicts: %{"qualifier" => :approved},
+            _test_reviewers: ["qualifier", "reviewer"],
+            _test_route: {:ok, {"poc", "review"}},
+            _test_issue_body: "implémente le décodeur morse"
+          ]
+        )
+
+      assert {:ok, {:spawned, _pod, "reviewer"}} = StepDispatcher.dispatch_review(pr, opts)
+      assert_received {:spawned, _, spawn_opts}
+      assert Keyword.fetch!(spawn_opts, :brief) =~ "> 35 passed sous Pillow 9.5.0"
+    end
+
     test "PR on a non-fleet branch -> skip (never misrouted)" do
       pr = pr(%{"head" => %{"ref" => "refs/pull/6/head"}})
       assert {:skipped, :not_fleet_branch} = StepDispatcher.dispatch_review(pr, dispatch_opts())
@@ -1249,23 +1539,7 @@ defmodule Fleet.Pilot.StepDispatcherTest do
       %{base_url: forge, feature_tip: String.trim(ft), main_c1: String.trim(m1)}
     end
 
-    test "resolve (gate_base_branch=main): base_sha=feature_tip (clone) BUT gate_base_sha=main",
-         ctx do
-      assert {:ok, proj} =
-               StepDispatcher.default_project_resolver("owner/proj",
-                 base_branch: "lcars/issue-3-engineer",
-                 gate_base_branch: "main",
-                 forge_opts: [base_url: ctx.base_url]
-               )
-
-      # clone-base = feature tip (the pod starts from ITS work); gate-base = main (rebase target).
-      assert proj["base_sha"] == ctx.feature_tip
-      assert proj["gate_base_sha"] == ctx.main_c1
-      refute proj["base_sha"] == proj["gate_base_sha"]
-    end
-
-    test "forward (without gate_base_branch): gate_base_sha == base_sha (clone-base, unchanged)",
-         ctx do
+    test "the gate base is the clone base: one read of the branch the pod starts from", ctx do
       assert {:ok, proj} =
                StepDispatcher.default_project_resolver("owner/proj",
                  base_branch: "lcars/issue-3-engineer",
@@ -1274,20 +1548,8 @@ defmodule Fleet.Pilot.StepDispatcherTest do
 
       assert proj["base_sha"] == ctx.feature_tip
       assert proj["gate_base_sha"] == proj["base_sha"]
-    end
-
-    test "gate_base_branch EGAL a base_branch : une seule lecture, pas deux (BL-6-40 ampli 3)",
-         ctx do
-      # This stable fixture checks equal pins, not call count: two reads could also return equal SHAs.
-      assert {:ok, proj} =
-               StepDispatcher.default_project_resolver("owner/proj",
-                 base_branch: "main",
-                 gate_base_branch: "main",
-                 forge_opts: [base_url: ctx.base_url]
-               )
-
-      assert proj["base_sha"] == ctx.main_c1
-      assert proj["gate_base_sha"] == proj["base_sha"]
+      # main moved meanwhile: the gate still judges from where the pod starts, not from main.
+      refute proj["gate_base_sha"] == ctx.main_c1
     end
   end
 end

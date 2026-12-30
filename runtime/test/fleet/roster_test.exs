@@ -63,6 +63,63 @@ defmodule Fleet.RosterTest do
     assert tf["system_roles"] != []
   end
 
+  # C3: the converger compares forge LOGINS; a bare role name let `fleet_engineer` in as a human.
+  test "report/1 renders the ACCOUNTS — the logins the converger reserves, never a bare role" do
+    assert {:ok, logins} = Roster.report(Fleet.Catalogue.root())
+
+    assert "fleet_engineer" in logins
+    assert "system_architect" in logins
+    refute "engineer" in logins
+    refute "architect" in logins
+    assert logins == Enum.sort(logins)
+  end
+
+  @tag :tmp_dir
+  test "report/1 of a root that is no catalogue is an error, not the system roles alone",
+       %{tmp_dir: tmp} do
+    absent = Path.join(tmp, "absent")
+
+    assert {:error, line} = Roster.report(absent)
+    assert line =~ "roster unreadable"
+    assert line =~ "catalogue_declares_no_name"
+    assert line =~ absent
+  end
+
+  # An installed catalogue with no business role is legitimate; were it an error, lcars_roles would
+  # fail the whole roster and the human converger would decide nothing at all.
+  @tag :tmp_dir
+  test "report/1 of a catalogue with no business role still renders the system logins",
+       %{tmp_dir: tmp} do
+    root = Path.join(tmp, "empty")
+    File.mkdir_p!(Path.join(root, Fleet.Catalogue.rel(:cap_profiles)))
+    File.write!(Path.join(root, "catalogue.yaml"), "api_version: 1\nname: empty\n")
+
+    assert {:ok, logins} = Roster.report(root)
+    assert "system_architect" in logins
+    assert Enum.all?(logins, &String.starts_with?(&1, "system_"))
+  end
+
+  # A raise in `lcars tool roles` must stay a refusal: a half roster would admit the missing logins.
+  @tag :tmp_dir
+  test "report/1 turns a login the forge cannot hold into an error, never a partial roster",
+       %{tmp_dir: tmp} do
+    root = Path.join(tmp, "long")
+    profiles = Path.join(root, Fleet.Catalogue.rel(:cap_profiles))
+    File.mkdir_p!(profiles)
+    File.write!(Path.join(root, "catalogue.yaml"), "api_version: 1\nname: long\n")
+    role = String.duplicate("r", 40)
+
+    File.write!(
+      Path.join(profiles, "#{role}.yaml"),
+      "kind: CapabilityProfile\nmetadata:\n  name: #{role}\nspec: {}\n"
+    )
+
+    assert {:error, line} = Roster.report(root)
+    assert line =~ "roster unreadable"
+    assert line =~ "long_#{role}"
+    assert Fleet.Catalogue.root() != root, "the global root is restored after a raise"
+  end
+
   test "role_names maps every login back to ITS role; org is the catalogue's declared name; system_account is received, not restated",
        %{tf: tf, roster: roster, login: login} do
     expected = Map.new(roster, fn r -> {login.(r.name), r.name} end)

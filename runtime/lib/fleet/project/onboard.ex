@@ -42,7 +42,9 @@ defmodule Fleet.Project.Onboard do
           optional(:idempotent) => true,
           # Posée par `import_deposit/3` seul : la source personnelle (`<login>/<name>`) d'où la
           # copie a été prise — le dépôt d'origine n'est pas consommé, et le fil rend `from`.
-          optional(:from) => String.t()
+          optional(:from) => String.t(),
+          # Posée par `open/2` avec `fresh: true` : où la conversation de l'architecte est archivée.
+          optional(:fresh) => %{archived_in: Path.t() | nil}
         }
 
   @type close_result :: %{
@@ -117,6 +119,10 @@ defmodule Fleet.Project.Onboard do
   @spec adopt_project(String.t(), keyword()) :: {:ok, result()} | {:error, term()}
   defdelegate adopt_project(name, opts \\ []), to: Adopt
 
+  # The forge URL of a repository, from configuration: never the origin a face carries.
+  @spec repo_url(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  defdelegate repo_url(full_name, opts \\ []), to: Fleet.Project.Onboard.Repo
+
   @spec import_external(String.t(), String.t(), keyword()) :: {:ok, result()} | {:error, term()}
   defdelegate import_external(url, name, opts \\ []), to: Import
 
@@ -132,6 +138,24 @@ defmodule Fleet.Project.Onboard do
 
   @spec eval_reconcile(atom()) :: no_return()
   defdelegate eval_reconcile(mode), to: Fleet.Project.Onboard.Migration
+
+  @spec eval_record_upstream(String.t(), String.t(), boolean()) :: no_return()
+  defdelegate eval_record_upstream(full_name, url, replace), to: Card
+
+  @spec record_upstream(String.t(), String.t(), keyword()) ::
+          {:ok, :unchanged | %{outcome: :recorded, protection: :restored | :restore_failed}}
+          | {:error, term()}
+  defdelegate record_upstream(full_name, url, opts \\ []), to: Card
+
+  @spec eval_record_org(String.t(), String.t(), String.t()) :: no_return()
+  defdelegate eval_record_org(full_name, owns, mode), to: Card
+
+  @spec record_org(String.t(), [String.t()], keyword()) ::
+          {:ok, :unchanged | map()} | {:error, term()}
+  defdelegate record_org(full_name, owns, opts \\ []), to: Card
+
+  @spec retire_org(String.t(), keyword()) :: {:ok, :unchanged | map()} | {:error, term()}
+  defdelegate retire_org(full_name, opts \\ []), to: Card
 
   # Pilot's seam uses this address; re-exporting avoids exposing the Migration submodule.
   @spec reconcile_main_protection(String.t(), keyword()) :: :ok | {:error, term()}
@@ -182,7 +206,10 @@ defmodule Fleet.Project.Onboard do
   # Each entry point resolves its org before calling this; forge I/O belongs after admission.
   @spec admit(String.t(), String.t(), keyword()) :: :ok | {:error, term()}
   def admit(org, name, opts) when is_binary(org) and is_binary(name) do
+    # The system names come BEFORE the charset: `_ops` must be refused as a system name, not as a
+    # charset error, so the refusal says why.
     with :ok <- require_installed(org),
+         :ok <- Fleet.Project.Onboard.Refute.refute_system_name("#{org}/#{name}", name),
          :ok <- validate_name(name) do
       Fleet.Project.Declaration.refute_unloadable_card("#{org}/#{name}", opts)
     end

@@ -60,7 +60,7 @@ defmodule Fleet.SPBuilder.SpImageInvariantsTest do
   end
 
   describe "architect image — the card is the authority, the prompt promises no chain" do
-    test "no hardcoded validation chain (role→…→role): a C0/C1/audit-only card runs a DIFFERENT one" do
+    test "no hardcoded validation chain (role→…→role): a jury-less card runs a DIFFERENT one" do
       # The engine runs the workflow CARD; an SP promising `engineer → judges → gatekeeper` as THE
       # chain misrepresents to the human every delegation whose card differs (the human overestimates
       # the proofs behind a delivery). The prompt must not name a fixed chain — the effective card is
@@ -74,6 +74,109 @@ defmodule Fleet.SPBuilder.SpImageInvariantsTest do
       assert chains == [],
              "architect: composed image hardcodes a validation chain #{inspect(chains)} — " <>
                "the workflow card is the authority, the prompt must not promise a fixed chain"
+    end
+
+    test "an order between EXISTING tickets is an edge, not a replacement — and the image says its limits" do
+      image = composed_image("architect")
+
+      for tool <- ["mcp__fleet__dependency_add", "mcp__fleet__dependency_remove"] do
+        assert image =~ tool, "architect: composed image never names #{tool}"
+      end
+
+      # (a) the edge, not the replacement; (b) an in-flight ticket is not stopped, only its
+      # closure is blocked (`portee`); (c) the Précondition prose is still owed.
+      assert image =~ ~r/tu ne\s+remplaces pas le ticket/u
+      assert image =~ ~r/déjà en vol ne l'arrête pas/u
+      assert image =~ ~r/\*\*clôture\*\*/u
+      assert image =~ "`portee`"
+      assert image =~ "La prose de la Précondition reste exigée"
+
+      # The supersede gesture must not be presented as THE way to change such an order.
+      refute image =~
+               ~r/(?:seul|unique)\w*\s+(?:geste|moyen|façon)[^.]{0,160}(?:ordre|arête|dépendance)/iu
+    end
+  end
+
+  # The pre-delivery walk section of the engineer image: from its `## …critère…` heading to the
+  # next H2 (the role block) — or flunk, which is what the base image does.
+  defp engineer_walk do
+    image = composed_image("engineer")
+    section_re = ~r/^## [^\n]*critère[^\n]*\n(.*?)(?=^## |\z)/msu
+
+    case Regex.run(section_re, image, capture: :all_but_first) do
+      [section] ->
+        section
+
+      nil ->
+        flunk(
+          "engineer: composed image has no pre-delivery section walking the criteria " <>
+            "(a `## …critère…` heading) — the engineer delivers without the reviewer's walk"
+        )
+    end
+  end
+
+  # The producer-side mirror of the reviewer's walk (`method/review-conformance`): before delivering,
+  # the engineer walks every acceptance criterion with its proof. These checks read the section the
+  # walk lives in, not the whole image — the image already says « message de commit » and
+  # « forge-aveugle » elsewhere, which would let the commit-message clause pass without the walk.
+  describe "engineer image — every criterion walked, proof in hand, before delivering" do
+    test "each criterion, one by one, gets a cited proof — no citable proof means not done" do
+      walk = engineer_walk()
+
+      assert walk =~ ~r/chaque critère d'acceptation/u
+      assert walk =~ ~r/un par un/u
+      # The three proof kinds the brief names: file and line, a test, a command with its output.
+      assert walk =~ ~r/fichier:ligne/u
+      assert walk =~ ~r/le test qui le tient/u
+      assert walk =~ ~r/la commande jouée et\s+sa sortie/u
+      assert walk =~ ~r/Un critère sans preuve citable n'est pas fait/u
+    end
+
+    test "an oracle written in a criterion is run as written, on the deliverable" do
+      walk = engineer_walk()
+
+      assert walk =~ ~r/oracle écrit dans un critère se rejoue tel quel/u
+      assert walk =~ ~r/`grep`/u
+      assert walk =~ ~r/liste de fichiers/u
+      assert walk =~ ~r/exécute-la telle qu'elle est\s+écrite, sur ton livrable/u
+    end
+
+    test "a test added for a criterion is seen failing without its code, and that is noted" do
+      walk = engineer_walk()
+
+      assert walk =~ ~r/\*\*échouer\*\* sans le code qui le\s+satisfait/u
+      assert walk =~ ~r/code retiré, garde mutée, ou test joué sur la base/u
+      assert walk =~ ~r/Note ce constat dans la preuve/u
+    end
+
+    test "the criterion → proof table goes in the commit message, because judges read git log" do
+      walk = engineer_walk()
+
+      assert walk =~ ~r/table critère → preuve va dans le message de commit/u
+      # The WHY: the judges' only window is the commit range, not submit_result nor the PR note.
+      assert walk =~ ~r/forge-aveugles/u
+      assert walk =~ "`git log lcars/base..HEAD`"
+      assert walk =~ ~r/`summary`/u
+      assert walk =~ ~r/note de PR/u
+    end
+
+    test "the walk stays proportionate: a doc deliverable, a criterion without oracle" do
+      # An unappliable rule teaches the engineer to skip the whole block — the text names the cases
+      # where a part does not apply instead of demanding the impossible.
+      walk = engineer_walk()
+
+      assert walk =~ ~r/livrable de doc n'a pas de test à faire mordre/u
+      assert walk =~ ~r/critère sans oracle écrit n'a rien à rejouer/u
+    end
+
+    test "the existing delivery rules still hold next to the walk" do
+      # Regression guard (passes on the base by design): the walk must not displace these.
+      image = composed_image("engineer")
+
+      assert image =~ ~r/Jamais `apt`/u
+      assert image =~ "`toolchain_request`"
+      assert image =~ ~r/retire tes essais/u
+      assert image =~ ~r/`ci_trial`\s+sans argument/u
     end
   end
 

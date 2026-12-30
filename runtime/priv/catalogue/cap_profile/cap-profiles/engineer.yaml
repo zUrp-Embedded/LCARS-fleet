@@ -6,17 +6,28 @@ metadata:
   name: engineer
   # vitrine: Il produit le code | Reçoit un brief, implémente, livre. Un pod par ticket : son contexte suit la mission du début à la fin.
   containment: bwrap
-  # LE PREMIER PRODUCTEUR QUI LE DIT, et `architect.yaml` avait ecrit d'avance la regle :
-  # « tous les autres roles restent au defaut vendor-only [...] c'est une DECLARATION, pas une
-  # derivation : le jour ou un producteur en a besoin, il le dit ». Ce jour est arrive, et le
-  # besoin est mecanique : ce role construit (`Bash` generique = mix/npm/cargo/pytest, cf. le
-  # commentaire de scope.allowedTools). Un build qui doit resoudre ses dependances et qui ne
-  # joint aucun registre echoue a la premiere dep externe.
+  # LE BESOIN EST MECANIQUE ICI : ce role construit (`Bash` generique = mix/npm/cargo/pytest, cf. le
+  # commentaire de scope.allowedTools), et un build qui resout ses dependances sans joindre aucun
+  # registre echoue a la premiere dep externe. `egress` ne lui donnait que les hotes de son vendor :
+  # mesure sur le banc beta, il butait sur `pypi.org` et `raw.githubusercontent.com`.
   #
-  # DEUX CLEFS, ET AUCUNE NE SUFFIT : `network` dit QUI a le droit de sortir, `scope.egress_hosts`
-  # dit OU. Le fail-closed est preserve a chaque couche — un role sans cette ligne ne recoit
-  # RIEN de plus que les hotes de son vendor, meme si un fichier d'hotes existe pour lui.
-  network: egress
+  # ⚠ RESEAU OUVERT, PAR DECISION (⚖ user 2026-09-17) — et la mecanique d'egress reste ENTIERE.
+  # Mesure sur le banc beta : quatre roles butaient sur le proxy (`pypi.org`,
+  # `raw.githubusercontent.com`, `github.com`), et une liste d'hotes deplace la friction sur
+  # l'humain au lieu de la supprimer : un role qui cherche, construit ou verifie ne peut pas
+  # declarer d'avance ce qu'il lira.
+  #
+  # CE QUE CA NE RETIRE PAS : le pod garde SON namespace reseau, sans aucune route vers l'exterieur ;
+  # il sort par son proxy CONNECT, ne resout aucun nom lui-meme, et une requete hors tunnel reste
+  # refusee. Le mur, le proxy, les hotes du vendor, les hotes converges : tout est en place.
+  #
+  # CE QUE CA RETIRE, ET IL FAUT LE SAVOIR : le mur d'hotes tenait aussi ce pod a l'ecart du
+  # loopback de la MACHINE (la forge, l'API du BEAM, le deck) et du LAN — le proxy compose depuis le
+  # reseau de l'hote, et `open` accepte n'importe quel hote et n'importe quel port.
+  #
+  # REFERMER EST UNE LIGNE : `network: egress` ici, et `scope.egress_hosts` nomme les hotes. Le
+  # defaut du code reste `vendor-only`, ferme — c'est ce fichier qui ouvre, pas le moteur.
+  network: open
   # Role identity coordinates, read by the session_id builder (single source of the WHAT):
   # role_index = role slot in the hexspeak UUID.
   role_index: 3
@@ -30,14 +41,14 @@ spec:
       - Grep
       - Edit
       - Write
-      # Wake rail (Monitor loaded via ToolSearch) — required in --permission-mode default.
+      # Monitor (loaded via ToolSearch) watches a background process; the wake itself needs no tool.
       - Monitor
       - ToolSearch
       # GENERIC Bash (shell + local git + build: mix/npm/cargo/make/pytest...). A SCOPED Bash
       # (allow-as-restriction) is incompatible with --permission-mode default: any off-pattern
       # command (printf/cat/pwd...) PROMPTS -> hang. Real enforcement = the MOUNT (RO/RW, shaped
-      # zones) + `git_ops_denied` (`push` -> `Bash(git push:*)` hard-denied = forge-blind;
-      # the SYSTEM pushes via the DeliverableGate).
+      # zones) + no forge credential in the pod (forge-blind; the SYSTEM pushes via the
+      # DeliverableGate). `git_ops_denied` below is an instruction, not a barrier.
       - Bash
       - TaskCreate
       - TaskUpdate
@@ -50,6 +61,13 @@ spec:
       # Depuis 6-099 la liste servie au pod est decouverte ET autorisation : sans cette ligne,
       # l'outil existe cote serveur mais aucun pod ne peut l'atteindre.
       - mcp__fleet__toolchain_request
+      # L'essai CI : le producteur fait jouer la CI du projet sur son commit AVANT de livrer, au lieu
+      # d'apprendre le rouge par une reprise apres la PR.
+      - mcp__fleet__ci_trial
+      # Lire la CI de son projet hors de son essai (la PR, `main`, un build rouge) : runs, jobs, fin
+      # des logs, en lecture seule — le projet vient du canal.
+      - mcp__fleet__project_ci_runs
+      - mcp__fleet__project_ci_log
     disallowedTools:
       - web_search
       - web_fetch
@@ -79,9 +97,11 @@ spec:
       - pypi.org
       - files.pythonhosted.org
     # Destructive patterns come from the universal baseline (`baseline/git-denied.yaml`,
-    # intangible) — not duplicated here. `push` added here = the MECHANICAL forge-blind
-    # barrier: `Bash(git push:*)` becomes disallowed (disallow > allow), not merely absent
-    # from the allowlist. The pod CANNOT push.
+    # intangible) — not duplicated here. `push` added here makes `Bash(git push:*)` disallowed
+    # (disallow > allow): an INSTRUCTION to the tool gate, which `git -C . push` or any HTTP
+    # client passes. The pod cannot push because it holds no forge credential, and this role is
+    # `network: open` (it reaches the forge host): the credential is the only barrier
+    # (`Fleet.CapProfile.DisallowedTools`).
     git_ops_denied: [push]
   knowledge:
     skills: []  # modops are listed in modop_set
@@ -110,6 +130,15 @@ spec:
     model: opus        # catalogue -> --model (alias or full name; tunable)
     effort: high       # catalogue -> --effort {low,medium,high,xhigh,max}; tunable
     boot_at_start: false
+    # A PRODUCER WRITES ANY FILE OF ITS WORKSPACE, `.cargo/config.toml` included. Under `default`
+    # the vendor asks a human before writing what it classes "sensitive" (`.cargo/`, measured on
+    # 2.1.332, `Edit` pre-approved or not): nobody answers in a pod, and three pods per ticket
+    # burned to `result_timeout` (asterion, 2026-12-01). The pod's write boundary is the bwrap
+    # mounts, its interdicts `disallowedTools` and `permissions.deny`, which this mode keeps
+    # (measured: `git push --force` refused). The tools offered stay the profile's: `--tools`
+    # cuts the built-ins, `--strict-mcp-config` and the fleet's MCP list the rest. The dialog this
+    # mode opens at start is pre-accepted by the pod's settings (`Pod.Assets`).
+    permission_mode: bypassPermissions
     # null: the engineer executes its brief DIRECTLY (get_work_item -> work ->
     # submit_result over MCP tools), not via a dispatched subagent. NB: with
     # `lifetime_scope: pipe`, reintroducing a subagent_template would VIOLATE G24-11

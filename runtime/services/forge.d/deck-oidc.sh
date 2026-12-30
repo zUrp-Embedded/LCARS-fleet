@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/services/forge.d/deck-oidc.sh
-# AUTHOR: DrDree
-# STARDATE: (posée par /push-github)
-# STATUS: PROTO-V2 — pose le client OAuth2 du deck du conteneur + son fichier de config
-# APPLY-ON: any
-# CHECK-ON: any
-# NEEDS: root
-# AFTER: 21-service-accounts 63-forge-tokens
+# PROTO-V2 — pose le client OAuth2 du deck du conteneur + son fichier de config
+# JOUE PAR : le boot du conteneur (a chaque demarrage) et l'installeur d'un poste, par un
+# appelant mince. Ni terrain ni ordre ne se declarent ici : ces en-tetes ne sont lus que dans
+# `deploy/modules.d`, et les recopier ici promettait une mecanique que personne ne joue.
 
 set -euo pipefail
 
-# Le protocole des modules du PRODUIT (Q3, lot 6, 2026-09-04) : ce geste est joue par le conteneur en prod
-# et par l'installeur a l'install ; l'hote — l'un ou l'autre, ou un temoin — nomme le fichier.
+# L'hote nomme le protocole (LCARS_MODULE_PROTOCOL) : le boot du conteneur, un module de
+# l'installeur, ou un temoin. Le contrat de ce dialecte est dans le fichier source.
 # shellcheck source=../lib/module-protocol.sh
 . "${LCARS_MODULE_PROTOCOL:?LCARS_MODULE_PROTOCOL non pose — lance via un module de l installeur ou le boot du conteneur, pas le geste nu}"
 
 APP_NAME="lcars-deck"
 TOKEN_FILE="$LCARS_SYSTEM_TOKEN_FILE"
-OIDC_GROUP="${LCARS_SYSTEM_GROUP:-${LCARS_SYSTEM_USER:-lcars-system}}"
+OIDC_GROUP="$LCARS_SYSTEM_GROUP"
 
 callback_uris() {
   # DEUX ECRITURES DE LA LOOPBACK, PARCE QU'OAUTH2 COMPARE DES CHAINES. `localhost` et `127.0.0.1`
@@ -27,7 +23,7 @@ callback_uris() {
   # entre par l'autre, APRES son identification (mesure du 2026-08-18).
   local out="http://127.0.0.1:$LCARS_LANDING_PORT/auth/callback http://localhost:$LCARS_LANDING_PORT/auth/callback" o u
 
-  advertise_addr "${LCARS_DECK_BIND:-0.0.0.0}"
+  advertise_addr "$LCARS_DECK_BIND"
   if [[ -z "$LCARS_ADVERTISE_WHY" && -n "$LCARS_ADVERTISE" ]]; then
     u="http://$LCARS_ADVERTISE:$LCARS_LANDING_PORT/auth/callback"
     case " $out " in *" $u "*) ;; *) out="$out $u" ;; esac
@@ -40,7 +36,31 @@ callback_uris() {
     case " $out " in *" $u "*) continue ;; esac
     out="$out $u"
   done
+
+  # LES ENTREES APPRISES RESTENT. Le deck fait enregistrer par le service d'autorite l'adresse
+  # privee par laquelle un navigateur est arrive (`entrance.sock`), et celui-ci les tient dans son
+  # fichier. Sans elles ici, rejouer ce geste — au provisioning, a chaque boot du conteneur — les
+  # verrait comme une derive et reposerait le client sans elles : chaque humain du LAN referait sa
+  # premiere connexion. Les apprises sont celles du FICHIER, jamais « les privees enregistrees » :
+  # une adresse retiree de LCARS_DECK_ORIGINS ne doit pas devenir une apprise qui ne sort plus.
+  # (une boucle de lecture, pas un `for` sur la sortie : un retour IPv6 porte des crochets, qu'un
+  # mot non cite livrerait au globbing)
+  while read -r u; do
+    [[ -n "$u" ]] || continue
+    case " $out " in *" $u "*) continue ;; esac
+    out="$out $u"
+  done < <(learned_uris)
   echo "$out"
+}
+
+# Les retours appris, un par ligne. Le fichier est ecrit par un compte moins privilegie que celui qui
+# joue ce geste : seule la forme d'un retour du deck passe (`http://<hote>/auth/callback`, sans
+# espace — la liste est separee par des espaces), et la borne du service est rejouee.
+learned_uris() {
+  [[ -r "$LCARS_DECK_ENTRANCES_FILE" ]] || return 0
+  jq -r '(.entrances // []) | if type == "array" then .[-32:][] else empty end
+         | select(type == "string" and test("^http://[0-9A-Za-z.:\\[\\]]+/auth/callback$"))' \
+    "$LCARS_DECK_ENTRANCES_FILE" 2>/dev/null || true
 }
 
 browser_unreachable() {   # 0 si l'hôte de $1 ne peut pas être résolu par un navigateur
@@ -122,8 +142,11 @@ registered_uris() {
 
 uris_converged() { # uris_converged <uris-voulues, separees par espace>
   local want got
-  # shellcheck disable=SC2086 # $1 est une LISTE separee par des espaces, a eclater
-  want="$(printf '%s\n' $1 | sort | tr '\n' ' ')"
+  # $1 est une LISTE separee par des espaces. Eclatee par `tr` et non par un mot non cite : un
+  # retour IPv6 appris porte des crochets, que le globbing lirait comme un motif. Et triee en C,
+  # parce qu'en face `jq` trie par point de code : sous une locale qui ignore la ponctuation, deux
+  # listes egales se liraient differentes, et chaque boot reposerait le client.
+  want="$(tr ' ' '\n' <<<"$1" | sed '/^$/d' | LC_ALL=C sort | tr '\n' ' ')"
   got="$(registered_uris) "
   [[ "$want" == "$got" ]]
 }
@@ -185,7 +208,7 @@ apply() {
     verdict_apply
   fi
   if [[ ! -r "$TOKEN_FILE" ]]; then
-    p_drift "$TOKEN_FILE absent — 63-forge-tokens n'a pas encore minté le token système ; client OAuth2 NON posé"
+    p_drift "$TOKEN_FILE absent — le geste des jetons n'a pas encore minté le jeton système ; client OAuth2 NON posé, il se posera à la convergence suivante"
     verdict_apply
   fi
 
@@ -246,7 +269,7 @@ apply() {
         '{client_id:$ci, client_secret:$cs, public_url:$pub, internal_url:$int,
           redirect_uris:($uris|split(" "))}' > "$tmp"
   chmod 0640 "$tmp"
-  chgrp "$OIDC_GROUP" "$tmp" 2>/dev/null || p_warn "groupe $OIDC_GROUP inconnu — $LCARS_DECK_OIDC_FILE restera illisible par le deck (il tourne sous ce compte ; « provision apply --only 21-service-accounts » le pose)"
+  chgrp "$OIDC_GROUP" "$tmp" 2>/dev/null || p_warn "groupe $OIDC_GROUP inconnu — $LCARS_DECK_OIDC_FILE restera illisible par le deck (il tourne sous ce compte : sur un poste, « deploy/workstation up » le pose ; dans un conteneur, c'est l'image qui le porte)"
   mv -f "$tmp" "$LCARS_DECK_OIDC_FILE"
   LCARS_CHANGED=$((LCARS_CHANGED + 1))
   p_chg "client OAuth2 « $APP_NAME » posé → $LCARS_DECK_OIDC_FILE (retours : $uris)"
@@ -257,7 +280,7 @@ apply() {
   verdict_apply
 }
 
-case "${1:?usage: 66-deck-oidc.sh <check|apply>}" in
+case "${1:?usage: deck-oidc.sh <check|apply>}" in
   check) check ;;
   apply) apply ;;
   *) p_die "mode inconnu: $1 (check|apply)" ;;

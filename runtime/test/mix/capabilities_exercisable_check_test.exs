@@ -15,17 +15,20 @@ defmodule Mix.Tasks.Lcars.Contracts.CapabilitiesExercisableCheckTest do
   @deleg_rel "lib/fleet/mcp/pod_tools/delegation.ex"
   @roles_rel "priv/catalogue/cap_profile/cap-profiles"
 
-  # One literal capability per gate; reducing the count exercises the population floor.
+  # One literal capability per gate; reducing the count exercises the population floor. Even
+  # gates pass the bound project's repository as a third argument, as the real gate does.
   defp delegation(gates) do
     defs =
       Enum.map_join(1..gates, "\n", fn i ->
+        repo = if rem(i, 2) == 0, do: ", state.repo", else: ""
+
         """
           def head_#{i}(state) do
             with {:ok, role} <- require_head_#{i}(state), do: {:ok, role}
           end
 
           defp require_head_#{i}(state) do
-            if role_has_capability?(state, :cap_#{i}), do: {:ok, state}, else: {:error, :no}
+            if role_has_capability?(state, :cap_#{i}#{repo}), do: {:ok, state}, else: {:error, :no}
           end
         """
       end)

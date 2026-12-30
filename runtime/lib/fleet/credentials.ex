@@ -13,7 +13,9 @@ defmodule Fleet.Credentials do
       Fleet.Event,
       Fleet.SchemaCache,
       Fleet.CapProfile,
+      # A role's catalogue is its project's forge org (`Fleet.Catalogue.of_repo/1`).
+      Fleet.Catalogue,
       Fleet.EventRouter
     ],
-    exports: [Shell, ForgeIdentity, Human, ForgeAuth, RoleIdentity, Gate]
+    exports: [Shell, ForgeIdentity, Human, ForgeAuth, RoleIdentity, Gate, UntrustedRepo]
 end

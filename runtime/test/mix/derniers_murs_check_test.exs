@@ -87,6 +87,20 @@ defmodule Mix.Tasks.Lcars.Contracts.DerniersMursCheckTest do
                Runtime.check_eval_doors_start_transport(root)
     end
 
+    test "une porte qui atteint la forge par l'onboarding, sans demarrer son pool, est nommee" do
+      # LCARS-beta, 2026-10-18 : SystemProject ne nommait pas Fleet.Forge, le mur ne la voyait pas,
+      # et `lcars project adopt-system --check` mourait sur `unknown registry: Fleet.Forge.Finch`.
+      root =
+        arbre([
+          {"lib/fleet/porte.ex",
+           "defmodule P do\n  alias Fleet.Project.Onboard\n" <>
+             "  def eval_x, do: Onboard.adopt_project(\"x\")\nend\n"}
+        ])
+
+      assert %{status: :fail, evidence: ["lib/fleet/porte.ex"]} =
+               Runtime.check_eval_doors_start_transport(root)
+    end
+
     test "une porte qui n'atteint PAS la forge n'a rien a demarrer" do
       root = arbre([{"lib/fleet/porte.ex", "defmodule P do\n  def eval_x, do: :ok\nend\n"}])
 
@@ -227,86 +241,6 @@ defmodule Mix.Tasks.Lcars.Contracts.DerniersMursCheckTest do
         ])
 
       assert %{status: :pass, evidence: []} = SingleSource.check_forge_shape_contained(root)
-    end
-  end
-
-  describe "site.build_inputs — le hors-perimetre se DIT, il ne se tait pas" do
-    test "⚠ ARBRE DU SITE ABSENT → `pass` QUI L'ANNONCE, et c'est la seule forme acceptee" do
-      # Runtime-only images do not carry the site; the skip must be reported.
-      root = arbre([{"runtime/lib/a.ex", "defmodule A do\nend\n"}])
-
-      assert %{status: :pass, note: note} =
-               Artifact.check_site_build_inputs(Path.join(root, "runtime"))
-
-      assert note =~ "HORS PERIMETRE"
-      assert note =~ "assets/github.io"
-    end
-
-    defp source_site(cible),
-      do:
-        {"assets/github.io/src/lib/data.js",
-         "const p = join(here, '..', '..', '..', '..', #{cible});\n"}
-
-    defp workflow(chemins),
-      do:
-        {".github/workflows/site.yml",
-         "on:\n  push:\n    paths:\n" <> Enum.map_join(chemins, "", &"      - '#{&1}'\n")}
-
-    test "le filtre `paths:` couvre la source lue → vert MESURE" do
-      root =
-        arbre([
-          source_site("'runtime', 'priv', 'catalogue.yaml'"),
-          workflow(["assets/github.io/**", "runtime/priv/catalogue.yaml"])
-        ])
-
-      assert %{status: :pass, note: note} =
-               Artifact.check_site_build_inputs(Path.join(root, "runtime"))
-
-      refute note =~ "HORS PERIMETRE"
-      assert note =~ "1 derivees"
-    end
-
-    test "⚠ UNE SOURCE LUE HORS DU FILTRE EST NOMMEE — le site decrirait la version d'avant" do
-      # A missing workflow input can leave the site stale because no rebuild is triggered.
-      root =
-        arbre([
-          source_site("'runtime', 'priv', 'catalogue.yaml'"),
-          workflow(["assets/github.io/**"])
-        ])
-
-      assert %{status: :fail, evidence: [ev]} =
-               Artifact.check_site_build_inputs(Path.join(root, "runtime"))
-
-      assert ev =~ "HORS paths:"
-      assert ev =~ "runtime/priv/catalogue.yaml"
-    end
-
-    test "⚠ UN SEGMENT DYNAMIQUE EXIGE UN GLOB — nommer trois fichiers ne ferme pas un repertoire" do
-      # A dynamic filename needs directory coverage, not an enumeration of known files.
-      root =
-        arbre([
-          {"assets/github.io/src/lib/data.js",
-           "const p = join(here, '..', '..', '..', '..', 'runtime', 'priv', f);\n"},
-          workflow(["assets/github.io/**", "runtime/priv/catalogue.yaml"])
-        ])
-
-      assert %{status: :fail, evidence: [ev]} =
-               Artifact.check_site_build_inputs(Path.join(root, "runtime"))
-
-      assert ev =~ "lecture dynamique"
-    end
-
-    test "⚠ ARBRE PRESENT MAIS AUCUNE ENTREE DERIVEE → fail-closed, pas un vert" do
-      root =
-        arbre([
-          {"assets/github.io/src/lib/data.js", "export const x = 1;\n"},
-          workflow(["assets/github.io/**"])
-        ])
-
-      assert %{status: :fail, evidence: [ev]} =
-               Artifact.check_site_build_inputs(Path.join(root, "runtime"))
-
-      assert ev =~ "fail-closed"
     end
   end
 

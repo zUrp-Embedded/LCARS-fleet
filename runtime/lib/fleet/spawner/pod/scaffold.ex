@@ -7,6 +7,7 @@ defmodule Fleet.Spawner.Pod.Scaffold do
 
   require Logger
 
+  alias Fleet.Spawner.Pod.Fs
   alias Fleet.Spawner.Pod.LaunchSpec
   alias Fleet.Spawner.Pod.SessionFiles
 
@@ -130,7 +131,14 @@ defmodule Fleet.Spawner.Pod.Scaffold do
   # Exclude only the generated, untracked document so git add -A cannot ship pod identity.
   # .git/info/exclude stays local and does not affect tracked repository documents.
   defp copy_composed_claude_md(state, workspace) do
-    case File.cp(Path.join(state.pod_dir, "CLAUDE.md"), Path.join(workspace, "CLAUDE.md")) do
+    # Neither end through a link: the copy never reads a host file, nor writes outside the
+    # workspace.
+    result =
+      with {:ok, md} <- Fleet.NoFollow.read(state.pod_dir, "CLAUDE.md") do
+        Fleet.NoFollow.write(workspace, "CLAUDE.md", md)
+      end
+
+    case result do
       :ok ->
         exclude_composed_claude_md(workspace)
 
@@ -142,22 +150,25 @@ defmodule Fleet.Spawner.Pod.Scaffold do
     end
   end
 
+  # The composed document, and a temporary the engine's write could leave there in a crash
+  # (`Fleet.NoFollow`): neither is the pod's to commit.
+  @excluded ["/CLAUDE.md", "/.lcars-new-*"]
+
   defp exclude_composed_claude_md(workspace) do
-    exclude = Path.join(workspace, ".git/info/exclude")
-    line = "/CLAUDE.md"
+    exclude = ".git/info/exclude"
 
     with {:ok, content} <-
-           (case File.read(exclude) do
+           (case Fleet.NoFollow.read(workspace, exclude) do
               {:ok, c} -> {:ok, c}
               {:error, :enoent} -> {:ok, ""}
               err -> err
             end),
-         false <- String.contains?(content, line),
-         :ok <- File.mkdir_p(Path.dirname(exclude)),
-         :ok <- File.write(exclude, line <> "\n", [:append]) do
+         [_ | _] = missing <- Enum.reject(@excluded, &String.contains?(content, &1)),
+         :ok <-
+           Fleet.NoFollow.write(workspace, exclude, content <> Enum.join(missing, "\n") <> "\n") do
       :ok
     else
-      true ->
+      [] ->
         :ok
 
       {:error, reason} ->
@@ -180,9 +191,10 @@ defmodule Fleet.Spawner.Pod.Scaffold do
       {:ok, original} ->
         repo_source = Path.join(state.pod_dir, "CLAUDE.md.repo-source")
 
-        with :ok <- File.write(repo_source, original),
+        # Content from the repository, which pods write: never through a link left in the pod_dir.
+        with :ok <- Fs.safe_write(state.pod_dir, repo_source, original),
              {:ok, md} <- Fleet.SPBuilder.compose_claude_md(state.cap_profile, repo_source),
-             :ok <- File.write(Path.join(state.pod_dir, "CLAUDE.md"), md) do
+             :ok <- Fs.safe_write(state.pod_dir, Path.join(state.pod_dir, "CLAUDE.md"), md) do
           :tracked
         else
           {:error, reason} ->

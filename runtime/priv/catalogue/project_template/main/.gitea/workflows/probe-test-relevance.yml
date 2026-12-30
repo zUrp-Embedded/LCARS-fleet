@@ -23,16 +23,14 @@ name: probe-test-relevance
 # crée aucun statut, quel que soit son nom. Tant que personne n'a dispatché délibérément un workflow
 # nommé `CI / probe` pour regarder, traite le nom comme LA SEULE protection.
 #
-# ═══ TU RÉÉCRIS `ci.yml` ? ALORS RÉÉCRIS CELUI-CI DANS LE MÊME GESTE ═══
+# ═══ MÊME IMAGE, MÊME INTERPRÈTE QUE `ci.yml` — TU CHANGES L'UN, TU CHANGES L'AUTRE ═══
 #
-# Ce fichier REJOUE la commande de ta suite. Il doit donc tourner dans un environnement qui sait la
-# jouer. Le label `shell` est mappé sur `alpine:3.20` dans le déploiement de référence : un `sh`
-# POSIX, `git` ajouté ci-dessous, et RIEN D'AUTRE — pas de python, pas de node, pas de mix.
-#
-# Le jour où ton projet pose sa vraie suite, il donne à `ci.yml` une image qui la fait tourner
-# (`container: <image>` sur le job). **Donne la même à celui-ci.** Deux environnements différents
-# font deux verts qui ne se prédisent pas, et cette sonde deviendrait un générateur d'« inapplicable »
-# que personne ne relierait à l'image.
+# Ce fichier REJOUE la commande de ta suite. Il tourne donc dans l'image de `ci.yml`
+# (`container:`), et il joue `## Test` comme un `run:` de la CI : bash, `-eo pipefail`. Deux
+# environnements différents font deux verts qui ne se prédisent pas : sur un `alpine` nu (le label
+# `shell` du déploiement de référence, sans bash), toute suite écrite en bash est rouge au témoin, et
+# la sonde rend `inapplicable` sur une livraison saine. Si ton projet change l'image de `ci.yml`,
+# **donne la même à celui-ci**.
 #
 # ═══ POURQUOI DEUX EXÉCUTIONS ET PAS UNE ═══
 #
@@ -46,12 +44,128 @@ name: probe-test-relevance
 #
 # Ça double le temps (≈ 3 s par exécution, mesuré) et c'est la différence entre une mesure et un
 # tirage au sort.
+#
+# ═══ LA BASE EST LE POINT DE DIVERGENCE DE LA PR, PAS LA POINTE DE `main` ═══
+#
+# `base_sha` est la merge-base de la tête et de sa branche de base : le rail la lit dans la PR
+# (`merge_base` de la forge), jamais un juge. Mesurée contre la pointe de `main`, qu'une autre PR a
+# fait avancer pendant la revue, la mesure jouait le code PLUS RÉCENT de `main` sous le harnais
+# plus ancien de la tête : un rouge étranger à la livraison, lu `relevant` (lcars-fleet #45, run
+# 3978). Sans merge-base, le rail ne lance pas la sonde (`merge-base-unknown`). Le `--depth=1`
+# suffit : ce script ne calcule rien sur l'histoire, il récupère les deux SHA qu'on lui donne.
+#
+# ═══ « PRÉREQUIS INDISPONIBLE » : LE CONTRAT QU'UNE SUITE PEUT SIGNER ═══
+#
+# Une suite qui n'a pas pu DÉMARRER — registre de paquets ou miroir injoignable pendant qu'elle
+# installe ses dépendances — n'a rien dit du code. Lue comme un rouge ordinaire, elle ment deux fois :
+# au témoin, `head-suite-red` accuse le projet d'une suite cassée ; à la mesure, `relevant` fabrique
+# une preuve de pertinence avec une panne réseau (mesuré le 2026-11-02 : hex.pm hors délai sous le
+# HOME vierge du témoin, `witness_exit=1` en 18 s, sur une tête verte en CI).
+#
+# LE CONTRAT : une suite qui n'a pas pu obtenir un prérequis externe SORT EN 75 — EX_TEMPFAIL de
+# sysexits.h, « échec temporaire ». La sonde rend alors, au témoin comme à la mesure :
+#
+#   verdict=inapplicable reason=prerequisite-unavailable pass=witness|measure|toolchain
+#
+# jamais `head-suite-red`, `relevant` ni `blind`, et la mesure n'est pas lancée après un témoin qui
+# l'a signalé. Juste avant de sortir, la suite imprime la fin du journal du prérequis : le fait de la
+# sonde vient immédiatement après, et c'est ce que lit qui ouvre le run. `pass=toolchain` : c'est
+# une recette d'une chaîne d'outils qui a signé le contrat, avant le témoin (plus bas, LES CHAÎNES).
+#
+#   · Pourquoi 75 : un exécutant de test ne le rend pas (mix test 2, bats et pytest 1 à 5, une
+#     commande refusée 1 ou 2, un signal 128+n). Le code ne se confond pas avec un rouge.
+#   · OPT-IN : une suite qui ne connaît pas ce contrat ne sort jamais en 75, et la sonde la lit
+#     exactement comme avant. Une suite qui rendrait 75 pour autre chose perd sa mesure
+#     (`inapplicable`) : elle n'en gagne jamais une fausse.
+#   · Le code traverse la commande `## Test` telle quelle : jouée en `-eo pipefail`, elle sort avec
+#     le code de la commande qui a échoué.
+#
+# ═══ LES CHAÎNES D'OUTILS DU PROJET : CELLES DE SON `ci.yml`, POSÉES AVANT LE TÉMOIN ═══
+#
+# Un projet qui adopte une chaîne d'outils (Rust, Elixir, Python… : `scripts/ci/README.md`) colle
+# ses steps dans la partie `projet : chaînes` de son `ci.yml`. Chacun joue une recette,
+# `scripts/ci/recettes/<chaîne>.sh`, qui publie ses outils pour les steps suivants par
+# `$GITHUB_PATH` et `$GITHUB_ENV`, et la commande de « Suite » sort en 75 quand l'un d'eux manque.
+# Sans ces steps, la sonde rendait `prerequisite-unavailable` à chaque PR d'un tel projet (ci-banc,
+# PR #38, runs 6568, 6577, 6584, 6587). Elle les joue donc, avant le témoin :
+#
+#   · UNE SEULE VÉRITÉ, LE `ci.yml` DE LA TÊTE. La sonde lit, entre les marques `projet : chaînes` de
+#     `.gitea/workflows/ci.yml`, chaque `run: bash scripts/ci/recettes/<recette>.sh <arguments>`, et
+#     les joue dans leur ordre, depuis la racine de la tête : aucune liste à tenir à côté, rien qui
+#     puisse diverger. Ce qu'elle ne rejouerait pas à l'identique — un `run:` d'une autre forme (sur
+#     plusieurs lignes, un argument hors de `[A-Za-z0-9._/-]`), un `uses:`, un `env:` de step, une
+#     clé autre que `name`, `if`, `shell`, `id` et `timeout-minutes`, une marque sans sa paire — rend
+#     `verdict=inapplicable reason=toolchain-unreadable line=<n>` : jouer une partie des steps, ce
+#     serait mesurer sous une autre CI. Les `if:` ne sont pas lus : ils portent sur des sorties de
+#     steps que la sonde n'a pas, et la sonde joue toujours la suite. Pas de `ci.yml`, ou une partie
+#     `chaînes` vide : rien n'est joué, et les faits sont ceux d'avant.
+#   · LES OUTILS DE LA TÊTE SERVENT AUX DEUX PASSES. Posés une fois, sur la tête ; la mesure joue
+#     l'arbre de base sous le harnais ET les outils de la tête.
+#   · CE QUE LA SUITE EN REÇOIT, ET RIEN D'AUTRE. Les lignes que les recettes écrivent dans
+#     `$GITHUB_PATH` passent devant le `PATH` de la suite, la dernière écrite en tête, comme le runner
+#     les pose ; les lignes `NOM=valeur` de `$GITHUB_ENV` passent à son `env -i`, AVANT la liste
+#     blanche, qui l'emporte sur un même nom. Une autre forme (`NOM<<FIN`, un nom illisible) rend
+#     `toolchain-unreadable`. Chaque recette voit ce que les précédentes ont publié, comme un step.
+#   · LE HOME DES RECETTES EST LE HOME VIERGE DE LA SUITE. Ce qu'une recette pose dans `$HOME` pour
+#     les steps suivants — le lien `~/.cargo/config.toml` de Rust, qui seul fait lire à cargo les
+#     crates de l'entrée — est donc celui que la suite lit, aux deux passes, et le vrai `HOME` du job
+#     ne s'ouvre ni à elle ni aux recettes. Le prix : un volume du runner sous le vrai `HOME`
+#     (`~/.cache/pip`, `~/.npm`) n'est pas lu quand c'est la sonde qui prépare une entrée la première
+#     (une version jamais vue par la CI) ; elle télécharge alors ce qu'il aurait servi. Les entrées,
+#     elles, sont celles de la CI : sous `$LCARS_CI_CACHE_DIR/$GITHUB_REPOSITORY/`, une entrée déjà
+#     publiée est relue, rien n'est retéléchargé.
+#   · LE JETON EST DÉJÀ PARTI. Les recettes sont du code de la tête : elles tournent après le retrait
+#     du jeton (remote retiré, `FORGE_TOKEN` effacé), dans l'environnement du job sinon, comme dans
+#     `ci.yml`. C'est la suite que l'`env -i` isole. Chacune tourne dans un sous-shell qui se remplace
+#     par `bash` : la clé du sceau, jamais exportée, ne lui parvient ni par l'environnement ni en
+#     argument (et ce que « CE QUE ÇA NE FERME PAS » dit de la suite vaut pour elle).
+#   · UN ÉCHEC EST UN FAIT. La sortie d'une recette est relue comme celle de la suite (préfixée,
+#     marqueur défait). Une recette qui sort en 75 rend `prerequisite-unavailable pass=toolchain` ;
+#     tout autre échec `verdict=inapplicable reason=toolchain-failed chain=<recette>:<commande>` ;
+#     les deux après `toolchain_exit=<code> chain=…`. La suite n'est pas jouée.
+#   · LA BORNE. Les 15 min du job couvrent des chaînes à chaud et deux passes. Une préparation à
+#     froid peut la dépasser : le job est tué, le rail lit `probe-run-died`, jamais un fait.
+#
+# ═══ LES FAITS SONT SCELLÉS : CE QUE LA SUITE IMPRIME N'EN DEVIENT JAMAIS UN ═══
+#
+# La suite tourne dans ce job : ce qu'elle imprime est dans le même journal que les faits, et c'est
+# du code de la livraison mesurée. Le rail lisait toute ligne qui CONTENAIT `LCARS-PROBE`, la plus
+# tardive gagnant : des tests qui exécutent ce script sur des dépôts d'essai ont ainsi réécrit
+# `base`, `head` et `reason` d'une mesure juste (lcars-fleet #50, run 4026), et une suite pouvait
+# écrire un `verdict` sur un chemin où le script meurt avant le sien. La mesure ne vaut que si le
+# mesuré ne peut pas l'écrire.
+#
+#   · LE SCEAU. Avant que le moindre code de la tête tourne, le script tire une clé (32 octets de
+#     /dev/urandom), et sa première ligne de faits porte `seal=`, l'empreinte sha256 de la clé. La
+#     clé vit dans une variable NON exportée du shell de la sonde : ni dans l'environnement de la
+#     suite (`env -i`), ni dans l'argument d'un processus, ni sur disque. À sa sortie, et là
+#     seulement — après la dernière passe de la suite —, le script réécrit TOUS ses faits sur une
+#     ligne `LCARS-PROBE-SEAL <clé> …`. Le rail ne lit que la PREMIÈRE ligne dont la clé a cette
+#     empreinte : la suite ne connaît pas la clé avant qu'elle soit écrite, et ne peut rien écrire
+#     avant une ligne déjà écrite. Sans elle (job tué par son plafond), le rail rend
+#     `probe-run-died`, jamais un fait que la suite aurait imprimé.
+#   · LA SORTIE DE LA SUITE EST RELUE, PAS DIFFUSÉE. Chaque passe écrit dans un fichier, recopié au
+#     journal après elle : chaque ligne préfixée de `| `, le marqueur défait (`LCARS_PROBE`). Aucune
+#     ligne de la suite ne ressemble à un fait, et aucune ne commence par une commande du runner
+#     (`::add-mask::` masquerait la ligne scellée). Le prix : la sortie d'une passe ne se lit qu'à
+#     sa fin.
+#   · LE SCRIPT EST LU EN ENTIER AVANT DE TOURNER : il tient dans un bloc `{ … }`, que le shell
+#     analyse d'un coup. Sinon `sh` lit son fichier au fil de l'exécution, et une suite qui le
+#     réécrirait ferait tourner son texte dans le shell qui tient la clé.
+#
+# CE QUE ÇA NE FERME PAS. Le CODE DE SORTIE de la suite reste la mesure : c'est lui qu'on mesure.
+# Une suite qui tourne sous le même compte que ce script peut écrire directement dans la sortie du
+# script (`/proc/<pid>/fd`) et y masquer la ligne scellée — le rail lit alors `probe-run-died`, une
+# mesure perdue, jamais inventée. Et dans un conteneur où elle peut lire la mémoire d'un processus
+# qui n'est pas son descendant (CAP_SYS_PTRACE, ou `kernel.yama.ptrace_scope` à 0), elle y lirait la
+# clé. Une copie d'avant le sceau reste lue comme avant, avec la faiblesse d'avant : remets-la à jour
+# depuis ce modèle.
 
 on:
   workflow_dispatch:
     inputs:
       base_sha:
-        description: "SHA de l'état de BASE — le code y retourne, la suite n'y retourne pas"
+        description: "SHA du point de divergence de la PR (sa merge-base, donnée par le rail) — le code y retourne, la suite n'y retourne pas"
         required: true
       head_sha:
         description: "SHA de la tête livrée — d'où vient le harnais, et où tourne le témoin"
@@ -67,31 +181,54 @@ on:
 jobs:
   relevance:
     runs-on: shell
+    container: catthehacker/ubuntu:act-latest
     # ⚠ LE PLAFOND PROTÈGE TON PROJET, PAS LA FLOTTE. La sonde joue TA suite, deux fois. Une suite
     # qui ne termine jamais — boucle, attente réseau, prompt — ferait tourner ce job indéfiniment
-    # sur TON runner : le rail, lui, abandonne son attente au bout de deux minutes et n'a aucun
+    # sur TON runner : le rail, lui, abandonne son attente au bout de vingt minutes et n'a aucun
     # moyen d'arrêter ce qui tourne ici.
     #
     # 15 min couvre deux exécutions d'une suite ordinaire avec une marge large. Si ta suite en
     # demande plus, monte ce chiffre dans le même geste que l'image du job.
     timeout-minutes: 15
-    # `alpine` n'a pas bash. Tout ce qui suit est POSIX.
+    # Le script de la sonde est POSIX ; la commande de test, elle, est jouée en bash (`run_suite`).
     defaults:
       run:
         shell: sh
     steps:
-      # Pas d'`actions/checkout` : l'action est du node, que l'image du job ne porte pas. On pose
-      # `git` et on clone à la main — sortie n°1 de la note de `ci.yml`, celle qui coûte une ligne.
-      - name: Outils
-        run: apk add --no-cache git >/dev/null 2>&1 || true
-
+      # Pas d'`actions/checkout` : la sonde récupère DEUX états précis (base et tête) et retire le
+      # jeton avant de jouer la suite — un clone à la main, avec le `git` de l'image.
       - name: Sonder
         env:
           FORGE_TOKEN: ${{ github.token }}
+          PROBE_HARNESS: ${{ inputs.harness }}
+          PROBE_BASE: ${{ inputs.base_sha }}
+          PROBE_HEAD: ${{ inputs.head_sha }}
+          PROBE_TEST_CMD: ${{ inputs.test_cmd }}
         run: |
+          # ⚠ LES INPUTS ARRIVENT PAR L'ENVIRONNEMENT (PROBE_*), JAMAIS DANS LE TEXTE DE CE SCRIPT.
+          # ⚠ ET CE SCRIPT NE PORTE AUCUNE EXPRESSION D'ACTIONS, PAS MÊME EN COMMENTAIRE : le moteur
+          # les interpole dans tout le texte du `run:`, commentaires compris, et une expression
+          # qu'il ne sait pas lire tue le step avant sa première ligne (2026-10-02 : la sonde est
+          # morte ainsi sur chaque projet, sans un fait, du 2026-09-23 au 2026-10-02).
+          # Collés ici par une expression, ils étaient insérés AVANT que le shell lise le script : le
+          # texte d'un `CLAUDE.md` livré devenait du code (injection), et une apostrophe dans sa prose
+          # cassait la sonde à chaque run (`Syntax error: end of file unexpected`, 2026-09-23). Une
+          # variable d'environnement n'est jamais réinterprétée.
+          #
           # PAS de `set -e` ici, et c'est délibéré : ce script FAIT ÉCHOUER des commandes exprès —
           # l'échec de la suite EST la mesure. Un `set -e` avorterait au moment précis où le fait
           # apparaît, et la sonde rendrait une panne à la place de son résultat.
+          #
+          # ⚠ ET IL FAUT LE RETIRER, CAR LE RUNNER LE POSE : `shell: sh` s'exécute en `sh -e {0}`.
+          # Sans le `set +e` ci-dessous, la mesure qui trouve la suite ROUGE — le cas `relevant`, ce
+          # pour quoi la sonde existe — et le témoin rouge (`head-suite-red`) tuaient le script avant
+          # la ligne du verdict : rouge muet, aucun fait (basilisk, runs 524-530, 2026-10-03).
+          #
+          # ⚠ TOUT LE SCRIPT TIENT DANS CE BLOC `{ … }`, ANALYSÉ D'UN COUP AVANT DE TOURNER (en-tête,
+          # « LES FAITS SONT SCELLÉS ») : la suite ne peut pas réécrire ce qui reste à lire. Il finit
+          # par un `exit` : rien de ce qui suivrait dans le fichier ne tourne.
+          {
+          set +e
           #
           # ⚠ `set -f` : GLOB DÉSACTIVÉE POUR TOUT LE SCRIPT. `$harness` est délibérément NON quoté
           # là où il est développé — c'est ainsi qu'on obtient plusieurs chemins — mais sans `-f`,
@@ -100,12 +237,34 @@ jobs:
           # ce qu'il a déclaré. `-f` garde la découpe par espaces et supprime la devinette.
           set -f
 
-          fact() { echo "LCARS-PROBE $*"; }
-          harness="${{ inputs.harness }}"
-          base="${{ inputs.base_sha }}"
-          head="${{ inputs.head_sha }}"
+          harness="$PROBE_HARNESS"
+          base="$PROBE_BASE"
+          head="$PROBE_HEAD"
 
-          fact "probe=test-relevance base=${base} head=${head}"
+          # ── LE SCEAU DES FAITS (en-tête) : la clé est tirée avant que le code de la tête tourne ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          # `key` n'est jamais exportée, jamais passée en argument, et ne s'écrit qu'à la sortie.
+          # Aucune ligne de ce script ne porte le marqueur suivi d'un `clé=valeur` : un runner qui
+          # afficherait le script ne fabriquerait pas une première ligne de faits.
+          key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+          seal=$(printf '%s' "$key" | sha256sum | cut -d ' ' -f 1)
+          sealed=""
+          fact() { sealed="$sealed $*"; echo "LCARS-PROBE $*"; }
+          if [ "${#key}" -ne 64 ] || [ "${#seal}" -ne 64 ]; then
+            fact "probe=test-relevance base=${base} head=${head}"
+            fact "verdict=inapplicable reason=seal-unavailable"
+            echo "Pas de clé pour sceller les faits (od, sha256sum, /dev/urandom) : la suite n'est"
+            echo "pas jouée, car rien de ce qu'elle imprimerait ne se distinguerait d'un fait."
+            exit 0
+          fi
+          trap 'printf "%s\n" "LCARS-PROBE-SEAL ${key}${sealed}"' EXIT
+          fact "probe=test-relevance base=${base} head=${head} seal=${seal}"
+
+          # ── LA SORTIE DU CODE DE LA TÊTE (en-tête) : relue après coup, jamais diffusée ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          # Chaque ligne préfixée (aucune n'est une commande du runner), le marqueur défait.
+          head_out="$(pwd)/.lcars-probe-out"
+          replay() { LC_ALL=C sed -e 's/LCARS-PROBE/LCARS_PROBE/g' -e 's/^/| /' "$head_out"; }
 
           # ── Cas inapplicables, DITS et non devinés (un vert par défaut serait le mensonge) ──
           if [ -z "$harness" ]; then
@@ -120,7 +279,7 @@ jobs:
           # sous-shell valide en POSIX et sort en 0 : le témoin passerait, la mesure passerait, et
           # la sonde annoncerait « la suite reste verte sans le code livré » à un projet qui n'a
           # aucune suite. C'est le seul mensonge que cette sonde pouvait produire.
-          if [ -z "${{ inputs.test_cmd }}" ]; then
+          if [ -z "$PROBE_TEST_CMD" ]; then
             fact "verdict=inapplicable reason=no-test-cmd"
             echo "Ce projet ne déclare aucune commande de test (section '## Test' de son CLAUDE.md)."
             exit 0
@@ -132,33 +291,20 @@ jobs:
           # donnait deux commandes dans un sous-shell dont le code de retour est celui de la
           # DERNIÈRE : `make build` pouvait échouer et le témoin rester vert. Mesuré le 2026-08-20.
           #
-          # Écrite dans un fichier et jouée par `sh -e`, elle a la sémantique de la CI — première
-          # erreur, arrêt — et le contrat du template exige justement que `## Test` et `ci.yml`
-          # portent la MÊME commande. Le délimiteur est quoté : rien n'est ré-interprété à l'écriture.
-          #
-          # ⚠ ET UNE TRANSCRIPTION PARTIELLE SERAIT PIRE QU'UN ÉCHEC. Un `## Test` contenant une
-          # ligne ÉGALE au délimiteur ferme le heredoc à cet endroit : le fichier ne reçoit que le
-          # début, le reste retombe dans CE shell (hors `set -e`, hors sous-shell), et la sonde rend
-          # un verdict sur une commande qui n'est pas celle du projet. Silencieux, donc inacceptable
-          # — c'est la même classe que la commande vide et que le `## Test` multi-lignes aplati.
-          #
-          # La SENTINELLE le rend visible : `:` est le no-op POSIX, elle ne change ni la sémantique
-          # ni le code de sortie (sous `sh -e`, un échec antérieur a déjà arrêté le script ; si tout
-          # passe, `:` rend 0 comme la dernière commande l'aurait fait). Absente du fichier, elle
-          # PROUVE que la transcription s'est arrêtée avant la fin.
+          # Écrite dans un fichier et jouée par `bash --noprofile --norc -eo pipefail` — la
+          # sémantique d'un `run:` de la CI : première erreur, arrêt — et le contrat du template
+          # exige justement que `## Test` et `ci.yml` portent la MÊME commande. Jouée par `sh`, une
+          # commande valide en bash seulement serait verte en CI et rouge ici. `printf '%s'` écrit la variable octet pour octet : rien n'est
+          # ré-interprété, et aucune ligne de la commande ne peut arrêter la transcription.
           cmd_file="$(pwd)/.lcars-probe-cmd.sh"
-          cat > "$cmd_file" <<'LCARS_PROBE_CMD_EOF'
-          ${{ inputs.test_cmd }}
-          : LCARS_PROBE_CMD_COMPLETE
-          LCARS_PROBE_CMD_EOF
+          printf '%s\n' "$PROBE_TEST_CMD" > "$cmd_file"
 
-          if [ "$(tail -n 1 "$cmd_file")" != ": LCARS_PROBE_CMD_COMPLETE" ]; then
-            fact "verdict=inapplicable reason=test-cmd-untranscribable"
-            echo "La commande de test n'a pas pu être transcrite intégralement : une de ses lignes"
-            echo "entre en collision avec le délimiteur interne de la sonde (LCARS_PROBE_CMD_EOF)."
-            echo "Mesurer la fraction transcrite rendrait un verdict sur une AUTRE commande."
-            exit 0
-          fi
+          # Ce que les recettes des chaînes publient (en-tête, LES CHAÎNES), hors du dépôt : leurs
+          # `$GITHUB_PATH` et `$GITHUB_ENV`, et ce qui en est retenu pour les steps suivants et la
+          # suite. Sans chaîne, la suite ne reçoit rien de plus : `/dev/null`, et un `PATH` inchangé.
+          chain_dir="$(pwd)/.lcars-probe-chains"
+          chain_env=/dev/null
+          chain_path=""
 
           # ── LA RÉCUPÉRATION VIT ICI, ET PLUS DANS UNE ÉTAPE À PART ──
           #
@@ -214,7 +360,9 @@ jobs:
           #
           # La sonde n'a plus besoin du réseau : tout ce qui suit est du `checkout` LOCAL. On coupe
           # donc les deux vecteurs ici, à l'endroit exact où le besoin s'arrête.
-          git remote remove origin
+          # Sous `set +e`, un retrait en échec ne s'arrêterait plus tout seul : le jeton resterait
+          # dans `.git/config` pendant que la commande de la tête jugée tourne. Pas de mesure, alors.
+          git remote remove origin || { fact "verdict=inapplicable reason=token-not-removed"; exit 0; }
           unset FORGE_TOKEN
 
           # ── ET LA SUITE JUGÉE NE VOIT PLUS RIEN DU TOUT : LISTE BLANCHE, PAS LISTE NOIRE ──
@@ -250,10 +398,16 @@ jobs:
           rm -rf "$probe_home" && mkdir -p "$probe_home"
 
           # Jouée deux fois, à l'identique. Une seule définition, sinon les deux exécutions dérivent
-          # et la comparaison ne compare plus rien.
+          # et la comparaison ne compare plus rien. Les variables que les chaînes ont publiées
+          # passent AVANT la liste blanche, qui l'emporte sur un même nom (en-tête, LES CHAÎNES).
           run_suite() {
+            set --
+            while IFS= read -r l; do set -- "$@" "$l"; done <"$chain_env"
+            tools_path=$PATH
+            [ -z "$chain_path" ] || tools_path="$chain_path:$PATH"
             env -i \
-              PATH="$PATH" \
+              "$@" \
+              PATH="$tools_path" \
               HOME="$probe_home" \
               TMPDIR="${TMPDIR:-/tmp}" \
               TERM="${TERM:-dumb}" \
@@ -261,7 +415,27 @@ jobs:
               LC_ALL="${LC_ALL:-C}" \
               CI=true \
               LCARS_PROBE=1 \
-              sh -e "$cmd_file"
+              bash --noprofile --norc -eo pipefail "$cmd_file"
+          }
+
+          # La recette d'une chaîne, celle de `$chain` (`<recette>.sh <arguments>…`), jouée comme son
+          # step de `ci.yml` : dans l'environnement du job (le jeton en est déjà sorti), plus ce que
+          # les recettes d'avant ont publié, sous le HOME de la suite, ses `$GITHUB_PATH` et
+          # `$GITHUB_ENV` dans `$chain_dir`. Par `env`, comme la suite : rien de ce qu'elle reçoit
+          # n'est posé dans le shell de la sonde, qui ne lui passe que ce qu'il exporte. `$chain`
+          # n'est pas quoté : la découpe en mots donne les arguments (`set -f` : sans motifs).
+          run_chain() {
+            set --
+            while IFS= read -r l; do set -- "$@" "$l"; done <"$chain_env"
+            tools_path=$PATH
+            [ -z "$chain_path" ] || tools_path="$chain_path:$PATH"
+            env \
+              "$@" \
+              PATH="$tools_path" \
+              HOME="$probe_home" \
+              GITHUB_PATH="$chain_dir/path" \
+              GITHUB_ENV="$chain_dir/env" \
+              bash scripts/ci/recettes/$chain </dev/null
           }
 
           # ⚠ CE QUI RESTE HORS DE CE FICHIER, et qu'un opérateur doit poser : l'EGRESS. Après ce
@@ -285,11 +459,120 @@ jobs:
             exit 0
           fi
 
+          # ── LE CONTRAT « PRÉREQUIS INDISPONIBLE » (en-tête) : un code, lu aux deux passes ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          prereq_exit=75
+          prereq_unavailable() {
+            fact "verdict=inapplicable reason=prerequisite-unavailable pass=$1"
+            echo "La suite n'a pas pu démarrer : elle signale (code ${prereq_exit}) qu'un prérequis"
+            echo "externe — registre de paquets, miroir — était injoignable. Son journal, juste"
+            echo "au-dessus, le nomme. Rien n'a été mesuré : ce fait ne dit rien de la livraison,"
+            echo "ni du projet."
+          }
+
+          # ── 0. LES CHAÎNES D'OUTILS DU PROJET (en-tête) : la partie `chaînes` du `ci.yml` de la tête ──
+          # Une ligne par recette (`<recette>.sh <arguments>`), dans l'ordre du `ci.yml`, ou `? <n>` :
+          # la ligne n que la sonde ne rejoue pas à l'identique (`? fin` : la marque de fin manque).
+          chains=""
+          if [ -f .gitea/workflows/ci.yml ]; then
+            chains=$(LC_ALL=C awk '
+              /^[ \t]*# >>> projet : chaînes[ \t]*$/ {
+                if (dedans || vu) { print "? " NR; fini = 1; exit }
+                dedans = 1; vu = 1; next
+              }
+              /^[ \t]*# <<< projet : chaînes[ \t]*$/ {
+                if (!dedans) { print "? " NR; fini = 1; exit }
+                dedans = 0; next
+              }
+              !dedans { next }
+              /^[ \t]*(#|$)/ { next }
+              /^[ \t]*(-[ \t]+)?run:[ \t]+bash[ \t]+scripts\/ci\/recettes\/[a-z0-9_-]+\.sh([ \t]+[A-Za-z0-9._\/-]+)*[ \t]*$/ {
+                sub(/^[ \t]*(-[ \t]+)?run:[ \t]+bash[ \t]+scripts\/ci\/recettes\//, "")
+                sub(/[ \t]+$/, "")
+                print
+                next
+              }
+              /^[ \t]*(-[ \t]+)?(name|if|shell|id|timeout-minutes):/ { next }
+              { print "? " NR; fini = 1; exit }
+              END { if (dedans && !fini) print "? fin" }
+            ' .gitea/workflows/ci.yml)
+          fi
+          unreadable=$(printf '%s\n' "$chains" | sed -n 's/^? //p' | head -n 1)
+          if [ -n "$unreadable" ]; then
+            fact "verdict=inapplicable reason=toolchain-unreadable line=${unreadable}"
+            echo "La partie « projet : chaînes » de .gitea/workflows/ci.yml porte, ligne ${unreadable},"
+            echo "ce que la sonde ne rejoue pas à l'identique : elle n'y lit que des steps dont le run:"
+            echo "tient sur une ligne, « bash scripts/ci/recettes/<recette>.sh <arguments> » (et leurs"
+            echo "name, if, shell, id, timeout-minutes). Jouer une partie des chaînes, ce serait mesurer"
+            echo "sous une autre CI : rien n'est mesuré."
+            exit 0
+          fi
+
+          if [ -n "$chains" ]; then
+            rm -rf "$chain_dir" && mkdir -p "$chain_dir" && : >"$chain_dir/published" &&
+              printf '%s\n' "$chains" >"$chain_dir/list" || {
+              fact "verdict=inapplicable reason=toolchain-unprepared"
+              echo "Pas de répertoire pour recueillir ce que publient les chaînes : rien n'est joué."
+              exit 0
+            }
+            chain_env="$chain_dir/published"
+            fact "chains=$(awk '{ printf "%s%s:%s", (NR > 1 ? "," : ""), $1, $2 }' "$chain_dir/list")"
+
+            while IFS= read -r chain; do
+              name=$(printf '%s\n' "$chain" | awk '{ print $1 ":" $2 }')
+              echo "===== CHAÎNE : bash scripts/ci/recettes/${chain} ====="
+              : >"$chain_dir/path" && : >"$chain_dir/env" || {
+                fact "verdict=inapplicable reason=toolchain-unprepared"
+                exit 0
+              }
+              run_chain >"$head_out" 2>&1 ; prepared=$?
+              replay
+              if [ "$prepared" -ne 0 ]; then
+                fact "toolchain_exit=${prepared} chain=${name}"
+              fi
+              if [ "$prepared" -eq "$prereq_exit" ]; then
+                prereq_unavailable toolchain
+                echo "C'est la recette de la chaîne ${name} qui l'a signalé, avant le témoin : la suite"
+                echo "n'a pas été jouée."
+                exit 0
+              fi
+              if [ "$prepared" -ne 0 ]; then
+                fact "verdict=inapplicable reason=toolchain-failed chain=${name}"
+                echo "La chaîne ${name} n'a pas pu être posée sur la tête livrée (sa recette sort en"
+                echo "${prepared}, son journal juste au-dessus) : la suite n'est pas jouée, rien n'est"
+                echo "mesuré. Ce fait porte sur la préparation des outils, pas sur la livraison."
+                exit 0
+              fi
+
+              # Ce qu'elle publie vaut pour les recettes suivantes et pour la suite, aux deux passes.
+              while IFS= read -r l || [ -n "$l" ]; do
+                [ -z "$l" ] || chain_path="$l${chain_path:+:$chain_path}"
+              done <"$chain_dir/path"
+              while IFS= read -r l || [ -n "$l" ]; do
+                [ -n "$l" ] || continue
+                case "${l%%=*}" in
+                  "$l" | "" | [0-9]* | *[!A-Za-z0-9_]*)
+                    fact "verdict=inapplicable reason=toolchain-unreadable chain=${name} published=env"
+                    echo "La chaîne ${name} publie par GITHUB_ENV une ligne que la sonde ne lit pas"
+                    echo "(elle ne lit que NOM=valeur) : la suite ne recevrait pas ses outils."
+                    exit 0
+                    ;;
+                esac
+                printf '%s\n' "$l" >>"$chain_env"
+              done <"$chain_dir/env"
+            done <"$chain_dir/list"
+          fi
+
           # ── 1. TÉMOIN — la suite doit être verte AVANT qu'on touche à quoi que ce soit ──
           echo "===== TÉMOIN : la suite sur la tête livrée ====="
-          run_suite ; witness=$?
+          run_suite >"$head_out" 2>&1 ; witness=$?
+          replay
           fact "witness_exit=${witness} env=minimal"
 
+          if [ "$witness" -eq "$prereq_exit" ]; then
+            prereq_unavailable witness
+            exit 0
+          fi
           if [ "$witness" -ne 0 ]; then
             fact "verdict=inapplicable reason=head-suite-red"
             echo "La suite est rouge sur la tête livrée. Son rouge sur le code de base ne"
@@ -316,9 +599,15 @@ jobs:
           }
 
           echo "===== MESURE : code de base + harnais de la tête ====="
-          run_suite ; reverted=$?
+          run_suite >"$head_out" 2>&1 ; reverted=$?
+          replay
           fact "reverted_exit=${reverted}"
 
+          # Une panne de prérequis à la mesure n'est pas la suite qui s'aperçoit du code retiré.
+          if [ "$reverted" -eq "$prereq_exit" ]; then
+            prereq_unavailable measure
+            exit 0
+          fi
           if [ "$reverted" -ne 0 ]; then
             fact "verdict=relevant harness=$(echo $harness | tr ' ' ',')"
             echo "La suite S'APERÇOIT de l'absence du code livré. Elle le prouve."
@@ -349,5 +638,7 @@ jobs:
           # cette sonde, et il se reconnaît à ça — des faits ouverts, pas de verdict. Un rail qui
           # verrait un run rouge sans verdict lit un DÉPASSEMENT DE PLAFOND, pas un runner cassé.
           #
-          # Le fait vit dans les lignes `LCARS-PROBE`, que le rail lit dans les logs du JOB.
+          # Le fait vit dans les lignes `LCARS-PROBE`, que le rail lit dans les logs du JOB — et, dans
+          # une copie qui scelle, dans la seule ligne `LCARS-PROBE-SEAL` que le piège de sortie écrit.
           exit 0
+          }

@@ -60,9 +60,11 @@ defmodule Fleet.Spawner.Pod.Brief do
 
     if is_binary(ref) and is_binary(sha) do
       # Direct the pod to the work item’s pinned content, not a path in an unmounted ops tree.
+      # The pin is not handed over: the runtime engraves the provenance itself, and the SP's
+      # runtime contract tells the pod it has no version to cite.
       "Your work item carries the order, in full, at the version it was pinned to. Pull it with " <>
-        "the MCP tool `get_work_item`. Cite `#{String.slice(sha, 0, 7)}` — that is the version " <>
-        "you acted on, and it is what makes your work auditable by a third party."
+        "the MCP tool `get_work_item`. You have no version to cite: the runtime pinned the order " <>
+        "and engraves that pin in the provenance itself, where a third party can check it."
     else
       "(No brief in the spawn opts, and no pinned doc either — issue #{issue_id}. If your work " <>
         "item is empty too, this pod was started without an order: say so rather than guess one.)"

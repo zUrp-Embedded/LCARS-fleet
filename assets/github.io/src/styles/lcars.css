@@ -59,6 +59,10 @@ code,.mono{font-family:var(--mono);font-size:.86em}
 .rail a:hover .n{color:var(--amber-ink)}
 .rail a[aria-current]{color:var(--amber-ink);font-weight:600}
 .rail a[aria-current] .n{color:var(--amber-ink)}
+/* La bascule de langue : la meme pastille que le theme, sous la marque. */
+.rail a.lang{align-self:flex-start;border:1px solid var(--rule);border-radius:999px;padding:3px 11px;
+  font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:none;margin-bottom:4px}
+.rail a.lang:hover,.rail a.lang:focus-visible{border-color:var(--amber-ink)}
 .themer{margin-top:20px;background:none;border:1px solid var(--rule);border-radius:999px;
   color:var(--dim);font-family:var(--mono);font-size:11px;letter-spacing:.1em;padding:5px 11px;
   cursor:pointer;width:max-content}

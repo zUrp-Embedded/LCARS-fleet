@@ -19,7 +19,7 @@ defmodule Fleet.Project.DeclarationTest do
     # Retired level/nature options must not reappear in the declaration.
     assert :ok =
              ProjectDeclaration.write(tmp,
-               workflow_map: "standard-qa",
+               workflow_map: "brief-gate",
                intensity_level: "C3",
                intensity_nature: "web-gui",
                justification: "dashboard client multi-year",
@@ -30,17 +30,17 @@ defmodule Fleet.Project.DeclarationTest do
     refute Map.has_key?(d, "level")
     refute Map.has_key?(d, "nature")
     assert d["declared_by"] == "architect"
-    assert d["pipeline_default"] == "standard-qa"
+    assert d["pipeline_default"] == "brief-gate"
   end
 
   @tag :tmp_dir
   test "a declaration whose declarer is unknown records UNKNOWN, never a plausible role",
        %{tmp_dir: tmp} do
     # Missing attribution must remain unknown rather than inventing a role name.
-    assert :ok = ProjectDeclaration.write(tmp, workflow_map: "standard-qa")
+    assert :ok = ProjectDeclaration.write(tmp, workflow_map: "brief-gate")
 
     d = tmp |> Path.join(".lcars.json") |> File.read!() |> Jason.decode!()
-    assert d["pipeline_default"] == "standard-qa"
+    assert d["pipeline_default"] == "brief-gate"
     assert d["declared_by"] == "unknown"
 
     refute d["declared_by"] in ["architect", "starfleet", "engineer"],
@@ -63,7 +63,7 @@ defmodule Fleet.Project.DeclarationTest do
   test "naming a card IS a declaration — level ABSENT, real onboarder recorded", %{tmp_dir: tmp} do
     assert :ok =
              ProjectDeclaration.write(tmp,
-               workflow_map: "standard-qa",
+               workflow_map: "brief-gate",
                onboarded_by: "starfleet"
              )
 
@@ -72,7 +72,7 @@ defmodule Fleet.Project.DeclarationTest do
     # Preserve caller-supplied attribution without substituting the architect role.
     assert d["declared_by"] == "starfleet"
     assert d["justification"] =~ "Carte choisie explicitement"
-    assert d["pipeline_default"] == "standard-qa"
+    assert d["pipeline_default"] == "brief-gate"
   end
 
   test "the declaration schema resolves through the SchemaCache authority, not a local pipeline copy",
@@ -137,13 +137,15 @@ defmodule Fleet.Project.DeclarationTest do
     proj = Path.join(tmp, "demo")
     File.mkdir_p!(proj)
 
+    # A declared card that is NOT the default, so the read-back cannot be the fallback.
     :ok =
       ProjectDeclaration.write(proj,
         justification: "x",
-        workflow_map: "standard-qa"
+        workflow_map: "jury-qualifier",
+        workflow_maps_root: Fleet.Test.CardFixtures.dir()
       )
 
-    assert "standard-qa" == ProjectDeclaration.pipeline_default("fleet/demo", code_root: tmp)
+    assert "jury-qualifier" == ProjectDeclaration.pipeline_default("fleet/demo", code_root: tmp)
 
     # absent (legacy project) → the delegation default, no log requirement
     assert "brief-gate" == ProjectDeclaration.pipeline_default("fleet/ghost", code_root: tmp)
@@ -314,6 +316,102 @@ defmodule Fleet.Project.DeclarationTest do
                {:error, {:unknown_card, _}},
                ProjectDeclaration.declarable_card("cassee", "bbb/un-projet", [])
              )
+    end
+  end
+
+  # ⚖ capitaine, 2026-10-03 : « je veux qu'un projet importé de github garde son lien ».
+  describe "upstream — l'amont d'un projet importé est un fait de sa déclaration" do
+    test "l'URL gardée n'a ni identifiants, ni requête, ni .git — et une URL qui n'en est pas une est refusée" do
+      assert {:ok, "https://github.com/Zurp/Telescope"} =
+               ProjectDeclaration.upstream_url(
+                 "https://x-access-token:ghs_SECRET@GitHub.com/Zurp/Telescope.git?ref=main#readme"
+               )
+
+      assert {:ok, "https://gitlab.com/grp/sous/proj"} =
+               ProjectDeclaration.upstream_url("https://gitlab.com/grp/sous/proj/")
+
+      assert {:ok, "https://git.example.org:8443/grp/proj"} =
+               ProjectDeclaration.upstream_url("https://git.example.org:8443/grp/proj.git")
+
+      assert {:ok, "https://github.com/a/b"} =
+               ProjectDeclaration.upstream_url("https://github.com:443/a/b")
+
+      for bad <- [
+            "http://github.com/a/b",
+            "https://github.com/seul",
+            "file:///tmp/x",
+            "github.com/a/b"
+          ] do
+        assert :error = ProjectDeclaration.upstream_url(bad), "admise a tort : #{bad}"
+      end
+    end
+
+    test "une déclaration neuve porte l'amont, et le schéma l'admet", %{tmp_dir: tmp} do
+      assert :ok = ProjectDeclaration.write(tmp, upstream: "https://github.com/zurp/telescope")
+      d = tmp |> Path.join(".lcars.json") |> File.read!() |> Jason.decode!()
+      assert d["upstream"] == "https://github.com/zurp/telescope"
+    end
+
+    test "une déclaration EXISTANTE reçoit l'amont, le reste gardé tel quel — même hors schéma",
+         %{tmp_dir: tmp} do
+      path = Path.join(tmp, ".lcars.json")
+      File.write!(path, ~s({"pipeline_default":"x","cle_retiree":1}))
+
+      assert :ok = ProjectDeclaration.put_upstream(tmp, "https://github.com/zurp/t")
+
+      assert %{
+               "pipeline_default" => "x",
+               "cle_retiree" => 1,
+               "upstream" => "https://github.com/zurp/t"
+             } =
+               path |> File.read!() |> Jason.decode!()
+
+      assert :unchanged = ProjectDeclaration.put_upstream(tmp, "https://github.com/zurp/t")
+    end
+
+    test "un amont APPORTÉ par un dépôt sans source externe se retire ; le reste reste", %{
+      tmp_dir: tmp
+    } do
+      path = Path.join(tmp, ".lcars.json")
+      File.write!(path, ~s({"pipeline_default":"x","upstream":"https://github.com/autre/projet"}))
+      assert :ok = ProjectDeclaration.drop_upstream(tmp)
+      assert %{"pipeline_default" => "x"} = d = path |> File.read!() |> Jason.decode!()
+      refute Map.has_key?(d, "upstream")
+      assert :unchanged = ProjectDeclaration.drop_upstream(tmp)
+      File.rm!(path)
+      assert :unchanged = ProjectDeclaration.drop_upstream(tmp)
+    end
+
+    # Revue org 2026-10-08 : un dépôt importé gardait le bloc org d'une autre flotte, qui
+    # réclamait des projets d'ici comme membres.
+    test "un bloc org APPORTÉ par un dépôt importé se retire ; le reste reste", %{tmp_dir: tmp} do
+      path = Path.join(tmp, ".lcars.json")
+      org = %{"meta" => "autre/site", "members" => ["fleet/basilisk"]}
+      File.write!(path, Jason.encode!(%{"pipeline_default" => "x", "org" => org}))
+      assert :ok = ProjectDeclaration.drop_org(tmp)
+      assert %{"pipeline_default" => "x"} = d = path |> File.read!() |> Jason.decode!()
+      refute Map.has_key?(d, "org")
+      assert :unchanged = ProjectDeclaration.drop_org(tmp)
+      File.write!(path, "[1,2]")
+      assert :unchanged = ProjectDeclaration.drop_org(tmp)
+      File.rm!(path)
+      assert :unchanged = ProjectDeclaration.drop_org(tmp)
+    end
+
+    test "une déclaration qui n'est pas une map est laissée telle quelle, et le refus dit pourquoi",
+         %{tmp_dir: tmp} do
+      path = Path.join(tmp, ".lcars.json")
+      File.write!(path, "[1,2]")
+
+      assert {:error, {:declaration_not_a_map, _}} =
+               ProjectDeclaration.put_upstream(tmp, "https://github.com/a/b")
+
+      assert File.read!(path) == "[1,2]"
+
+      File.write!(path, "{ tronque")
+
+      assert {:error, {:declaration_unreadable, _}} =
+               ProjectDeclaration.put_upstream(tmp, "https://github.com/a/b")
     end
   end
 end

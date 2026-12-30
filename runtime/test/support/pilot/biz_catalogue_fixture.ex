@@ -68,6 +68,8 @@ defmodule Fleet.Test.BizCatalogueFixture do
       description: "carte du catalogue metier"
     spec:
       jury: [#{@judge}]
+      verdict_policy:
+        block_at: important
       ci: ignore
       max_rework_rounds: 1
       steps:
@@ -104,6 +106,8 @@ defmodule Fleet.Test.BizCatalogueFixture do
       description: "carte metier stricte"
     spec:
       jury: [#{@judge}]
+      verdict_policy:
+        block_at: important
       ci: required
       max_rework_rounds: 1
       steps:

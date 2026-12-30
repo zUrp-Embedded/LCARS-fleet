@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-# SOURCE: runtime/vendor/token_saver/lcars_hook.py
-# AUTHOR: starfleet
-# STARDATE: 2026-08-04
-# STATUS: hook LCARS — switch, decision de routage, reecriture de commande
+# hook LCARS — switch, decision de routage, reecriture de commande
 """Hook PreToolUse LCARS — point d'entrée de la compression d'output.
 
 Fichier LCARS, hors sous-arbre vendoré.
 
-UN POD NE PEUT PAS EXECUTER DE HOOK, et ce n'est pas un manque de cablage : c'est le sanctuaire.
-Mesure du 2026-08-07 — `bwrap_launch.sh` ne monte que `plugins/` et `skills/` sous le `.claude/` du
-pod, aucun `hooks/` ; `pod_settings_json/1` n'ecrit aucune cle `hooks` ; et le `.claude` de l'humain
-est deliberement NON monte, avec les hooks pour motif nomme dans le launcher. Le tier `user`
-(`~/.claude/hooks/`) est exclu inconditionnellement par `--setting-sources` — un hook deploye la ne
-tirerait jamais dans un pod non plus. Ce fichier est un hook `PreToolUse` : il ne s'execute
-aujourd'hui NULLE PART, ni pod ni hote. Lit le
-JSON de l'appel d'outil sur stdin, décide si la commande est compressible, et
-si oui la réécrit pour qu'elle passe par `lcars_wrap.py`.
+Appelé par `runtime/bin/token_saver_hook.sh`, que les réglages d'un pod engineer nomment quand
+l'administrateur a activé son projet (`Fleet.Spawner.Pod.OutputCompression`, désactivé par
+défaut). Lit le JSON de l'appel d'outil sur stdin, décide si la commande est compressible, et si
+oui la réécrit pour qu'elle passe par `lcars_wrap.py`.
+
+Usage : `lcars_hook.py [<préfixe refusé>...]` — chaque argument est une commande Bash que la carte
+du pod refuse (`git push --force`). Une commande qui en mentionne une n'est JAMAIS réécrite : le
+garde-outil du vendor doit la voir telle que tapée. Réécrite (`python3 …/lcars_wrap.py 'git push
+--force'`), elle ne commencerait plus par le préfixe refusé, et le `allow` de ce hook la laisserait
+passer.
 
 ## Ce que ce fichier ajoute à l'amont
 
@@ -53,6 +51,12 @@ def _passthrough() -> None:
     sys.exit(0)
 
 
+def _mentions_denied(command: str, denied: list) -> bool:
+    """Vrai si la commande, blancs normalisés, contient un des préfixes refusés."""
+    flat = " ".join(command.split())
+    return any(p and " ".join(p.split()) in flat for p in denied)
+
+
 def main() -> None:
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
@@ -72,11 +76,16 @@ def main() -> None:
     except (json.JSONDecodeError, ValueError):
         _passthrough()
 
-    if payload.get("tool_name") != "Bash":
+    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
         _passthrough()
 
     command = (payload.get("tool_input") or {}).get("command") or ""
-    if not command:
+    if not command or not isinstance(command, str):
+        _passthrough()
+
+    # 2bis. Les refus de la carte : le garde-outil doit voir la commande telle quelle. Un
+    #       sur-appariement ne coûte qu'une compression.
+    if _mentions_denied(command, sys.argv[1:]):
         _passthrough()
 
     # 3. La décision de routage — celle de l'amont, inchangée.
@@ -94,7 +103,9 @@ def main() -> None:
 
     # 4. La réécriture. `shlex.quote` sur chaque partie : la commande d'origine
     #    voyage comme UN argument, elle n'est jamais ré-interprétée par le shell.
-    python = "python" if os.name == "nt" else "python3"
+    #    `-I -B` : ni PYTHONPATH ni répertoire courant — le dépôt du pod ne fait charger aucun code
+    #    (F4) — et aucun bytecode écrit dans une brique montée en lecture seule.
+    python = "python" if os.name == "nt" else "python3 -I -B"
     session = payload.get("session_id") or ""
     prefix = "LCARS_TOKEN_SAVER_SESSION=%s " % shlex.quote(session) if session else ""
     rewritten = "%s%s %s %s" % (prefix, python, shlex.quote(wrap), shlex.quote(command))

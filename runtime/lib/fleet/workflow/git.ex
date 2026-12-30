@@ -2,16 +2,17 @@ defmodule Fleet.Workflow.Git do
   @moduledoc """
   System-side Git operations with per-command timeouts (30 seconds by default).
 
-  commit/1 and push/3 are separate so a deliverable gate can run between them.
+  commit/1 and push/3 are separate: a caller that writes its own objects (ops objects) commits
+  locally, and the push is a separate, never forced step.
   Shell supplies safe configuration arguments. Positional validation rejects empty
-  and option-like arguments, not Git refspec semantics: caller-supplied + force
-  refspecs and deletion refspecs are accepted. Calls require exclusive workspace
+  and option-like arguments and forced (`+`) refspecs, not other Git refspec semantics:
+  deletion refspecs are accepted. Calls require exclusive workspace
   access if the caller needs a stable commit between validation and publication.
   """
 
   require Logger
 
-  alias Fleet.Credentials.Shell
+  alias Fleet.Credentials.{ForgeAuth, Shell}
 
   @type opts :: %{
           required(:workspace) => Path.t(),
@@ -34,7 +35,6 @@ defmodule Fleet.Workflow.Git do
   ]
 
   # Pod-controlled workspaces can arm git config; Shell neutralizes hooks and global config.
-  # PayloadGuard owns the remaining in-tree filter vector.
   @hooks_off Shell.git_safe_config_args()
 
   @doc """
@@ -122,7 +122,7 @@ defmodule Fleet.Workflow.Git do
         case Shell.git(@hooks_off ++ ["commit", "-m", opts.message],
                cd: opts.workspace,
                timeout_ms: git_local_timeout_ms(),
-               env: Fleet.Credentials.ForgeAuth.git_env() ++ commit_env(opts)
+               env: ForgeAuth.git_env() ++ commit_env(opts)
              ) do
           {:ok, {_out, 0}} -> :ok
           {:ok, {out, rc}} -> {:error, {:git_commit_failed, rc, String.trim(out)}}
@@ -170,6 +170,18 @@ defmodule Fleet.Workflow.Git do
       {:error, {:exit, reason}} -> {:error, {:rev_parse_exit, reason}}
       {:error, reason} -> {:error, {:rev_parse_exit, reason}}
     end
+  end
+
+  @doc """
+  Whether `workspace` is a git workspace whose HEAD names a branch that has no commit yet. A
+  directory git cannot read is not unborn: it is `false`, as a workspace with a commit is.
+  """
+  @spec unborn?(Path.t()) :: boolean()
+  def unborn?(workspace) do
+    opts = [cd: workspace, timeout_ms: git_local_timeout_ms()]
+    branch = Shell.git(@hooks_off ++ ["symbolic-ref", "-q", "HEAD"], opts)
+    head = Shell.git(@hooks_off ++ ["rev-parse", "-q", "--verify", "HEAD"], opts)
+    match?({:ok, {_, 0}}, branch) and match?({:ok, {_, 1}}, head)
   end
 
   @doc """
@@ -329,6 +341,41 @@ defmodule Fleet.Workflow.Git do
     end
   end
 
+  @doc """
+  The object the ref `ref` (a full ref name) of `remote` points at, read by `ls-remote` from
+  `workspace` with the push's credentials and runner: `{:ok, oid}`, `{:ok, nil}` when the remote
+  has no such ref (only the exact name counts, not a longer ref ending with it), or
+  `{:error, {:ls_remote_failed, rc, output}}` / `{:error, {:ls_remote_exit, reason}}`.
+  """
+  @spec remote_ref(Path.t(), String.t(), String.t()) ::
+          {:ok, String.t() | nil} | {:error, term()}
+  def remote_ref(workspace, remote, ref) do
+    with :ok <- validate_cli_arg(remote, :invalid_remote),
+         :ok <- validate_cli_arg(ref, :invalid_ref),
+         {:ok, auth_env} <- ForgeAuth.git_env_result() do
+      case git_runner().(@hooks_off ++ ["ls-remote", remote, ref],
+             cd: workspace,
+             timeout_ms: push_timeout_ms(),
+             env: auth_env
+           ) do
+        {:ok, {out, 0}} -> {:ok, exact_ref(out, ref)}
+        {:ok, {out, rc}} -> {:error, {:ls_remote_failed, rc, String.trim(out)}}
+        {:error, reason} -> {:error, {:ls_remote_exit, reason}}
+      end
+    end
+  end
+
+  # `<oid>\t<ref>` lines: a pattern also matches longer refs ending with it.
+  defp exact_ref(out, ref),
+    do: out |> String.split("\n", trim: true) |> Enum.find_value(&oid_of(&1, ref))
+
+  defp oid_of(line, ref) do
+    case String.split(line, "\t") do
+      [oid, ^ref] -> if oid =~ ~r/\A[0-9a-f]{40}([0-9a-f]{24})?\z/, do: oid
+      _ -> nil
+    end
+  end
+
   # Shell has no stdin interface. A temporary file outside the worktree avoids
   # passing content in argv or dirtying the tree just checked by the deliverable gate.
   defp hash_object(workspace, json) do
@@ -365,15 +412,17 @@ defmodule Fleet.Workflow.Git do
   Pushes one or more refspecs in one command, without --atomic: refs can land
   partially even when Git reports an error. Malformed credentials prevent an attempt.
 
-  A nonzero result whose text contains non-fast-forward or fetch first triggers
-  one retry leased against the first target's local remote-tracking SHA, without
-  fetching. Other refspecs have no added lease. Rejection classification also uses
-  output substrings, not a structured server verdict.
+  NEVER forced: the fleet does not rewrite history in its daily work. A refspec that asks
+  for it (a leading `+`) is refused before anything runs; a push the remote refuses as
+  non-fast-forward (the branch moved, or the pushed commit does not extend it) is
+  `{:git_push_non_fast_forward, target, output}`, the target git names as rejected (the first
+  refspec's when none of ours is named). The caller
+  catches up (a merge) and pushes again; nothing is overwritten. Rejection classification
+  uses output substrings, not a structured server verdict.
 
-  Initial timeout recovery compares only the first source commit and remote target,
-  read after the timeout; equality returns success even if other refs are missing.
-  A timeout during the leased retry has no readback. Default Shell calls are bounded
-  individually; an injected runner controls its own execution and error shapes.
+  Timeout recovery compares only the first source commit and remote target, read after
+  the timeout; equality returns success even if other refs are missing. Default Shell calls
+  are bounded individually; an injected runner controls its own execution and error shapes.
   """
   @spec push(Path.t(), String.t(), String.t() | [String.t()]) :: {:ok, true} | {:error, term()}
   def push(workspace, remote, refspec) when is_binary(refspec),
@@ -383,15 +432,17 @@ defmodule Fleet.Workflow.Git do
     with :ok <- validate_cli_arg(remote, :invalid_remote),
          :ok <- validate_refspecs(refspecs),
          # DR-024: malformed forge credentials fail before a push attempt.
-         {:ok, auth_env} <- Fleet.Credentials.ForgeAuth.git_env_result() do
+         {:ok, auth_env} <- ForgeAuth.git_env_result() do
       do_push(workspace, remote, refspecs, auth_env)
     end
   end
 
-  # Validate every argument before issuing the command; Git validates refspec syntax.
+  # Validate every argument before issuing the command; Git validates refspec syntax. A leading
+  # `+` forces that ref: refused.
   defp validate_refspecs(refspecs) do
     Enum.reduce_while(refspecs, :ok, fn r, _ ->
       case validate_cli_arg(r, :invalid_refspec) do
+        :ok when binary_part(r, 0, 1) == "+" -> {:halt, {:error, {:forced_refspec, r}}}
         :ok -> {:cont, :ok}
         err -> {:halt, err}
       end
@@ -406,14 +457,16 @@ defmodule Fleet.Workflow.Git do
   defp validate_cli_arg(_arg, err), do: {:error, err}
 
   defp do_push(workspace, remote, refspecs, auth_env) do
-    case run_push(workspace, remote, refspecs, [], auth_env) do
+    case run_push(workspace, remote, refspecs, auth_env) do
       {:ok, {_out, 0}} ->
         {:ok, true}
 
       {:ok, {out, rc}} ->
         # Classification examines the whole output, including any echoed paths.
         if non_fast_forward?(out),
-          do: force_push(workspace, remote, refspecs, auth_env),
+          do:
+            {:error,
+             {:git_push_non_fast_forward, rejected_target(refspecs, out), String.trim(out)}},
           else: {:error, {:git_push_failed, rc, String.trim(out)}}
 
       {:error, {:timeout, _ms}} ->
@@ -445,10 +498,7 @@ defmodule Fleet.Workflow.Git do
     end
   end
 
-  # A leading refspec `+` applies to source, not the remote target.
-  defp source_of_refspec(refspec) do
-    refspec |> String.split(":") |> List.first() |> String.trim_leading("+")
-  end
+  defp source_of_refspec(refspec), do: refspec |> String.split(":") |> List.first()
 
   # Uses the runner seam so timeout readback is testable.
   defp read_local_sha(workspace, ref) do
@@ -483,73 +533,29 @@ defmodule Fleet.Workflow.Git do
     end
   end
 
-  # Lease only the first target against recorded remote-tracking state; no fetch here.
-  defp force_push(workspace, remote, refspecs, auth_env) do
-    refspec = hd(refspecs)
-    target = target_of_refspec(refspec)
+  # The target git names on its `! [rejected] <src> -> <dst> (non-fast-forward)` line, as the
+  # caller spelled it; the first refspec's when no line names one of ours.
+  defp rejected_target(refspecs, out) do
+    rejected =
+      ~r/^\s*!\s+\[rejected\]\s+\S+\s+->\s+(\S+)\s+\((?:non-fast-forward|fetch first)\)/m
+      |> Regex.scan(out, capture: :all_but_first)
+      |> List.flatten()
 
-    case read_remote_tracking_sha(workspace, remote, target) do
-      {:ok, expected} ->
-        lease = "--force-with-lease=#{target}:#{expected}"
+    targets = Enum.map(refspecs, &target_of_refspec/1)
 
-        workspace
-        |> run_push(remote, refspecs, [lease], auth_env)
-        |> leased_push_verdict(target)
-
-      :absent ->
-        {:error, {:git_push_no_lease_basis, target}}
-
-      {:error, reason} ->
-        {:error, {:git_push_no_lease_basis, {target, reason}}}
-    end
+    Enum.find(targets, hd(targets), fn target ->
+      Enum.member?(rejected, target) or
+        Enum.member?(rejected, String.replace_prefix(target, "refs/heads/", ""))
+    end)
   end
-
-  # The caller distinguishes stale-lease errors, but the classifier also matches
-  # generic "rejected" output and therefore does not establish a concurrent ref move.
-  defp leased_push_verdict({:ok, {_out, 0}}, _target), do: {:ok, true}
-
-  defp leased_push_verdict({:ok, {out, rc}}, target) do
-    if lease_stale?(out),
-      do: {:error, {:git_push_lease_stale, target, String.trim(out)}},
-      else: {:error, {:git_push_failed, rc, String.trim(out)}}
-  end
-
-  defp leased_push_verdict({:error, {:timeout, _ms}}, _target),
-    do: {:error, {:git_push_timeout, push_timeout_ms()}}
-
-  defp leased_push_verdict({:error, {:exit, reason}}, _target),
-    do: {:error, {:git_push_exit, reason}}
 
   # The remote-side target is the final refspec segment.
   defp target_of_refspec(refspec), do: refspec |> String.split(":") |> List.last()
 
-  # Remote-tracking SHA is the lease basis; absent means no force retry.
-  defp read_remote_tracking_sha(workspace, remote, target) do
-    case Shell.git(
-           @hooks_off ++ ["rev-parse", "--verify", "--quiet", "refs/remotes/#{remote}/#{target}"],
-           cd: workspace,
-           timeout_ms: git_local_timeout_ms()
-         ) do
-      {:ok, {sha, 0}} -> {:ok, String.trim(sha)}
-      {:ok, {_out, 1}} -> :absent
-      {:ok, {err, rc}} -> {:error, {:rev_parse_failed, rc, String.trim(err)}}
-      {:error, {:timeout, ms}} -> {:error, {:rev_parse_timeout, ms}}
-      {:error, {:exit, reason}} -> {:error, {:rev_parse_exit, reason}}
-      # Preserve future Shell errors as a typed failure.
-      {:error, reason} -> {:error, {:rev_parse_exit, reason}}
-    end
-  end
-
-  # Text heuristic: generic rejection can also be classified as a stale lease.
-  defp lease_stale?(out) do
-    o = String.downcase(out)
-    String.contains?(o, "stale info") or String.contains?(o, "rejected")
-  end
-
   # Shell bounds the entire git process group, including transport helpers.
-  defp run_push(workspace, remote, refspecs, extra, auth_env) do
+  defp run_push(workspace, remote, refspecs, auth_env) do
     # Forge credentials stay in env, never argv.
-    git_runner().(@hooks_off ++ ["push"] ++ extra ++ [remote | refspecs],
+    git_runner().(@hooks_off ++ ["push", remote | refspecs],
       cd: workspace,
       timeout_ms: push_timeout_ms(),
       env: auth_env

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "analyse-avant-le-code",
+    "description": "Avant de construire, le brief d'un changement de firmware dit ce qu'il touche, comment il peut tomber en panne et quel est l'état sûr (mots-clés : hazard analysis, FMEA, AMDEC, failure mode, mode de panne, safe state, fail-safe).",
+    "category": "metier",
+    "featuresUsed": [],
+    "tokenCount": 151
+  },
+  {
+    "id": "mutants-tous-tues",
+    "description": "Chaque mutant déclaré pour un firmware est tué par les suites de tests, et un survivant fait échouer la suite (mots-clés : mutation testing, mutant, survivor, survivant, kill, preuve qui mord).",
+    "category": "metier",
+    "featuresUsed": [],
+    "tokenCount": 88
+  },
+  {
+    "id": "preuve-sur-artefact-reel",
+    "description": "Prouver un changement de firmware ou d'image sur l'artefact livré et sur sa cible, pas sur un simulateur ni un test hôte seul (mots-clés : test as you fly, artefact, cible, target, banc, bench, simulateur, host test, buildroot).",
+    "category": "metier",
+    "featuresUsed": [],
+    "tokenCount": 180
+  },
+  {
+    "id": "verification-par-un-autre-que-l-auteur",
+    "description": "Les tests qui prouvent un changement de firmware sont conçus avant le code, et par un autre que son auteur (mots-clés : IV&V, independance, test-first, auteur, juge, reviewer).",
+    "category": "metier",
+    "featuresUsed": [],
+    "tokenCount": 148
+  },
+  {
+    "id": "full-bin-efface-la-nvs",
+    "description": "Flasher l'image -full.bin en 0x0 efface la NVS alors que flash_args la garde, et le livrable qui fait flasher la carte dit laquelle des deux il emploie (mots-clés : flash, esptool, full.bin, 0x0, flash_args, NVS, erase, partition).",
+    "category": "plateforme",
+    "featuresUsed": [],
+    "tokenCount": 124
+  },
+  {
+    "id": "twdt-avec-init-et-panic",
+    "description": "Le chien de garde des tâches ESP-IDF est configuré avec INIT et PANIC, faute de quoi la carte se fige sans rien dire (mots-clés : watchdog, TWDT, task watchdog, esp_task_wdt, INIT, PANIC, freeze, sdkconfig).",
+    "category": "plateforme",
+    "featuresUsed": [],
+    "tokenCount": 108
+  }
+]

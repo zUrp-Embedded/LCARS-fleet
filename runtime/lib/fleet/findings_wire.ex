@@ -12,8 +12,8 @@ defmodule Fleet.FindingsWire do
       {"findings":[...]}
       ```
 
-  Rendered inside details for readability. Append the block after Pinning.render so summarizing
-  a long prose verdict cannot drop its machine payload. Parsing only requires a JSON object;
+  Rendered inside details for readability. Append the block after Pinning.render, outside the prose
+  it archives: the rework brief reads the prose back from ops and keeps this block from the review. Parsing only requires a JSON object;
   consumers must revalidate findings.json because humans can edit the review body after posting.
   """
 
@@ -52,6 +52,22 @@ defmodule Fleet.FindingsWire do
   end
 
   def parse(_), do: :none
+
+  @doc """
+  Splits a review body into its prose and its findings block — the LAST one, as `parse/1` reads
+  it: prose that quotes the marker stays prose. No block gives `{body, ""}`.
+  """
+  @spec split(String.t()) :: {String.t(), String.t()}
+  def split(body) when is_binary(body) do
+    case :binary.matches(body, "\n\n<details>\n<summary>" <> @marker) do
+      [] ->
+        {body, ""}
+
+      matches ->
+        {at, _len} = List.last(matches)
+        {binary_part(body, 0, at), binary_part(body, at, byte_size(body) - at)}
+    end
+  end
 
   @doc """
   Shared severity order, weakest first, for comparison with a card's block_at threshold.

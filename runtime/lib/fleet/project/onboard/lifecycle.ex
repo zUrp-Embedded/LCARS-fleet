@@ -7,20 +7,18 @@ defmodule Fleet.Project.Onboard.Lifecycle do
 
   alias Fleet.Forge.Client, as: ForgeClient
   alias Fleet.Forge.Protocol
-  alias Fleet.Project.GitOps
   alias Fleet.Project.Onboard
+  alias Fleet.Project.Onboard.FaceCmd
   alias Fleet.Project.Onboard.Faces
   alias Fleet.Project.Onboard.Repo
 
   require Logger
 
-  # Listing assigns opts[:org] or the first installed catalogue (fallback fleet) to every entry.
-  # It does not read origins: mixed-catalogue directories can be labelled with the wrong repo,
-  # and parking is then queried using that wrong key.
+  # The org of a listed project without an origin: the first installed catalogue (fallback fleet).
   defp listing_org_placeholder do
     case Onboard.installed_orgs() do
       [org | _] -> org
-      [] -> "fleet"
+      [] -> Fleet.Catalogue.bundled_name()
     end
   end
 
@@ -28,6 +26,16 @@ defmodule Fleet.Project.Onboard.Lifecycle do
   Opens a project after checking that all three local directories exist.
   Origins and branch contents are not verified. Closes all parked markers before architect
   ensure; a later close failure leaves earlier markers closed. Returns the common project result.
+
+  An architect killed (by `close`) restarts afresh by itself: the spawn finds its `killed`
+  tombstone, archives its transcripts and wipes its directory. One left by a fleet restart or a
+  crash has no tombstone, and resumes its conversation (`--resume`, same session id).
+
+  `fresh: true` (⚖ capitaine, 2026-10-04) gives the project a NEW architect in every case: once
+  the project is unparked, the running one is stopped and its conversation archived
+  (`Fleet.Spawner.archive_sessions/2`, the same transcript archive, copied before anything is
+  removed) ahead of the usual ensure. What it knows durably lives in its workshop face and on the
+  forge, untouched. The archive directory comes back under `:fresh`.
   """
   @spec open(String.t(), keyword()) :: {:ok, Onboard.result()} | {:error, term()}
   def open(full_name, opts \\ []) when is_binary(full_name) do
@@ -36,10 +44,43 @@ defmodule Fleet.Project.Onboard.Lifecycle do
 
     with :ok <- Onboard.validate_name(name),
          :ok <- require_all_faces_on_machine(full_name, dirs),
-         :ok <- unpark(full_name, opts) do
+         :ok <- unpark(full_name, opts),
+         {:ok, fresh} <- maybe_fresh(full_name, opts) do
       result = Onboard.onboard_result(full_name, dirs, opts)
       Logger.info("ProjectOnboard: #{full_name} opened — architect #{result.architect.status}")
-      {:ok, result}
+      {:ok, if(fresh == :not_asked, do: result, else: Map.put(result, :fresh, fresh))}
+    end
+  end
+
+  defp maybe_fresh(full_name, opts) do
+    if Keyword.get(opts, :fresh, false),
+      do: fresh_architect(full_name, opts),
+      else: {:ok, :not_asked}
+  end
+
+  # A Claude still running would write on into the transcript being archived: stopped, or nothing.
+  defp fresh_architect(full_name, opts) do
+    spawner = Keyword.get(opts, :spawner, Fleet.Spawner)
+
+    case stop_architect(full_name, opts) do
+      stopped when stopped in [:stopped, :none] ->
+        pod_id = Fleet.Project.Architect.pod_id_for(full_name)
+
+        case spawner.archive_sessions(pod_id, opts) do
+          {:ok, dest} ->
+            Logger.info(
+              "ProjectOnboard: #{full_name} — fresh architect, the previous conversation " <>
+                "archived in #{inspect(dest)}"
+            )
+
+            {:ok, %{archived_in: dest}}
+
+          {:error, reason} ->
+            {:error, {:fresh_architect, reason}}
+        end
+
+      :error ->
+        {:error, {:fresh_architect, :architect_not_stopped}}
     end
   end
 
@@ -83,7 +124,8 @@ defmodule Fleet.Project.Onboard.Lifecycle do
 
   @doc """
   Lists sorted directories under code_root, without requiring Git or a project declaration.
-  Uses opts[:org] or the listing placeholder for every repo identity, not its Git origin.
+  A project's repo is opts[:org]/name when an org is given, else the code face's origin (a
+  project lives in its catalogue's org), else the listing placeholder when it has no origin.
 
   Reports the stored card as declared/undeclared/invalid/unreadable, without resolving a
   fallback or recording Declaration reader incidents. A binary pipeline_default is accepted
@@ -133,11 +175,25 @@ defmodule Fleet.Project.Onboard.Lifecycle do
   end
 
   defp describe_project(name, root, opts) do
-    full_name = "#{Keyword.get(opts, :org) || listing_org_placeholder()}/#{name}"
+    full_name = project_full_name(Path.join(root, name), name, opts)
 
     %{"name" => name, "repo" => full_name}
     |> Map.merge(declaration_facts(Path.join(root, name)))
     |> Map.merge(parked_state(full_name, opts))
+  end
+
+  # Only the face's own repository is read: `git -C` on a directory without `.git` climbs to an
+  # enclosing repository and would name that one.
+  defp project_full_name(dir, name, opts) do
+    with nil <- Keyword.get(opts, :org),
+         true <- File.exists?(Path.join(dir, ".git")),
+         {:ok, full_name} <- Repo.origin_full_name(dir, []),
+         [org, repo] when org != "" and repo != "" <- String.split(full_name, "/") do
+      full_name
+    else
+      org when is_binary(org) -> "#{org}/#{name}"
+      _ -> "#{listing_org_placeholder()}/#{name}"
+    end
   end
 
   defp declaration_facts(proj_dir) do
@@ -278,7 +334,8 @@ defmodule Fleet.Project.Onboard.Lifecycle do
 
       proj = nuke_if_is(full_name, dirs.code, opts)
       ops = nuke_if_is(full_name, dirs.ops, opts)
-      workshop = nuke_if_is(full_name, dirs.workshop, opts)
+      # The workshop face is its architect's repository, and the architect is still up here.
+      workshop = nuke_if_is(full_name, dirs.workshop, Keyword.put(opts, :face_sandbox, true))
 
       architect =
         if :removed in [proj, ops, workshop],
@@ -306,30 +363,31 @@ defmodule Fleet.Project.Onboard.Lifecycle do
 
   defp nuke_if_is(full_name, dir, opts) do
     if File.exists?(dir),
-      do: nuke_proven(full_name, dir, Repo.origin_full_name(dir, opts)),
+      do: nuke_proven(full_name, dir, Repo.origin_full_name(dir, opts), opts),
       else: :absent
   end
 
-  defp nuke_proven(full_name, dir, {:ok, origin}) when origin == full_name, do: remove_proven(dir)
+  defp nuke_proven(full_name, dir, {:ok, origin}, opts) when origin == full_name,
+    do: remove_proven(dir, opts)
 
-  defp nuke_proven(full_name, dir, {:ok, _elsewhere}),
+  defp nuke_proven(full_name, dir, {:ok, _elsewhere}, _opts),
     do: keep_unproven(full_name, dir, "its git origin does not resolve to #{full_name}")
 
-  defp nuke_proven(full_name, dir, {:error, _no_origin}) do
-    if empty_debris?(dir) do
+  defp nuke_proven(full_name, dir, {:error, _no_origin}, opts) do
+    if empty_debris?(dir, opts) do
       Logger.info(
         "ProjectOnboard: DELETE #{full_name} — removed #{dir}: no git origin and provably empty " <>
           "(no commit, nothing beside .git) — onboard debris, never a project"
       )
 
-      remove_proven(dir)
+      remove_proven(dir, opts)
     else
       keep_unproven(full_name, dir, "it has no readable git origin and is not empty")
     end
   end
 
-  defp remove_proven(dir) do
-    case Faces.nuke_dir(dir) do
+  defp remove_proven(dir, opts) do
+    case Faces.nuke_dir(dir, Keyword.take(opts, [:face_sandbox])) do
       :ok -> :removed
       {:error, _} -> :removal_incomplete
     end
@@ -344,12 +402,15 @@ defmodule Fleet.Project.Onboard.Lifecycle do
     :kept_identity_unproven
   end
 
-  defp empty_debris?(dir), do: no_commit?(dir) and bare_of_content?(dir)
+  defp empty_debris?(dir, opts), do: no_commit?(dir, opts) and bare_of_content?(dir)
 
-  defp no_commit?(dir) do
-    case GitOps.read(["-C", dir, "rev-list", "-n", "1", "--all"]) do
+  # Git's own refusal (no repository) counts as no commit; the face's sandbox failing proves
+  # nothing, and a face is never removed on it.
+  defp no_commit?(dir, opts) do
+    case FaceCmd.read(dir, ["rev-list", "-n", "1", "--all"], opts) do
       {:ok, out} -> out == ""
-      {:error, _} -> true
+      {:error, {:git_failed, _, _, _}} -> true
+      {:error, _} -> false
     end
   end
 
@@ -391,14 +452,12 @@ defmodule Fleet.Project.Onboard.Lifecycle do
     end
   rescue
     e ->
-      Logger.warning(
-        "ProjectOnboard: delete could not stop architect #{full_name}: #{inspect(e)}"
-      )
+      Logger.warning("ProjectOnboard: could not stop architect #{full_name}: #{inspect(e)}")
 
       :error
   catch
     :exit, _ ->
-      Logger.warning("ProjectOnboard: delete architect stop exited (#{full_name})")
+      Logger.warning("ProjectOnboard: architect stop exited (#{full_name})")
       :error
   end
 

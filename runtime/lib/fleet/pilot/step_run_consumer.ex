@@ -21,13 +21,29 @@ defmodule Fleet.Pilot.StepRunConsumer do
   eventual forge result. Replay is a boot message, not a periodic retry or a guarantee
   of beating orphan reclamation. Evaluation continuations are not journaled here.
 
+  A producer whose mapped step has a gate that judges declared outputs is judged on a view of its
+  delivered commit (view_fun, default `Fleet.Workflow.StepOutputs.view/3`; for a gate that cites
+  the doc bound, bound_view_fun, default `Fleet.Workflow.DocBound.view/3`), taken in a task of the
+  completion supervisor, never in the singleton; the completion resumes on the view's message,
+  and the publication is then bound to the viewed commit. The view comes before publication: it
+  lengthens the time between the end of the work item and the PR, when reclamation may already
+  read the issue as orphaned. A view is taken once: taken again after reclamation, it could read
+  the HEAD of the next run. A view or a publication the engine cannot take judges nothing and
+  bills nothing: a passing cause is left to reclamation, three times in a row on an issue at most
+  (the streak lives in this process, a taken delivery ends it); a lasting one, or the third,
+  freezes the issue to the architect (`Fleet.Pilot.DeliveryUnavailable`, TerminalEscalation).
+  Either way the journaled completion goes at once, as does a replay whose workspace is gone:
+  replayed, it would view the HEAD of whatever ran since. A view refused on the pod's repository
+  judges the outputs absent.
+  `maybe_complete/2` takes no view: it judges what the payload carries.
+
   Seams include repo/remote, forge_client/forge_opts, role_emails (default ForgeIdentity),
-  loader, deliverable/deliverable_mode_fun, completer, task_queue, spawner and wake_recovery.
-  subscribe defaults true. ops_root affects gate-trace pinning here, not all completer calls.
-  escalate_fun reports stuck architect drains; gate_eval_ttl_ms/sweep_ms bound dated RAM contexts.
-  step_run_runner nil runs synchronously; production injects offload_async. Arity 2 carries
-  death metadata, arity 1 does not. Offload can fall back inline; gates/resolution before
-  the closure still run in the singleton.
+  loader, deliverable/deliverable_mode_fun, completer, task_queue, spawner, wake_recovery and
+  view_fun. subscribe defaults true. ops_root affects gate-trace pinning here, not all completer
+  calls. escalate_fun reports stuck architect drains; gate_eval_ttl_ms/sweep_ms bound dated RAM
+  contexts. step_run_runner nil runs synchronously; production injects offload_async. Arity 2
+  carries death metadata, arity 1 does not. Offload can fall back inline; gates/resolution before
+  the closure still run in the singleton, and may call the forge (markers, budget reads).
   """
 
   use GenServer
@@ -37,13 +53,15 @@ defmodule Fleet.Pilot.StepRunConsumer do
   alias Fleet.EventRouter.Bus
   alias Fleet.Opts
   alias Fleet.Pilot.CompletionOutbox
+  alias Fleet.Pilot.DeliveryUnavailable
 
   alias Fleet.Pilot.StepRunConsumer.GateEngine
   alias Fleet.Pilot.StepRunConsumer.GatekeeperEscalation
   alias Fleet.Pilot.StepRunConsumer.StepRunBuild
   alias Fleet.Pilot.StepRunConsumer.TerminalEscalation
   alias Fleet.Pilot.StepRunConsumer.Verdict
-  alias Fleet.Pilot.StepRunConsumer.VerdictCorrection
+  alias Fleet.Shutdown.Quiesce
+  alias Fleet.Workflow.Deliverable
 
   defstruct [
     :repo,
@@ -59,7 +77,13 @@ defmodule Fleet.Pilot.StepRunConsumer do
     :spawner,
     :wake_recovery,
     :escalate_fun,
+    :view_fun,
+    :bound_view_fun,
     ops_root: nil,
+    # The code faces' root, where a project's `.lcars.json` (its doc bound) is read.
+    code_root: nil,
+    # {repo, n} => engine unavailabilities in a row (view or publication), until a delivery goes.
+    unavailable: %{},
     gate_evals: %{},
     gate_eval_ttl_ms: nil,
     gate_eval_sweep_ms: nil,
@@ -130,6 +154,11 @@ defmodule Fleet.Pilot.StepRunConsumer do
       wake_recovery: Keyword.get(opts, :wake_recovery, &Fleet.Pilot.WakeRecovery.wake/3),
       escalate_fun:
         Keyword.get(opts, :escalate_fun, &Fleet.Pilot.IncidentRegistry.escalate_gated/5),
+      # The view of a producer's delivered commit, for a gate that judges declared outputs.
+      view_fun: Keyword.get(opts, :view_fun, &Fleet.Workflow.StepOutputs.view/3),
+      # The view of a producer's delivered commit measured against its project's doc bound.
+      bound_view_fun: Keyword.get(opts, :bound_view_fun, &Fleet.Workflow.DocBound.view/3),
+      code_root: Keyword.get(opts, :code_root),
       gate_evals: %{},
       gate_eval_ttl_ms: Keyword.get(opts, :gate_eval_ttl_ms, @gate_eval_ttl_ms),
       gate_eval_sweep_ms: Keyword.get(opts, :gate_eval_sweep_ms, @gate_eval_sweep_ms),
@@ -172,7 +201,27 @@ defmodule Fleet.Pilot.StepRunConsumer do
 
   @impl GenServer
   def handle_info(%Event{source: :spawner, type: :"pod.completed", payload: p}, state) do
-    Fleet.Shutdown.Quiesce.busy(fn -> handle_pod_completed(p, state) end)
+    Quiesce.busy(fn -> handle_pod_completed(p, state) end)
+  end
+
+  def handle_info({:delivery_view, p, job, result}, state) do
+    Quiesce.busy(fn -> resume_with_view(p, job, result, state) end)
+  end
+
+  # The publication's word on the engine, sent back by its completion (the completer has logged
+  # the unavailability and its kind), stamped with the time its run began.
+  def handle_info({:delivery_unavailable, repo, n, role, reason, began}, state) do
+    Quiesce.busy(fn ->
+      transient? = Deliverable.transient_unavailability?(reason)
+      run_state = if is_binary(repo), do: %{state | repo: repo}, else: state
+      {:noreply, engine_unavailable(n, role, reason, transient?, run_state, began, state)}
+    end)
+  end
+
+  # A delivery taken ends the streak; a run that began before it and fails later is not counted.
+  def handle_info({:delivery_taken, repo, n, began}, state) do
+    entry = %{streak: 0, at: System.monotonic_time(:millisecond), taken: began}
+    {:noreply, %{state | unavailable: Map.put(state.unavailable, {repo, n}, entry)}}
   end
 
   def handle_info(
@@ -223,7 +272,10 @@ defmodule Fleet.Pilot.StepRunConsumer do
       )
     end
 
-    {:noreply, %{state | gate_evals: Map.new(kept)}}
+    # The streaks past their window count for nothing any more: they go with the expired evals.
+    streaks = Map.reject(state.unavailable, fn {_key, entry} -> not recent?(entry, now) end)
+
+    {:noreply, %{state | gate_evals: Map.new(kept), unavailable: streaks}}
   end
 
   def handle_info(%Event{}, state), do: {:noreply, state}
@@ -261,12 +313,256 @@ defmodule Fleet.Pilot.StepRunConsumer do
 
   # Journal before processing. Returned journal errors allow completion to continue;
   # purge sees the runner's return, which may be admission rather than forge completion.
+  # A producer whose gate judges declared outputs first needs a view of its delivered commit: the
+  # view is taken off the singleton and the completion resumes when it comes back.
+  # Only the engine sets payload["delivered"], from a view it took itself.
   defp handle_pod_completed(p, state) do
+    p = Map.delete(p, "delivered")
     _ = journalise_completion(p)
 
+    case view_job(p, state) do
+      :none -> complete(p, state)
+      {:view, job} -> start_view(p, job, state)
+      {:gone, job} -> view_gone(p, job, state)
+      {:unavailable, job, reason} -> view_unavailable(p, job, reason, state)
+    end
+  end
+
+  defp complete(p, state) do
     outcome = maybe_complete(p, state)
     _ = purge_outbox(p, outcome)
     completion_reply(p, outcome, state)
+  end
+
+  # Only a producer's mapped worker step whose gate judges declared outputs is viewed
+  # (GateEngine.judged_outputs/2); every other completion goes straight on.
+  defp view_job(p, state) do
+    with false <- Map.has_key?(p, "workflow_map_id"),
+         true <- project_payload?(p),
+         {:ok, n} <- parse_issue_number(p["issue_id"]),
+         run_state = step_run_state(p, state),
+         {:ok, true} <- producer?(p["role"], p, run_state),
+         false <- blocked_producer?(p),
+         {:ok, judged} <- judged_view(p, run_state) do
+      job = Map.merge(%{n: n, repo: run_state.repo, workspace: p["workspace"]}, judged)
+
+      cond do
+        not File.dir?(job.workspace) ->
+          {:gone, job}
+
+        is_binary(run_state.remote) and run_state.remote != "" ->
+          {:view, Map.put(job, :remote, run_state.remote)}
+
+        true ->
+          {:unavailable, job, {:options, {:remote, run_state.remote}}}
+      end
+    else
+      _ -> :none
+    end
+  end
+
+  # What the gate judges on the delivered commit: declared outputs (`patterns`), or the project's
+  # doc bound (`bound`, read now — the declaration as `main` has it). A view is one or the other:
+  # a forced-merge card declaring outputs is refused at publish (`Loader`); any other step citing
+  # both is viewed for its outputs, and its bound fact stays false — fail-closed.
+  defp judged_view(p, run_state) do
+    seams = gate_seams(run_state)
+
+    case GateEngine.judged_outputs(p, seams) do
+      [_ | _] = patterns ->
+        {:ok, %{patterns: patterns}}
+
+      _ ->
+        if GateEngine.judges_bound?(p, seams),
+          do: {:ok, %{bound: read_doc_bound(run_state)}},
+          else: :none
+    end
+  end
+
+  defp read_doc_bound(run_state) do
+    opts = if run_state.code_root, do: [code_root: run_state.code_root], else: []
+    Fleet.Project.Declaration.doc_bound(run_state.repo, opts)
+  end
+
+  defp blocked_producer?(p),
+    do: TerminalEscalation.blocked_flag?(Verdict.unwrap_worker_envelope(p["result"] || %{}))
+
+  # The view runs in a task of the completion supervisor, never in the singleton: the pod decides
+  # how long fetching its repository takes. The task counts as an in-flight completion for the
+  # drain; a view lost with its node leaves the journaled completion to the next replay. Without
+  # the supervisor it runs inline, said.
+  defp start_view(p, job, state) do
+    consumer = self()
+    funs = {state.view_fun, state.bound_view_fun}
+
+    # The view fetches the pod's workspace, as the publication does: it owns the ticket and the pod
+    # while it runs (`Fleet.Pilot.CompletionsInFlight`), inline fallback included.
+    run = fn ->
+      view =
+        Fleet.Pilot.CompletionsInFlight.track(job.repo, job.n, p["pod_id"], fn ->
+          safe_view(funs, job)
+        end)
+
+      send(consumer, {:delivery_view, p, job, view})
+    end
+
+    case start_task(run) do
+      {:ok, _pid} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "StepRunConsumer: view task NOT started (#{inspect(reason)}) — the view of " <>
+            "#{job.repo}##{job.n} runs in the singleton"
+        )
+
+        run.()
+    end
+
+    {:noreply, state}
+  end
+
+  defp start_task(run) do
+    Task.Supervisor.start_child(@step_run_task_supervisor, run)
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  # A view that raises, or answers in another shape, is the engine's failure, never a verdict on
+  # the pod.
+  defp safe_view({view_fun, bound_view_fun}, job) do
+    taken =
+      case job do
+        %{bound: bound} -> bound_view_fun.(job.workspace, job.remote, bound)
+        %{patterns: patterns} -> view_fun.(job.workspace, job.remote, patterns)
+      end
+
+    case taken do
+      {:ok, %{} = view} -> {:ok, view}
+      {:error, _} = refused -> refused
+      other -> {:error, {:delivery_unavailable, {:view_malformed, inspect(other, limit: 5)}}}
+    end
+  rescue
+    e -> {:error, {:delivery_unavailable, {:view_raised, Exception.message(e)}}}
+  catch
+    kind, reason ->
+      {:error, {:delivery_unavailable, {:view_raised, {kind, inspect(reason, limit: 5)}}}}
+  end
+
+  defp resume_with_view(p, _job, {:ok, view}, state),
+    do: complete(Map.put(p, "delivered", view), state)
+
+  defp resume_with_view(p, job, {:error, {:delivery_unavailable, reason}}, state),
+    do: view_unavailable(p, job, reason, state)
+
+  # What the pod's repository holds was refused: its outputs are judged absent, on its account.
+  defp resume_with_view(p, job, {:error, reason}, state) do
+    Logger.warning(
+      "StepRunConsumer: the delivery of #{job.repo}##{job.n} was refused " <>
+        "(#{DeliveryUnavailable.redacted(reason)}) — its declared outputs are judged absent"
+    )
+
+    complete(Map.put(p, "delivered", %{"error" => DeliveryUnavailable.kind(reason)}), state)
+  end
+
+  # The engine could not take the view: nothing is judged and nothing counts against the pod, and
+  # the journaled completion goes in every case — replayed later, it would view the HEAD of
+  # whatever ran since. Then as for a publication (`engine_unavailable/7`).
+  defp view_unavailable(p, job, reason, state) do
+    _ = CompletionOutbox.delete(p)
+
+    transient? =
+      DeliveryUnavailable.log("StepRunConsumer", "view of the delivery", job.repo, job.n, reason) ==
+        :transient
+
+    {:noreply,
+     engine_unavailable(
+       job.n,
+       p["role"],
+       reason,
+       transient?,
+       step_run_state(p, state),
+       :current,
+       state
+     )}
+  end
+
+  @unavailable_streak 3
+  # A streak older than this began before whatever happened since: it starts again.
+  @streak_window_ms 6 * 3_600_000
+
+  # The engine could not take n's delivery (its view or its publication; the pod's work is not in
+  # question and its brake counts nothing). What may clear on its own is left to reclamation, which
+  # dispatches the issue again once its lock is an orphan — @unavailable_streak times in a row at
+  # most, within @streak_window_ms. What will not, or what did not clear in that many runs,
+  # freezes the issue to the architect, the human's channel to the fleet: `lcars-awaits-arch`
+  # stops dispatch instead of running pod after pod on a machine that cannot deliver. A freeze
+  # that fails is logged by the completion runner and the issue follows reclamation (no notice
+  # reaches the issue then: the engine's log says it).
+  #
+  # The streak lives in this process, the consumer of this node: a restart, or a message lost with
+  # a consumer that died meanwhile, begins it again, still bounded. A completed run that went on
+  # to rework, or a publication whose route failed after it, does not end it or ends it: what
+  # ends it is complete_pr's `{:ok, _}`. The result of a run that began before the last delivery
+  # taken (`began`, `:current` for the view, which belongs to the run under way) is not counted: a
+  # slow run's late failure does not freeze an issue delivered since.
+  defp engine_unavailable(n, role, reason, transient?, run_state, began, state) do
+    key = {run_state.repo, n}
+    now = System.monotonic_time(:millisecond)
+    entry = Map.get(state.unavailable, key)
+
+    if superseded?(entry, began) do
+      state
+    else
+      streak = if recent?(entry, now), do: entry.streak + 1, else: 1
+      count_or_freeze(key, streak, now, entry, {n, role, reason, transient?, run_state}, state)
+    end
+  end
+
+  defp superseded?(%{taken: taken}, began) when is_integer(taken) and is_integer(began),
+    do: began < taken
+
+  defp superseded?(_entry, _began), do: false
+
+  defp recent?(%{at: at}, now), do: now - at < @streak_window_ms
+  defp recent?(nil, _now), do: false
+
+  defp count_or_freeze(key, streak, now, entry, {n, role, reason, transient?, run_state}, state) do
+    if transient? and streak < @unavailable_streak do
+      kept = %{streak: streak, at: now, taken: entry && entry.taken}
+      %{state | unavailable: Map.put(state.unavailable, key, kept)}
+    else
+      if transient?,
+        do:
+          Logger.error(
+            "StepRunConsumer: #{inspect(run_state.repo)}##{n} — the engine could not take its " <>
+              "delivery #{streak} times in a row (#{DeliveryUnavailable.redacted(reason)}): " <>
+              "frozen to the architect rather than dispatched again"
+          )
+
+      _ =
+        TerminalEscalation.freeze_to_arch(
+          n,
+          role,
+          :delivery_unavailable,
+          DeliveryUnavailable.body(reason),
+          terminal_seams(run_state)
+        )
+
+      %{state | unavailable: Map.delete(state.unavailable, key)}
+    end
+  end
+
+  # A journaled completion replayed after its pod's workspace went: nothing is left to view, and
+  # judging nothing would bill the pod for the engine's delay. The issue follows reclamation.
+  defp view_gone(p, job, state) do
+    Logger.warning(
+      "StepRunConsumer: completion of #{job.repo}##{job.n} dropped — its workspace " <>
+        "#{job.workspace} is gone, nothing to view; the issue follows reclamation"
+    )
+
+    _ = CompletionOutbox.delete(p)
+    {:noreply, state}
   end
 
   defp journalise_completion(p) do
@@ -290,6 +586,11 @@ defmodule Fleet.Pilot.StepRunConsumer do
   defp purge_outbox(p, {:ok, _}), do: CompletionOutbox.delete(p)
   defp purge_outbox(p, {:skip, _}), do: CompletionOutbox.delete(p)
   defp purge_outbox(p, {:escalate, _, _}), do: CompletionOutbox.delete(p)
+  # The engine could not take the publication: this process counts it and freezes when it must
+  # (`engine_unavailable/7`); replayed, it would be counted again.
+  defp purge_outbox(p, {:error, {:publish, {:delivery_unavailable, _}}}),
+    do: CompletionOutbox.delete(p)
+
   defp purge_outbox(_p, _outcome), do: :ok
 
   defp completion_reply(_p, {:ok, _outcome}, state), do: {:noreply, state}
@@ -356,6 +657,57 @@ defmodule Fleet.Pilot.StepRunConsumer do
 
   defp arch_escalation_resolved?(_), do: false
 
+  # An abandoned MANDATE is its org's to re-issue (`Fleet.Pilot.ArchWake.owner/2`): the org's lead
+  # is told, never the member's architect, which told to rewrite it would rewrite the org's norm.
+  # Whoever cannot be told is the project's architect, as ever: the ticket is closed already, this
+  # is news, not a gesture. Public for its witness: the abandon path's full fixture is the gate
+  # test's, which is async.
+  @doc false
+  @spec abandon_notice(String.t(), pos_integer(), String.t(), String.t()) ::
+          {{:architect, String.t()} | {:pod, String.t()}, String.t()}
+  def abandon_notice(repo, n, trace, arch_trace) do
+    case Fleet.Pilot.ArchWake.owner(repo, n) do
+      {:ok, {:org, _meta}} ->
+        org_abandon_notice(repo, n, trace)
+
+      {:ok, _repo} ->
+        {{:architect, repo}, arch_trace}
+
+      # Its provenance unread: it may be the org's. Told, but never invited to rewrite it.
+      :skip ->
+        {{:architect, repo},
+         "**Architecte** — brief ABANDONNÉ par le juge. " <>
+           trace <>
+           " (Non récupérable. Ce ticket est peut-être un MANDAT de ton org — sa provenance n'a pu " <>
+           "être lue : ne le ré-émets pas toi-même, dis-le à ton humain.)"}
+    end
+  end
+
+  defp org_abandon_notice(repo, n, trace) do
+    notice =
+      "**Org** — le MANDAT `#{repo}##{n}` a été ABANDONNÉ par le juge du membre. " <>
+        trace <>
+        " (Non récupérable ; ré-émets un mandat corrigé si besoin : `org_issue_create` vers " <>
+        "`#{repo}`.)"
+
+    case Fleet.Project.Org.lead_pod_id() do
+      {:ok, pod_id} ->
+        {{:pod, pod_id}, notice}
+
+      # No lead resolves: the member's architect hears the news, never the invitation to rewrite.
+      {:error, _} ->
+        {{:architect, repo},
+         "**Architecte** — un MANDAT de l'org (`#{repo}##{n}`) a été ABANDONNÉ par le juge. " <>
+           trace <> " (Non récupérable. Ne le ré-émets pas toi-même : dis-le à ton humain.)"}
+    end
+  end
+
+  defp kick_told(spawner, {{:architect, repo}, notice}),
+    do: TerminalEscalation.kick_architect(spawner, repo, notice)
+
+  defp kick_told(spawner, {{:pod, pod_id}, notice}),
+    do: TerminalEscalation.kick_pod(spawner, pod_id, "org lead", notice)
+
   defp drain_awaits_arch(%Event{payload: payload}, state) do
     meta = Map.get(payload, :metadata) || Map.get(payload, "metadata") || %{}
     repo = Map.get(meta, "repo")
@@ -363,7 +715,7 @@ defmodule Fleet.Pilot.StepRunConsumer do
     forge = state.forge_client || Fleet.Forge.Client
 
     if is_binary(repo) and is_integer(number) do
-      case forge.remove_label(repo, number, Fleet.Labels.awaits_arch(), state.forge_opts) do
+      case remove_await_labels(forge, repo, number, state.forge_opts) do
         {:ok, _} ->
           Logger.info(
             "StepRunConsumer: awaits-arch drained on #{repo}##{number} (arch resolved) → poller serves the next"
@@ -379,6 +731,14 @@ defmodule Fleet.Pilot.StepRunConsumer do
     end
 
     :ok
+  end
+
+  # The wait's kind goes first: a kind left behind would mislabel the ticket's next wait.
+  defp remove_await_labels(forge, repo, number, forge_opts) do
+    with {:ok, _} <-
+           forge.remove_label(repo, number, Fleet.Labels.awaits_arch_redirect(), forge_opts) do
+      forge.remove_label(repo, number, Fleet.Labels.awaits_arch(), forge_opts)
+    end
   end
 
   # Report a stuck drain with target-keyed gating; unknown targets share one signature.
@@ -484,11 +844,10 @@ defmodule Fleet.Pilot.StepRunConsumer do
       else: {:error, reason}
   end
 
+  # A viewed producer carries payload["delivered"]: its gate judges the files of that commit, and
+  # the publication pushes that commit or nothing (`expected_head`, StepRunBuild).
   defp run_step_run_classified(payload, n, role, is_producer?, state) do
-    if is_producer? and
-         TerminalEscalation.blocked_flag?(
-           Verdict.unwrap_worker_envelope(payload["result"] || %{})
-         ) do
+    if is_producer? and blocked_producer?(payload) do
       TerminalEscalation.escalate_blocked_producer(payload, n, role, terminal_seams(state))
     else
       case GateEngine.resolve_next(payload, n, gate_seams(state), is_producer?) do
@@ -499,7 +858,9 @@ defmodule Fleet.Pilot.StepRunConsumer do
           {:escalate, corr, eval_ctx}
 
         {:judge_verdict, decision, trace, ctx} ->
-          apply_verdict(decision, trace, ctx, state)
+          # The judge wrote this trace: its account authors the archive. resume_gate's trace is
+          # the gatekeeper's, filed under this judge's ref: it carries no author, so the system.
+          apply_verdict(decision, trace, Map.put(ctx, :trace_author, ctx.role), state)
 
         {:ok, intent, {next_assignee, next_step}} ->
           complete_business_step_run(
@@ -574,19 +935,61 @@ defmodule Fleet.Pilot.StepRunConsumer do
 
   defp run_sync(fun), do: fun.()
 
-  # The caller supplies a named route; execution/building is deferred together.
+  # The caller supplies a named route; execution/building is deferred together. The runner may
+  # run it in a task: what the publication says of the engine comes back to this process, which
+  # counts it (`engine_unavailable/7`), with the time the run began.
   defp complete_business_step_run(payload, n, role, route, state, producer?) do
-    run_completion(state, "##{n}", %{pod_id: payload["pod_id"], issue: n}, fn ->
-      case StepRunBuild.build(payload, n, role, route, build_seams(state), producer?) do
-        {:error, _} = err ->
-          err
+    consumer = self()
+    began = System.monotonic_time(:millisecond)
 
-        step_run when is_map(step_run) ->
-          hc_opts = completer_opts(state) |> Opts.maybe_put(:deliverable, state.deliverable)
-          state.step_run_completer.complete_pr(step_run, hc_opts)
-      end
+    # The completion owns its ticket and its pod while it runs (`CompletionsInFlight`): the result
+    # is submitted, the task queue no longer counts it, and its publication still reads the pod's
+    # workspace.
+    run_completion(state, "##{n}", %{pod_id: payload["pod_id"], issue: n}, fn ->
+      Fleet.Pilot.CompletionsInFlight.track(state.repo, n, payload["pod_id"], fn ->
+        build_and_complete(payload, {n, role, route, producer?}, state, {consumer, began})
+      end)
     end)
   end
+
+  defp build_and_complete(payload, {n, role, route, producer?}, state, {consumer, began}) do
+    case StepRunBuild.build(payload, n, role, route, build_seams(state), producer?) do
+      {:error, _} = err ->
+        err
+
+      step_run when is_map(step_run) ->
+        hc_opts = completer_opts(state) |> Opts.maybe_put(:deliverable, state.deliverable)
+
+        step_run
+        |> state.step_run_completer.complete_pr(hc_opts)
+        |> tell_delivery(consumer, {state.repo, n, role, began})
+        |> offer_if_frozen(n, state)
+    end
+  end
+
+  defp tell_delivery(
+         {:error, {:publish, {:delivery_unavailable, reason}}} = err,
+         to,
+         {repo, n, role, began}
+       ) do
+    send(to, {:delivery_unavailable, repo, n, role, reason, began})
+    err
+  end
+
+  defp tell_delivery({:ok, _} = ok, to, {repo, n, _role, began}) do
+    send(to, {:delivery_taken, repo, n, began})
+    ok
+  end
+
+  defp tell_delivery(other, _to, _run), do: other
+
+  # A juror's unreadable envelope froze its issue to the architect inside the completion.
+  defp offer_if_frozen({:ok, :awaiting_arch} = frozen, n, state) do
+    TerminalEscalation.offer_arch(terminal_seams(state), n, :escalation)
+    frozen
+  end
+
+  defp offer_if_frozen(other, _n, _state), do: other
 
   defp build_seams(state) do
     %StepRunBuild.Seams{
@@ -663,14 +1066,17 @@ defmodule Fleet.Pilot.StepRunConsumer do
          state
        ) do
     # Gate traces use gate-verdicts, separate from deliverable verdicts for the same issue/role.
-    # Pinning may summarize long traces; short ones remain inline.
+    # Long traces are archived and cited after their whole text; short ones remain inline.
     trace =
-      Fleet.Workflow.Pinning.render(trace,
-        work_dir: verdict_work_dir(state),
-        ref: Fleet.Layout.gate_verdict_ref(n, role),
-        kind: "Verdict",
-        label: "gate-verdict",
-        repo: state.repo
+      Fleet.Workflow.Pinning.render(
+        trace,
+        [
+          work_dir: verdict_work_dir(state),
+          ref: Fleet.Layout.gate_verdict_ref(n, role),
+          kind: "Verdict",
+          label: "gate-verdict",
+          repo: state.repo
+        ] ++ trace_author(ctx, state)
       )
 
     case decision do
@@ -703,33 +1109,46 @@ defmodule Fleet.Pilot.StepRunConsumer do
 
         # Notify inside the closure only after successful close, even when runner admission returns early.
         close_with_trace(n, role, arch_trace, state, fn ->
-          TerminalEscalation.kick_architect(state.spawner, state.repo, arch_trace)
+          kick_told(state.spawner, abandon_notice(state.repo, n, trace, arch_trace))
         end)
 
-      # Invalid envelope is a format failure, not an authored refusal. VerdictCorrection owns
-      # its flag/budget and attempts reuse; this point does not prove the judge pod is still alive.
+      # Invalid envelope is a format failure, not an authored refusal. The live judge was already
+      # refused at `submit_result` (MCP, up to its cap): what reaches here freezes to the architect.
       "halt_invalid" ->
-        VerdictCorrection.request(
+        why = Map.get(ctx, :invalid_reason) || "enveloppe `gate-decision.json` invalide"
+
+        TerminalEscalation.freeze_to_arch(
           n,
           role,
-          # Direct and resumed decoding normally provide invalid_reason.
-          Map.get(ctx, :invalid_reason) || "enveloppe `gate-decision.json` invalide",
-          trace,
-          %VerdictCorrection.Seams{
-            repo: state.repo,
-            forge: state.forge_client,
-            forge_opts: state.forge_opts,
-            task_queue: state.task_queue,
-            spawner: state.spawner,
-            terminal: terminal_seams(state)
-          }
+          "halt_invalid",
+          trace <> "\n\nEnveloppe refusée : " <> why,
+          terminal_seams(state),
+          await_origin(ctx)
         )
+
+      # A brief its judge sent back is the architect's to rewrite (within its lineage's cap).
+      "redirect" when is_map_key(ctx, :judge_target) and ctx.judge_target == "brief" ->
+        TerminalEscalation.send_back_brief(n, role, trace, terminal_seams(state))
 
       other ->
         # Freeze through the shared terminal path; avoid a second audit event for the same action.
-        TerminalEscalation.freeze_to_arch(n, role, other, trace, terminal_seams(state))
+        TerminalEscalation.freeze_to_arch(
+          n,
+          role,
+          other,
+          trace,
+          terminal_seams(state),
+          await_origin(ctx)
+        )
     end
   end
+
+  # Which judge froze the ticket, as the arbitration gesture reads it: the brief's judge answers
+  # through the brief (`supersedes`), a step judge of the deliverable through an arbitration. A
+  # context that does not say (a resumed gate) says nothing, and the gesture refuses in doubt.
+  defp await_origin(%{judge_target: "brief"}), do: "brief-judge"
+  defp await_origin(%{judge_target: _}), do: "step-judge"
+  defp await_origin(_ctx), do: nil
 
   defp emit_workflow_map_failed_draft({:workflow_map_load_failed, name, msg}, n, role) do
     case Bus.safe_emit(
@@ -756,6 +1175,12 @@ defmodule Fleet.Pilot.StepRunConsumer do
   end
 
   defp emit_workflow_map_failed_draft(_other_reason, _n, _role), do: :ok
+
+  # Only a trace its judge wrote names an author; any other gate trace stays the system's.
+  defp trace_author(%{trace_author: role}, state),
+    do: [author_role: Fleet.Workflow.OpsObjectSync.author_role(Map.get(state, :repo), role)]
+
+  defp trace_author(_ctx, _state), do: []
 
   # Missing directory leaves trace inline; missing repo cannot name an ops worktree.
   # Directory absence alone does not establish onboarding history.
@@ -820,7 +1245,8 @@ defmodule Fleet.Pilot.StepRunConsumer do
   defp default_role_emails(role) do
     case Fleet.Credentials.ForgeIdentity.for_role(role) do
       {:ok, id} ->
-        Fleet.Credentials.ForgeIdentity.allowed_emails(:git_native, id.author_email)
+        # A native deliverable is the human's work: the human alone commits it.
+        [id.author_email]
 
       {:error, reason} ->
         Logger.warning(

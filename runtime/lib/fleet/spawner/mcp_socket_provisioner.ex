@@ -20,6 +20,15 @@ defmodule Fleet.Spawner.McpSocketProvisioner do
   """
   @callback release_pod_socket(pod_id :: String.t()) :: :ok | {:error, term()}
 
+  @doc """
+  Returns the tool definitions the pod's server serves for `tools`, on the MCP wire
+  (`name`, `description`, `inputSchema`), without touching the pod's socket. Optional: a
+  provider without it leaves the spawner unable to read them, which it treats as unreadable.
+  """
+  @callback served_tools(tools :: [String.t()]) :: {:ok, [map()]} | {:error, term()}
+
+  @optional_callbacks served_tools: 1
+
   # A module atom avoids a compile-time remote call across the spawner/MCP boundary.
   @default_provisioner Fleet.MCP.PodSocketSupervisor
 

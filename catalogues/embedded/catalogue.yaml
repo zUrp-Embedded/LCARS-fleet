@@ -1,0 +1,41 @@
+# Catalogue manifest — declares this directory as an LCARS catalogue root.
+# Contract: Fleet.Catalogue (@moduledoc, SSoT). Read at boot by Fleet.Catalogue.verify!/0.
+#
+# ⚠ `embedded` IS GENERATED. This file is the overlay's replacement of fleet's manifest
+# (`catalogues/embedded-overlay/files/catalogue.yaml`); every other file of `catalogues/embedded/`
+# is fleet's (`runtime/priv/catalogue/`), copied by the generator. Edit the overlay or fleet, then
+# regenerate (`catalogues/README.md`, « Changer embedded ») — never this tree by hand.
+#
+# `api_version` is the contract between THIS catalogue and the runtime that consumes it. It is not a
+# per-file version: a cap-profile still carries no apiVersion, and the schema validating it is still
+# chosen by the code.
+#
+# A root carries, relative to this file, the trees Fleet.Catalogue names (cap_profile/, sp_builder/,
+# workflow/…). `project_template/` is deliberately absent: a project of this catalogue is born from
+# the bundled catalogue's template (`Fleet.Project.Onboard.Scaffold.template_root/1`, fallback).
+
+api_version: 1
+
+# `name` is the catalogue's IDENTITY: the forge org of its projects, and the prefix of its role
+# logins (`embedded_<role>`). The µC family — no operating system between the delivered code and
+# the hardware (bare metal, or an RTOS linked into the binary).
+name: embedded
+
+# La carte qu'un projet prend quand il n'en declare aucune. `embedded` nait sur `code` : la carte
+# `brief-gate` de fleet n'est pas reprise (l'overlay la retire).
+default_card: code
+
+# La BORNE DOC par defaut (`Fleet.Workflow.DocBound`) : ce que la carte `doc` peut changer chez un
+# projet de ce catalogue qui ne declare pas de `doc_bound` dans son `.lcars.json`. Un projet qui en
+# declare une la REMPLACE entierement. Elle n'evolue que par un ticket de lcars-fleet. Le plancher
+# dur (`.lcars.json`, `.gitea/`, consignes du harnais, `.claude`) reste au-dessus d'elle. Le boot
+# refuse une borne invalide (`Fleet.Workflow.CatalogueGuards.validate_doc_bound!/1`).
+#
+# Les valeurs de fleet, reprises telles quelles.
+doc_bound:
+  paths:
+    - "README*"
+    - "*.md"
+    - "docs/**"
+  max_lines: 400
+  max_files: 20

@@ -69,6 +69,20 @@ defmodule Fleet.Pilot.ApplicationStepGuardsTest do
              "probed but not started: #{inspect(MapSet.difference(probed, started) |> MapSet.to_list())}"
   end
 
+  test "the architects' mail is started, and probed, only when an exchange folder is declared" do
+    Application.put_env(:lcars_fleet, :pilot_step_dispatch?, true)
+    Application.put_env(:lcars_fleet, :pilot_forge, base_url: "http://forge.local")
+    Fleet.TestEnv.restore_env_on_exit(:lcars_fleet, :project_architect_exchange_dir)
+
+    Application.delete_env(:lcars_fleet, :project_architect_exchange_dir)
+    refute Fleet.Pilot.ArchMail in Fleet.Pilot.Application.step_children_for_test()
+    refute Keyword.has_key?(Fleet.Pilot.Application.step_rail_processes(), :arch_mail)
+
+    Application.put_env(:lcars_fleet, :project_architect_exchange_dir, "/srv/echanges")
+    assert Fleet.Pilot.ArchMail in Fleet.Pilot.Application.step_children_for_test()
+    assert {:arch_mail, Fleet.Pilot.ArchMail} in Fleet.Pilot.Application.step_rail_processes()
+  end
+
   # Registered name of a supervisor child-spec (the name step_status probes via Process.whereis).
   defp child_name({Task.Supervisor, opts}) when is_list(opts), do: Keyword.fetch!(opts, :name)
   defp child_name({mod, _opts}) when is_atom(mod), do: mod

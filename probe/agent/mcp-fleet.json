@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "probe": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["-c", "exec python3 -I -B \"$HOME/.lcars/superviseur.py\" outils"],
+      "alwaysLoad": true
+    }
+  }
+}

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/10-instruments.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 10 : de quoi je dispose reellement
+# actif — sonde 10 : de quoi je dispose reellement
 #
 # ALWAYS FIRST, and it is not a formality. A diagnostic that assumes its own channels are alive
 # reports nothing and does not say so. Measured on a live starfleet: its MCP bridge was dead (no

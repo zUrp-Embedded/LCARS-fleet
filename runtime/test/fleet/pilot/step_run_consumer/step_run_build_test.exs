@@ -60,6 +60,28 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuildTest do
     end
   end
 
+  # Bench 2004: every PR read « Livrable #N — brique livrée par dev », whatever the ticket.
+  describe "title — the producer's PR carries its ticket's title" do
+    test "the dispatched ticket's title reaches the step_run, controls folded, capped at 255" do
+      route = %{intent: :review, next_assignee: nil, next_step: nil}
+      title = "Pied de page\n« Banc 2004 »" <> String.duplicate("x", 300)
+      payload = %{"pod_id" => "p1", "issue_title" => title}
+
+      step_run = StepRunBuild.build(payload, 9, "engineer", route, seams(NoPrForge))
+      assert String.starts_with?(step_run.title, "Pied de page « Banc 2004 »")
+      assert String.length(step_run.title) == 255
+    end
+
+    test "no title (or a blank one) → no :title key: the completer keeps its default" do
+      route = %{intent: :review, next_assignee: nil, next_step: nil}
+
+      for payload <- [%{"pod_id" => "p1"}, %{"pod_id" => "p1", "issue_title" => "  \n "}] do
+        step_run = StepRunBuild.build(payload, 9, "engineer", route, seams(NoPrForge))
+        refute Map.has_key?(step_run, :title)
+      end
+    end
+  end
+
   defp reviewed_payload(details) do
     %{
       "pod_id" => "p1",

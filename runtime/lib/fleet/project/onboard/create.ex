@@ -4,12 +4,15 @@ defmodule Fleet.Project.Onboard.Create do
 
   Creation scaffolds main and both writer faces. Import clones main without adding a
   declaration or CI files, then creates/clones writer faces and reapplies main protection.
-  Existing local faces may return an idempotent result when convergence checks pass.
+  Existing local faces may return an idempotent result when convergence checks pass. An import
+  whose present faces are all clones of the repo, with others missing, completes the missing ones
+  and never touches the present ones.
   """
 
   alias Fleet.Forge.WriteSpacing
   alias Fleet.Layout
   alias Fleet.Project.Onboard
+  alias Fleet.Project.Onboard.FaceCmd
   alias Fleet.Project.Onboard.Faces
   alias Fleet.Project.Onboard.Refute
   alias Fleet.Project.Onboard.Repo
@@ -154,7 +157,7 @@ defmodule Fleet.Project.Onboard.Create do
     with :ok <- Onboard.admit(org, name, opts),
          :ok <- Refute.refute_store(full_name, opts),
          :ok <- Repo.ensure_catalogue_org_on_forge(org, opts),
-         :ok <- refute_existing_or_converge(full_name, dirs, opts),
+         :ok <- complete_or_refute(full_name, dirs, name, opts),
          :ok <- require_default_branch_main(full_name, opts) do
       case Onboard.finish_import(full_name, dirs, name, opts) do
         {:ok, result} ->
@@ -172,7 +175,65 @@ defmodule Fleet.Project.Onboard.Create do
       end
     else
       {:already_satisfied, result} -> {:ok, result}
+      {:complete, missing} -> complete_import(full_name, dirs, name, missing, opts)
       {:error, _} = err -> err
+    end
+  end
+
+  # A project HALF on the machine: some faces present, every one of them a clone of THIS repo, the
+  # others absent. Measured on LCARS-beta (2026-10-18): the system project's code face is seeded by
+  # the installer (67) while the forge repo is posed by the forge structure (61) with `main` only —
+  # nobody ever made its ops and workshop faces, and import refused on the code face it would have
+  # cloned anyway. The missing faces are made; the present ones are never touched. A present face
+  # that is not ours (a homonym, an unreadable origin) keeps the refusal.
+  defp complete_or_refute(full_name, dirs, name, opts) do
+    faces = [dirs.code, dirs.ops, dirs.workshop]
+    {present, missing} = Enum.split_with(faces, &File.exists?/1)
+
+    if present != [] and missing != [] and Enum.all?(present, &ours?(&1, full_name, dirs, opts)) do
+      with :ok <- require_default_branch_main(full_name, opts) do
+        Logger.info(
+          "ProjectOnboard: #{full_name} half on this machine — completing #{inspect(missing)} " <>
+            "(#{name}); the faces already here stay as they are"
+        )
+
+        {:complete, missing}
+      end
+    else
+      refute_existing_or_converge(full_name, dirs, opts)
+    end
+  end
+
+  defp ours?(dir, full_name, dirs, opts),
+    do:
+      Repo.origin_full_name(dir, Keyword.merge(opts, FaceCmd.for_face(dir, dirs))) ==
+        {:ok, full_name}
+
+  # Compensation undoes only what this pass made: the faces it created and the writer branches it
+  # published. A face that was already here is somebody's, and stays.
+  defp complete_import(full_name, dirs, name, missing, opts) do
+    result =
+      with {:ok, url} <- Repo.repo_url(full_name, opts),
+           :ok <- if(dirs.code in missing, do: Faces.clone_main(url, dirs.code), else: :ok) do
+        case Faces.ensure_writer_faces(full_name, url, dirs, name, opts, missing) do
+          {:ok, published} -> Onboard.lock_and_announce(full_name, dirs, published, opts)
+          {:error, reason, published} -> Faces.undo_published(full_name, published, reason, opts)
+        end
+      end
+
+    case result do
+      {:ok, _} ->
+        result
+
+      {:error, reason} = err ->
+        undone = Map.new(missing, &{&1, Faces.compensate_dir(&1)})
+
+        Logger.warning(
+          "ProjectOnboard: completing #{full_name} FAILED (#{inspect(reason)}) — faces made by " <>
+            "this pass compensated: #{inspect(undone)} #{remote_state(reason)}"
+        )
+
+        err
     end
   end
 
@@ -223,7 +284,8 @@ defmodule Fleet.Project.Onboard.Create do
   defp satisfied_end_state?(full_name, dirs, opts) do
     ours? =
       Enum.all?([dirs.code, dirs.ops, dirs.workshop], fn dir ->
-        Repo.origin_full_name(dir, opts) == {:ok, full_name}
+        Repo.origin_full_name(dir, Keyword.merge(opts, FaceCmd.for_face(dir, dirs))) ==
+          {:ok, full_name}
       end)
 
     # Only explicit true proves publication; an error tuple is truthy in Elixir.

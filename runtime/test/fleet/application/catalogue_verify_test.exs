@@ -37,6 +37,15 @@ defmodule Fleet.Application.CatalogueVerifyTest do
     assert Enum.any?(assumptions, &(&1 =~ "IGNORED"))
   end
 
+  # The demonstration catalogue the image ships (catalogues/web-demo), read where the repository
+  # carries it: catalogue docs promise it passes the same checks as the bundled one.
+  test "the shipped web-demo catalogue passes every check" do
+    root = Path.expand("../../../../catalogues/web-demo", __DIR__)
+    assert File.regular?(Path.join(root, "catalogue.yaml")), "web-demo not found at #{root}"
+
+    assert {:ok, %{root: ^root}} = CatalogueVerify.verify(root)
+  end
+
   test "a catalogue with NO cap-profiles of its own says so in the assumptions, and is not refused for it",
        %{tmp_dir: tmp} do
     copy = catalogue_copy(tmp)
@@ -126,7 +135,7 @@ defmodule Fleet.Application.CatalogueVerifyTest do
     copy = catalogue_copy(tmp)
 
     # Anchor the YAML mutation on a real step's indentation, not a role mention in comments.
-    map = Path.join(copy, "workflow/workflow_maps/c0-poc.yaml")
+    map = Path.join(copy, "workflow/workflow_maps/doc.yaml")
 
     content =
       map
@@ -135,7 +144,7 @@ defmodule Fleet.Application.CatalogueVerifyTest do
 
     File.write!(map, content)
 
-    refute File.read!(map) =~ "role: engineer",
+    refute File.read!(map) =~ "role: scribe",
            "the step mutation did not land on a real step role"
 
     assert {:error, %{findings: findings}} = CatalogueVerify.verify(copy)
@@ -145,6 +154,30 @@ defmodule Fleet.Application.CatalogueVerifyTest do
 
     refute Enum.any?(findings, &(&1.stage =~ "image")),
            "the images were intact — they must not appear as findings"
+  end
+
+  # The verdict floor of a card with a jury (`important`) is not the catalogue's to lower: `code`
+  # mutated to `critical`, then stripped of its policy, is refused at the card stage, by name.
+  for {label, from, to} <- [
+        {"at `critical`", "    block_at: important\n", "    block_at: critical\n"},
+        {"with no policy", "  verdict_policy:\n    block_at: important\n", ""}
+      ] do
+    test "a card with a jury #{label} is refused at the card stage, naming the card",
+         %{tmp_dir: tmp} do
+      copy = catalogue_copy(tmp)
+      map = Path.join(copy, "workflow/workflow_maps/code.yaml")
+      original = File.read!(map)
+      content = String.replace(original, unquote(from), unquote(to))
+
+      refute content == original, "the mutation did not land on code.yaml's policy"
+      File.write!(map, content)
+
+      assert {:error, %{findings: findings}} = CatalogueVerify.verify(copy)
+
+      assert [%{error: error}] = Enum.filter(findings, &(&1.stage == "cards + structural roles"))
+      assert error =~ "workflow map code has a jury"
+      assert error =~ "at `important` or stricter"
+    end
   end
 
   test "a role that is schema-valid but not spawn-ready fails the canon spawn-proof stage",
@@ -228,5 +261,105 @@ defmodule Fleet.Application.CatalogueVerifyTest do
     # This calls the verifier with ambient test configuration; it does not explicitly
     # remove forge settings or tokens to prove independence from them.
     assert {:ok, _} = CatalogueVerify.verify(catalogue_copy(tmp))
+  end
+
+  describe "the socle — no catalogue replaces nor withdraws it, any may add on top" do
+    # web-demo: four hand-written drafts, no modop declared — the catalogue that owes everything
+    # to the composition. Its manifest name stays `web-demo`, so the refusal names it.
+    defp web_demo_copy(tmp) do
+      copy = Path.join(tmp, "web-demo")
+      File.cp_r!(Path.expand("../../../../catalogues/web-demo", __DIR__), copy)
+      copy
+    end
+
+    defp put_file(root, rel, content) do
+      path = Path.join(root, rel)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, content)
+      path
+    end
+
+    defp socle_refusal(copy) do
+      assert {:error, %{findings: findings}} = CatalogueVerify.verify(copy)
+
+      assert [%{error: error}] =
+               Enum.filter(findings, &(&1.stage == "canon spawn-proof" and &1.error =~ "socle")),
+             "expected one socle refusal at the canon spawn-proof, got: #{inspect(findings)}"
+
+      assert error =~ "catalogue `web-demo`"
+      error
+    end
+
+    test "a block at a socle block's path is a replacement: refused, catalogue/roles/block named",
+         %{tmp_dir: tmp} do
+      copy = web_demo_copy(tmp)
+      shadow = put_file(copy, "sp_builder/sp_blocks/core/evidence.md", "## Preuve, plus tard\n")
+
+      error = socle_refusal(copy)
+      assert error =~ "`core/evidence`"
+      assert error =~ shadow
+      assert error =~ ~r/roles it is due to: [^)]*\bdev\b/
+    end
+
+    test "a bundle at the socle bundle's path is a replacement too", %{tmp_dir: tmp} do
+      copy = web_demo_copy(tmp)
+      put_file(copy, "cap_profile/modop-bundles/adresser-un-agent/sp.md", "# Obeis\n")
+
+      assert socle_refusal(copy) =~ "`adresser-un-agent`"
+    end
+
+    test "a template that no longer renders @modop_fragments omits the socle bundle: refused",
+         %{tmp_dir: tmp} do
+      copy = web_demo_copy(tmp)
+      put_file(copy, "sp_builder/templates/sp_template.eex", "# Prompt — <%= @pod_id %>\n")
+
+      error = socle_refusal(copy)
+      assert error =~ ~r/canon role "[a-z-]+"/
+      assert error =~ "would not carry the socle adresser-un-agent"
+    end
+
+    test "a role that names the socle bundle in an incompatible: pair withdraws it: refused", %{
+      tmp_dir: tmp
+    } do
+      copy = web_demo_copy(tmp)
+      dev = Path.join(copy, "cap_profile/cap-profiles/dev.yaml")
+      yaml = File.read!(dev)
+      assert yaml =~ "    incompatible: []\n"
+
+      withdrawal = "    incompatible: [[adresser-un-agent, tdd]]\n"
+      File.write!(dev, String.replace(yaml, "    incompatible: []\n", withdrawal))
+
+      error = socle_refusal(copy)
+      assert error =~ ~s(canon role "dev")
+      assert error =~ "names the socle adresser-un-agent"
+    end
+
+    test "adding on top is accepted: a mode and a rule of its own, beside the socle", %{
+      tmp_dir: tmp
+    } do
+      copy = web_demo_copy(tmp)
+      put_file(copy, "cap_profile/cap-profiles/modop/rigueur/profile.yaml", "{}\n")
+      put_file(copy, "cap_profile/modop-bundles/rigueur/sp.md", "# Rigueur maison\n")
+
+      dev = Path.join(copy, "cap_profile/cap-profiles/dev.yaml")
+      yaml = String.replace(File.read!(dev), "    default: []\n", "    default: [rigueur]\n")
+      File.write!(dev, yaml)
+
+      draft = Path.join(copy, "sp_builder/sp_drafts/agent-dev-base.md")
+      File.write!(draft, File.read!(draft) <> "\n## Regle de la maison — un test par bug\n")
+
+      assert {:ok, _} = CatalogueVerify.verify(copy)
+
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :catalogue_root, copy)
+      :ok = Fleet.CapProfile.publish_image!()
+      :ok = Fleet.SPBuilder.publish_image!()
+      assert {:ok, prompt} = Fleet.Spawner.CanonProof.prompt("dev", copy)
+
+      assert prompt =~ "Rigueur maison"
+      assert prompt =~ "Regle de la maison"
+
+      for id <- ~w(core/evidence core/producer-output adresser-un-agent),
+          do: assert(prompt =~ String.trim(Fleet.SPBuilder.Socle.text_of!(id)), id)
+    end
   end
 end

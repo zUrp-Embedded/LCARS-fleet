@@ -25,9 +25,9 @@
 # present state, and the two are crossed — see Datadog below.
 api.anthropic.com
 
-# TELEMETRY. Not optional here: `bwrap_launch.sh` rules on it — "telemetry OFF -> the agent falls
-# back to the `engage` kick instead of the MONITOR. We PREFER the Monitor, so telemetry is ON by
-# default." The telemetry->Monitor coupling lives on the Anthropic relay side.
+# TELEMETRY. Not optional here: `bwrap_launch.sh` rules on it — telemetry OFF also cuts the feature
+# flag fetch, and the harness wake is proven with telemetry ON only. The coupling lives on the
+# Anthropic relay side.
 # WARNING: switch it off with ITS OWN knob (`LCARS_POD_DISABLE_TELEMETRY=1`), never by removing
 # these lines — removing them leaves the config declaring a rail the relay never receives.
 statsig.anthropic.com

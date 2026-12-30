@@ -117,15 +117,15 @@ defmodule Fleet.Pilot.WakeRecoveryTest do
              WakeRecovery.wake("pod-x", fn -> send(pid, :respawn) end, opts)
 
     assert_received :respawn
-    assert_received {:issue, "fleet/lcars", title, iopts}
+    assert_received {:issue, "lcars/_ops", title, iopts}
     # "re-roll échoué" pins the FR user-facing sysadmin issue title (Escalation).
     assert title =~ "re-roll échoué"
 
     # Creation takes integer label IDs; add_label resolves names separately.
-    # With no seat projection, assignment is omitted in this fixture.
+    # No admins are read in this fixture (none injected, no test forge): assignment is omitted.
     refute Keyword.has_key?(iopts, :labels)
     refute Keyword.has_key?(iopts, :assignees)
-    assert_received {:label, "fleet/lcars", 1, "error_system"}
+    assert_received {:label, "lcars/_ops", 1, "error_system"}
   end
 
   test "fail + ALREADY SEEN → DIRECT :recurrence escalation (no re-roll)" do
@@ -144,7 +144,7 @@ defmodule Fleet.Pilot.WakeRecoveryTest do
     assert {:error, {:escalated, :dead}} =
              WakeRecovery.wake("pod-y", fn -> flunk("no re-roll when already seen") end, opts)
 
-    assert_received {:issue, "fleet/lcars", title, _iopts}
+    assert_received {:issue, "lcars/_ops", title, _iopts}
     # "récurrence" pins the FR user-facing sysadmin issue title (Escalation).
     assert title =~ "récurrence"
   end
@@ -176,8 +176,8 @@ defmodule Fleet.Pilot.WakeRecoveryTest do
     pid = self()
 
     opts = [
-      # Supply an assignee explicitly so this case exercises the retry branch.
-      assignee: "un-admin",
+      # Supply the admins explicitly so this case exercises the retry branch.
+      admins_fun: fn _repo -> {:ok, ["un-admin"]} end,
       wake_fun: fn _ -> {:error, :dead} end,
       seen_before_fun: fn _ -> true end,
       create_issue_fun: fn repo, _t, _b, iopts ->
@@ -200,9 +200,9 @@ defmodule Fleet.Pilot.WakeRecoveryTest do
     assert_received :with_assignee
 
     # The fallback omits assignment and creation labels; label the returned issue.
-    assert_received {:fallback, "fleet/lcars", fb_opts}
+    assert_received {:fallback, "lcars/_ops", fb_opts}
     refute Keyword.has_key?(fb_opts, :labels)
     refute fb_opts[:assignees]
-    assert_received {:label, "fleet/lcars", 7, "error_system"}
+    assert_received {:label, "lcars/_ops", 7, "error_system"}
   end
 end

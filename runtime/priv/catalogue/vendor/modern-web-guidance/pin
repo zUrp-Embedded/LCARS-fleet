@@ -1,0 +1,18 @@
+# L'épingle du moteur de Modern Web Guidance, vendorisé dans skills/regles-embarquees de ce catalogue.
+# Lue par vendor.sh (clé=valeur, jamais sourcée). C'est le même paquet, à la même version, que
+# catalogues/web-demo/vendor/modern-web-guidance/pin : une seule épingle à suivre, et un témoin
+# rougit si les deux divergent. SHA1 et INTEGRITY sont le champ `dist` du registre :
+#   curl -s https://registry.npmjs.org/modern-web-guidance/<version> | jq .dist
+PACKAGE=modern-web-guidance
+VERSION=1.0.0
+TARBALL=https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-1.0.0.tgz
+ARCHIVE=modern-web-guidance-1.0.0.tgz
+SHA1=e8d27ab97ab9fe7ba0885c9db72d53e9d8d28b9b
+INTEGRITY=sha512-vafIZwC8AS6QjM2yyoflZbnc7n3/TVOMLbEMRdPTwcFy0f9/Tq8s5rJQ8UIqRt2KPl9ixravyaMR4nTGuUrcmg==
+# Les fichiers repris de l'archive, chacun à l'octet, et rien d'autre : <chemin dans l'archive>
+# -> <chemin sous la skill>. Le moteur de search, retrieve et list, sa licence et ses avis tiers.
+FILE=package/skills/modern-web-guidance/modern-web.mjs modern-web.mjs
+FILE=package/skills/modern-web-guidance/search.mjs search.mjs
+FILE=package/skills/modern-web-guidance/package.json package.json
+FILE=package/LICENSE LICENSE
+FILE=package/THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES

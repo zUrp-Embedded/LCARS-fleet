@@ -1,0 +1,120 @@
+---
+import Site from '../../layouts/Site.astro';
+import SectionHead from '../../components/SectionHead.astro';
+const sections = [{ id: 'gain', label: 'What you gain' }, { id: 'tour', label: 'The tour in 10 minutes' }, { id: 'refus', label: 'What it refuses to do' }];
+---
+<Site title="LCARS — Write the brief, come back to a merged PR" current="/en/" sections={sections}>
+
+    <header class="head">
+      <div class="elbow" aria-hidden="true"></div>
+      <div>
+        <div class="caps" aria-hidden="true"><i></i><i></i><i></i></div>
+        <p class="eyebrow">A fleet of agents, held by a forge</p>
+        <h1>An agent will never be deterministic.<br><em>Everything around it is.</em></h1>
+        <p class="lede">You write a brief, you come back to a merged pull request. In between,
+        inference is confined to the one task that deserves it — <b>producing</b>. Who receives the
+        work, who has the right to judge it, what can be merged: that is mechanics, guaranteed by
+        code and not by an instruction in a prompt.</p>
+        <p class="claim">We do not promise the absence of error. We make sure it is
+        <em>visible</em>, <em>targeted</em> and <em>bounded</em>.</p>
+        <p class="sig">runs on your own machines, in a container or in the system · <b>Claude
+        Code</b> agents, on your account · relies on <b>your</b> Gitea forge · nothing proprietary
+        to learn: issues, branches, PRs, reviews</p>
+      </div>
+    </header>
+
+    <section id="gain">
+      <SectionHead id="gain" title="What you gain" cap="four things, the fourth carries the other three" />
+      <p class="intro">Having an agent write code is something everyone knows how to do today.
+      What is missing is the chain around it: who decides the work, who checks it, and who warns
+      you when it goes wrong.</p>
+      <div class="bands">
+        <div class="band">
+          <div class="lab" style="background:var(--amber)"><b>An autonomous engine</b><i>you are not in the loop</i></div>
+          <div class="body">You describe the intent once. The fleet splits it, assigns it, produces,
+          has it reviewed and delivers. <b>It does not wait for you to nudge it</b>: there is no
+          “continue” to type, no window to keep open. You leave, it runs.</div>
+        </div>
+        <div class="band">
+          <div class="lab" style="background:var(--blue)"><b>A forge that stands on its own</b><i>nothing home-made to learn</i></div>
+          <div class="body">Everything happens in objects you already know: one issue per mission,
+          one branch per deliverable, one PR per delivery, reviews for the verdicts.
+          <b>No mandatory dashboard</b> — your project reads in the tool you were using before you
+          installed LCARS.</div>
+        </div>
+        <div class="band">
+          <div class="lab" style="background:var(--green)"><b>Work checked on the way out</b><i>no self-review</i></div>
+          <div class="body">The producer never reviews itself. The jury is made of <b>other
+          agents</b>, with other mandates and other identities on the forge. And the merge is not a
+          courtesy: the agent that wrote the code <b>does not have the power</b> to merge it,
+          whatever it thinks.</div>
+        </div>
+        <div class="band">
+          <div class="lab" style="background:var(--salmon)"><b>And nothing that lies to you</b><i>the guarantee of the other three</i></div>
+          <div class="body">An autonomous fleet that embellishes its results is worth nothing — it
+          only moves the checking work elsewhere. LCARS would rather stop than guess, and says so.
+          That is the subject of the last section, and it is <b>the only argument that makes the
+          three before it credible</b>.</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tour">
+      <SectionHead id="tour" title="The tour in 10 minutes" cap="what you do, what it does" />
+      <p class="intro">Four steps. Two belong to you, two ask nothing of you — and the proportion
+      is what counts.</p>
+      <div class="ladder">
+        <div class="step"><div class="k" style="background:var(--mauve)"><b>You</b><i>2 minutes</i></div>
+          <div class="t"><b>You dictate the intent</b>
+            <span>To the agent that answers you, in human language. It turns it into a versioned
+            document and opens the ticket. You do not fill in a form.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--amber)"><b>It</b><i>you leave</i></div>
+          <div class="t"><b>The brief is judged before anyone codes</b>
+            <span>Too vague to be executed, it comes back to you at once. It is the cheapest step
+            of the course, and the one that saves the most wasted work.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--amber)"><b>It</b><i>you are elsewhere</i></div>
+          <div class="t"><b>The work is produced, then reviewed</b>
+            <span>One agent implements and delivers; others review and vote. A single negative
+            opinion sends the work back — the jury is unanimous, not a majority.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--mauve)"><b>You</b><i>30 seconds</i></div>
+          <div class="t"><b>You read what was delivered</b>
+            <span>The merge has already happened, and that is the whole point: there is no button
+            to press for the work to exist. You read a closed pull request, with the opinions in it,
+            signed — and you keep every recourse git gives you if you disagree.</span></div></div>
+      </div>
+      <p class="note">The only moments your attention is required are the first and the last.
+      In between, only one thing can call you back: an escalation — and it is explicit.</p>
+    </section>
+
+    <section id="refus">
+      <SectionHead id="refus" title="What it refuses to do" cap="and why that is what sells it" />
+      <p class="intro">A system of agents that never says no looks wonderful for a week. Then you
+      discover what it filled in on its own. The four refusals that follow are the exact
+      counterpart of the promise at the top: by forbidding itself these four moves, a system keeps
+      errors that can be seen and pinned down.</p>
+      <div class="ladder refus">
+        <div class="step"><div class="k" style="background:var(--salmon)"><b>does not guess</b></div>
+          <div class="t"><b>An unreadable brief does not become an approximate deliverable</b>
+            <span>It comes back to you with the reason. An agent starved of context invents — and a
+            guess that compiles is the most expensive defect to find.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--yellow)"><b>does not fill in</b></div>
+          <div class="t"><b>An impossible measurement is never turned green</b>
+            <span>“I could not look” and “I looked, all is well” are two different answers, and
+            they are never confused.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--mauve)"><b>does not bypass</b></div>
+          <div class="t"><b>No agent can skip the step that judges it</b>
+            <span>It is not an instruction in a prompt, it is a power it does not have: it has no
+            access to the forge, no token, no right to merge.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--faint)"><b>does not forget</b></div>
+          <div class="t"><b>Nothing important lives in an agent's memory</b>
+            <span>Every decision is laid down on the forge before it counts. Cut everything in the
+            middle, switch back on: the fleet resumes where it was, because it rereads.</span></div></div>
+      </div>
+      <blockquote style="margin-top:22px">
+        <p class="q">“Better an explicit failure than an ambiguous success.”</p>
+        <p class="a">It is the sentence that explains the most behaviours of the system. It costs
+        something: LCARS stops more often than an accommodating tool. In exchange, when it does not
+        stop, that means something.</p>
+      </blockquote>
+    </section>
+</Site>

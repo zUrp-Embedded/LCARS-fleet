@@ -1,0 +1,22 @@
+{
+  "version": "v2.1.7",
+  "source": "https://github.com/syncthing/syncthing/releases/download/v2.1.7/",
+  "plateformes": {
+    "linux-amd64": {
+      "archive": "syncthing-linux-amd64-v2.1.7.tar.gz",
+      "sha256": "2edc416e7ed136b7c858ed5f3f02a3b8316589605e54c380228ceea7acbf0142"
+    },
+    "linux-arm64": {
+      "archive": "syncthing-linux-arm64-v2.1.7.tar.gz",
+      "sha256": "48e456690cd2b97e7d26b02b5ac35f62a3b36172267b144cfeaf02c993ab955c"
+    },
+    "macos-arm64": {
+      "archive": "syncthing-macos-arm64-v2.1.7.zip",
+      "sha256": "2df075b463231a307c91da657157beaed06383a941ba7ea04d33d536e3c4af38"
+    },
+    "windows-amd64": {
+      "archive": "syncthing-windows-amd64-v2.1.7.zip",
+      "sha256": "3ce7da770f546a8d02b65b2e7ee31f2a3b8b7c3f990ede045590cca4172ecfe1"
+    }
+  }
+}

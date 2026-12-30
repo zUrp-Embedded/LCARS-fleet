@@ -23,8 +23,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
   end
 
   defmodule CommentFailForge do
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
-
     def get_route(_r, _n, _o), do: :none
 
     def pr_review_state(_repo, _n, _opts),
@@ -42,8 +40,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
   end
 
   defmodule CloseFlakyForge do
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
-
     def pr_review_state(_repo, _n, _opts),
       do: {:ok, %{verdicts: %{}, reviewers: [], outcome: :no_jury}}
 
@@ -60,8 +56,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
   end
 
   defmodule StageFlakyForge do
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
-
     def pr_review_state(_repo, _n, _opts),
       do: {:ok, %{verdicts: %{}, reviewers: [], outcome: :no_jury}}
 
@@ -138,8 +132,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
 
   # Simulate an errored merge response followed by a readback reporting merged.
   defmodule TimeoutButMergedForge do
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
-
     def pr_review_state(_repo, _n, _opts),
       do: {:ok, %{verdicts: %{}, reviewers: [], outcome: :no_jury}}
 
@@ -163,8 +155,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
   end
 
   defmodule TimeoutNotMergedForge do
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
-
     def pr_review_state(_repo, _n, _opts),
       do: {:ok, %{verdicts: %{}, reviewers: [], outcome: :no_jury}}
 
@@ -387,49 +377,27 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
     def close_issue(_repo, _n, _opts), do: {:ok, :closed}
   end
 
-  defmodule SignalDownForge do
-    @moduledoc "The conflict signal cannot be read — the seal must REFUSE, before any write."
-    def count_comments_marked(_repo, _n, _prefix, _opts), do: {:error, {:http, 500, "boom"}}
-
-    def merge_pr(repo, pr, opts) do
-      send(self(), {:merge, repo, pr, opts})
-      :ok
-    end
-
-    def post_comment(repo, n, body, opts) do
-      send(self(), {:comment, repo, n, body, opts})
-      {:ok, :posted}
-    end
-  end
-
-  describe "A0 — the conflict signal picks the merge method" do
-    test "no marker → method \"rebase\" (the historic behavior, byte-for-byte)" do
-      assert :ok =
-               MergeAndPromote.merge_and_promote(OkForge, "fleet/p", 7, 42, "engineer", [],
-                 base_branch: "main"
-               )
-
-      assert_received {:merge, "fleet/p", 7, opts}
-      assert Keyword.get(opts, :method) == "rebase"
-    end
-
-    test "un marqueur de conflit → méthode \"merge\", et le TEXTE le dit — la signature, elle, ne change pas" do
-      # The token is chief on both paths; only the method changes for conflict markers.
-      # Rebase could discard the merge commit carrying the resolution.
+  describe "A0 — every PR is merged with a merge commit, never replayed" do
+    test "a clean PR and a PR that went through a conflict both merge with \"merge\"" do
       TestEnv.put_env_restoring(:lcars_fleet, :pilot_conflict_resolver_role, "chief")
 
-      assert :ok =
-               MergeAndPromote.merge_and_promote(ConflictForge, "fleet/p", 7, 42, "engineer", [],
-                 base_branch: "main"
-               )
+      for forge <- [OkForge, ConflictForge] do
+        assert :ok =
+                 MergeAndPromote.merge_and_promote(forge, "fleet/p", 7, 42, "engineer", [],
+                   base_branch: "main"
+                 )
 
-      assert_received {:merge, "fleet/p", 7, opts}
-      assert Keyword.get(opts, :method) == "merge"
-      assert Keyword.get(opts, :token) == "CHIEF-TOKEN"
+        assert_received {:merge, "fleet/p", 7, opts}
+        assert Keyword.get(opts, :method) == "merge"
+        assert Keyword.get(opts, :token) == "CHIEF-TOKEN"
 
-      assert_received {:comment, "fleet/p", 42, body, _opts}
-      assert body =~ "conflit résolu"
-      refute body =~ "historique linéaire"
+        assert_received {:comment, "fleet/p", 42, body, _opts}
+        assert body =~ "aucun n'est réécrit"
+        refute body =~ "rebase"
+      end
+
+      # The conflict markers are no longer read to choose anything.
+      refute_received {:count_marked, _, _, _, _}
     end
 
     test "jeton du rail MERGE manquant → refus fail-closed, jamais un repli sur l'autre rail" do
@@ -444,33 +412,12 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
       refute_received {:merge, _, _, _}
       refute_received {:comment, _, _, _, _}
     end
-
-    test "signal unreadable → seal REFUSED before any write (fail-loud, never a blind rebase)" do
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, {:conflict_signal_unreadable, _}} =
-                   MergeAndPromote.merge_and_promote(
-                     SignalDownForge,
-                     "fleet/p",
-                     7,
-                     42,
-                     "engineer",
-                     [],
-                     base_branch: "main"
-                   )
-        end)
-
-      refute_received {:merge, _, _, _}
-      refute_received {:comment, _, _, _, _}
-      assert log =~ "conflict signal UNREADABLE"
-    end
   end
 
   # Probe evidence annotates the eventual comment; it is not a merge precondition.
   describe "A5 — le sceau constate si la tête a été sondée, et n'en fait jamais un mur" do
     defmodule JuryForge do
       @moduledoc false
-      defdelegate count_comments_marked(r, n, p, o), to: OkForge
       defdelegate post_comment(r, n, b, o), to: OkForge
       defdelegate merge_pr(r, pr, o), to: OkForge
       defdelegate set_stage(r, n, s, o), to: OkForge
@@ -571,7 +518,6 @@ defmodule Fleet.Pilot.MergeAndPromoteTest do
   describe "jury ILLISIBLE — le sceau ne l'ecrit pas comme un zero-jure" do
     defmodule BlindJuryForge do
       @moduledoc false
-      defdelegate count_comments_marked(r, n, p, o), to: OkForge
       defdelegate post_comment(r, n, b, o), to: OkForge
       defdelegate merge_pr(r, pr, o), to: OkForge
       defdelegate set_stage(r, n, s, o), to: OkForge

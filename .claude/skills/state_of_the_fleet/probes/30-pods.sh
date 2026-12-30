@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/30-pods.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 30 : qui tourne, et ce que la fleet a vu passer
+# actif — sonde 30 : qui tourne, et ce que la fleet a vu passer
 #
 # The fleet is socket-only: the live snapshot is served by the observation deck over its per-human
 # AF_UNIX socket at `/api/pods`. There is no longer a second TCP surface to confuse it with, so the

@@ -18,7 +18,9 @@ defmodule Fleet.Pilot.StepRunConsumer.TerminalEscalation do
 
   require Logger
 
+  alias Fleet.Pilot.StepRunConsumer.BriefRedirect
   alias Fleet.Pilot.StepRunConsumer.Verdict
+  alias Fleet.Workflow.ProducerWord
 
   defmodule Seams do
     @moduledoc """
@@ -71,18 +73,66 @@ defmodule Fleet.Pilot.StepRunConsumer.TerminalEscalation do
   def terminal_escalate?(_), do: false
 
   @doc """
-  Escalates a blocked producer with its summary as the human-facing reason.
+  Escalates a blocked producer with its summary as the human-facing reason. The reason is the
+  producer's word to the architect: inside the completion closure, it is first archived in ops,
+  word for word (`Fleet.Workflow.ProducerWord`, `Fleet.Layout.producer_block_ref/2`), authored by
+  the producer's account and committed by the system; the escalation comment shows it and cites
+  that version (`<ref> @ <commit>`). An archive that fails never stops the escalation: the comment
+  shows the reason unarchived, and the log says so. `seams.completer_opts` may carry `:ops_root`
+  and `:ops_commit_fun` (the archive's `:commit_fun`).
   """
   @spec escalate_blocked_producer(map(), pos_integer(), String.t(), Seams.t()) :: term()
   def escalate_blocked_producer(payload, n, role, %Seams{} = seams) do
     reason = Verdict.eng_summary(payload)
 
-    lead =
-      if reason == "",
-        do: "🚧 **#{role} BLOQUÉ** (dépendance/info manquante) — motif non fourni.",
-        else: "🚧 **#{role} BLOQUÉ** (dépendance/info manquante) :\n\n#{reason}"
+    seams.run_completion.(label(n, :blocked_dep), fn ->
+      lead = blocked_lead(role, reason, archive_block(seams, n, role, reason))
+      await_then_offer(arch_step_run(n, role, :blocked_dep, lead, seams, nil), seams)
+    end)
+  end
 
-    freeze_to_arch(n, role, :blocked_dep, lead, seams)
+  defp blocked_lead(role, "", :none),
+    do: "🚧 **#{role} BLOQUÉ** (dépendance/info manquante) — motif non fourni."
+
+  defp blocked_lead(role, reason, {:ok, entry}),
+    do:
+      "🚧 **#{role} BLOQUÉ** (dépendance/info manquante) :\n\n#{reason}\n\n" <>
+        "Motif archivé dans ops : #{ProducerWord.citation(entry)}"
+
+  defp blocked_lead(role, reason, :not_archived),
+    do:
+      "🚧 **#{role} BLOQUÉ** (dépendance/info manquante) :\n\n#{reason}\n\n" <>
+        "_Motif non archivé dans ops (l'archivage a échoué)._"
+
+  # A blocking without a reason has nothing to archive. An archive that fails or raises never
+  # stops the escalation: the architect still waits on the ticket, and the log says what is missing.
+  defp archive_block(_seams, _n, _role, ""), do: :none
+
+  defp archive_block(%Seams{} = seams, n, role, reason) do
+    opts = seams.completer_opts
+
+    archive_opts =
+      opts
+      |> Keyword.take([:ops_root])
+      |> Fleet.Opts.maybe_put(:commit_fun, Keyword.get(opts, :ops_commit_fun))
+
+    case ProducerWord.archive(seams.repo, :block, n, role, reason, archive_opts) do
+      {:ok, _entry} = ok -> ok
+      {:error, why} -> block_not_archived(seams.repo, n, role, why)
+    end
+  rescue
+    e -> block_not_archived(seams.repo, n, role, {:raised, Exception.message(e)})
+  catch
+    kind, why -> block_not_archived(seams.repo, n, role, {kind, why})
+  end
+
+  defp block_not_archived(repo, n, role, why) do
+    Logger.warning(
+      "TerminalEscalation: #{repo}##{n} #{role} blocking reason NOT archived in ops " <>
+        "(#{inspect(why)}) — the escalation shows it unarchived"
+    )
+
+    :not_archived
   end
 
   @doc """
@@ -95,11 +145,25 @@ defmodule Fleet.Pilot.StepRunConsumer.TerminalEscalation do
   @doc """
   Runs await_arch then offers/wakes after its ok result, within the supplied execution closure.
   Returns the runner's result, which may indicate offload admission rather than completion.
+  `origin` names the judge that froze the ticket (`"step-judge"`, `"brief-judge"`), nil when no
+  judge did (`StepRunCompleter.await_arch/2`).
   """
   # Decisions include atoms and verdict strings; preserve them in the completion data.
-  @spec freeze_to_arch(pos_integer(), String.t(), atom() | String.t(), String.t(), Seams.t()) ::
-          term()
-  def freeze_to_arch(n, role, decision, comment_body, %Seams{} = seams) do
+  @spec freeze_to_arch(
+          pos_integer(),
+          String.t(),
+          atom() | String.t(),
+          String.t(),
+          Seams.t(),
+          String.t() | nil
+        ) :: term()
+  def freeze_to_arch(n, role, decision, comment_body, %Seams{} = seams, origin \\ nil) do
+    step_run = arch_step_run(n, role, decision, comment_body, seams, origin)
+
+    seams.run_completion.(label(n, decision), fn -> await_then_offer(step_run, seams) end)
+  end
+
+  defp arch_step_run(n, role, decision, comment_body, %Seams{} = seams, origin) do
     step_run = %{
       repo: seams.repo,
       issue_number: n,
@@ -108,24 +172,67 @@ defmodule Fleet.Pilot.StepRunConsumer.TerminalEscalation do
       comment_body: comment_body
     }
 
-    seams.run_completion.(label(n, decision), fn ->
-      case seams.step_run_completer.await_arch(step_run, seams.completer_opts) do
-        {:ok, _} = committed ->
-          safe_offer_then_wake(seams, n)
-          committed
+    if is_binary(origin), do: Map.put(step_run, :origin, origin), else: step_run
+  end
 
-        {:error, _} = failed ->
-          failed
-      end
+  @doc """
+  Hands a brief its judge sent back to the architect: a rewrite within
+  `BriefRedirect.cap/0` redirects of its lineage, an escalation to the human beyond. The lineage
+  is read on the forge inside the completion closure, off the consumer's process.
+  """
+  @spec send_back_brief(pos_integer(), String.t(), String.t(), Seams.t()) :: term()
+  def send_back_brief(n, role, trace, %Seams{} = seams) do
+    seams.run_completion.("##{n} (brief-redirect)", fn ->
+      forge = Keyword.get(seams.completer_opts, :forge_client, Fleet.Forge.Client)
+      forge_opts = Keyword.get(seams.completer_opts, :forge_opts, [])
+
+      {decision, comment_body} =
+        case BriefRedirect.route(forge, seams.repo, n, forge_opts) do
+          {:rewrite, rank} -> {:brief_redirect, trace <> BriefRedirect.rank_line(rank)}
+          {:escalate, why} -> {"redirect", BriefRedirect.escalation_lead(why) <> trace}
+        end
+
+      await_then_offer(
+        %{
+          repo: seams.repo,
+          issue_number: n,
+          role: role,
+          decision: decision,
+          comment_body: comment_body,
+          origin: "brief-judge"
+        },
+        seams
+      )
     end)
   end
 
-  defp safe_offer_then_wake(%Seams{} = seams, n) do
+  defp await_then_offer(%{issue_number: n, decision: decision} = step_run, %Seams{} = seams) do
+    case seams.step_run_completer.await_arch(step_run, seams.completer_opts) do
+      {:ok, _} = committed ->
+        safe_offer_then_wake(seams, n, mandate_kind(decision))
+        committed
+
+      {:error, _} = failed ->
+        failed
+    end
+  end
+
+  defp mandate_kind(:brief_redirect), do: :brief_redirect
+  defp mandate_kind(_decision), do: :escalation
+
+  @doc """
+  Offers and wakes the architect for an issue already frozen to it by another path. Never raises
+  or exits: the Poller's net retries a lost offer.
+  """
+  @spec offer_arch(Seams.t(), pos_integer(), Fleet.Pilot.ArchWake.kind()) :: :ok
+  def offer_arch(%Seams{} = seams, n, kind), do: safe_offer_then_wake(seams, n, kind)
+
+  defp safe_offer_then_wake(%Seams{} = seams, n, kind) do
     _ =
       Fleet.Pilot.ArchWake.offer_then_wake(
         seams.task_queue,
         seams.spawner,
-        {seams.repo, n},
+        {seams.repo, n, kind},
         "immediate"
       )
 
@@ -155,8 +262,16 @@ defmodule Fleet.Pilot.StepRunConsumer.TerminalEscalation do
   Exceptions and exits warn and return ok. Throws propagate; no notification replay occurs here.
   """
   @spec kick_architect(module(), String.t(), String.t()) :: :ok
-  def kick_architect(spawner, repo, message) do
-    pod_id = Fleet.Project.Architect.pod_id_for(repo)
+  def kick_architect(spawner, repo, message),
+    do: kick_pod(spawner, Fleet.Project.Architect.pod_id_for(repo), repo, message)
+
+  @doc """
+  `kick_architect/3` for a pod named directly — the org's lead (`Fleet.Project.Org.lead_pod_id/0`),
+  told of an abandoned mandate. `about` names what the notice concerns, in the log.
+  """
+  @spec kick_pod(module(), String.t(), String.t(), String.t()) :: :ok
+  def kick_pod(spawner, pod_id, about, message) do
+    repo = about
 
     if Fleet.Opts.exported?(spawner, :notify_pod, 2) do
       # Terminal notification loss merits error level; do not hide a returned notify failure.

@@ -14,18 +14,22 @@ defmodule Fleet.Pilot.Poller.Lease do
   Queued candidates are considered by ascending issue number. With capacity, read
   dependencies before dispatch; open numbered blockers and unreadable responses
   refuse that entry without consuming a seat. Existing runs bypass this check.
+  At capacity, dependencies are read only to settle the wait label, so that it changes
+  with the reason for the wait and not with each seat that frees and fills again.
   Admission separates an unsuccessful wake from whether the run already started.
 
   Seams carry dependencies; Poller retains cross-tick state. This module also owns
-  zero_tally/0 and merge_tally/2. On the dispatched path, the wrapped payload has no
-  top-level number or labels, so its admission call currently skips wait writes;
-  pre-dispatch refusals pass the original issue number.
+  zero_tally/0 and merge_tally/2. Every admission call, dispatched or refused, converges
+  the wait label from the listed issue itself — its number and the labels the listing
+  already carries — never from the dispatch wrapper, which nests the issue under "issue".
   """
 
   alias Fleet.Forge.Payload
   alias Fleet.Pilot.Poller.Admission
 
   @in_flight Fleet.Labels.in_flight()
+  @wait_capacity Fleet.Labels.wait_for(:at_capacity)
+  @wait_depends Fleet.Labels.wait_for({:depends, nil})
 
   defmodule Seams do
     @moduledoc """
@@ -104,6 +108,10 @@ defmodule Fleet.Pilot.Poller.Lease do
       Enum.count(classified, fn {_issue, _pr?, engaged, _pf} -> engaged end) +
         MapSet.size(pr_issue_ids)
 
+    # A seat was free when the tick began: a ticket that still meets a full project has seen
+    # that seat go to a lower number, which is when a wait/depends diagnosis is read again.
+    seat_opened? = in_flight < max_fan
+
     # Ascending issue number is stable across forge reorderings. Seed the counter with
     # existing runs and increment only for newly started entries, not continued work.
     {tally, _fan} =
@@ -111,7 +119,8 @@ defmodule Fleet.Pilot.Poller.Lease do
         {issue, pr?, engaged, prefetch}, {acc, fan} ->
           payload = wrap_issue_as_payload(issue, seams.repo)
           item_opts = Keyword.merge(dispatch_opts, prefetch)
-          wait = Admission.current_wait(payload)
+          # Read from the listed issue: the wrapper nests it, so its top level has no labels.
+          wait = Admission.current_wait(issue)
 
           cond do
             # PR work already occupies a seat and advances through the pulls path.
@@ -121,14 +130,21 @@ defmodule Fleet.Pilot.Poller.Lease do
 
             # Continuing an already-counted run must not consume another entry slot.
             engaged ->
-              {acc2, _started?} =
-                step_do_dispatch(payload, item_opts, acc, seams.dispatcher)
+              item = {payload, item_opts, issue["number"], wait}
+              {acc2, _started?} = step_do_dispatch(item, acc, seams.dispatcher)
 
               {acc2, fan}
 
-            # Record capacity refusal on the ticket.
+            # A campaign of the org is followed, never worked: no seat counted, no wait label (a
+            # stale one is lifted), no dependency read — the same skip as the dispatcher's.
+            org_campaign?(issue) ->
+              {acc2, _} = Admission.refuse(:org_campaign, item_opts, issue["number"], wait, acc)
+              {acc2, fan}
+
+            # No seat for a new start: the label says why the ticket waits, without flapping.
             fan >= max_fan ->
-              {acc2, _} = Admission.refuse(:at_capacity, item_opts, issue["number"], wait, acc)
+              item = {payload, item_opts, issue["number"], wait}
+              {acc2, _} = refuse_at_capacity(issue, item, acc, seat_opened?, seams)
               {acc2, fan}
 
             # Check dependencies before investing work that the forge might refuse to close.
@@ -146,11 +162,50 @@ defmodule Fleet.Pilot.Poller.Lease do
     tally
   end
 
-  # Query dependencies only for new candidates with capacity. A blocked or unreadable
+  # At capacity nothing starts whatever the dependencies say, so the wait label is only a
+  # diagnosis — and reading capacity alone made a blocked ticket flap: wait/capacity while the
+  # project was full, wait/depends as soon as a seat freed, wait/capacity again. A diagnosis
+  # changes only with what it says:
+  #   - wait/capacity stays, unread: a blocker it might have gained shows when a seat reaches it;
+  #   - wait/depends stays, unread, while the project stayed full the whole tick;
+  #   - otherwise one read: a ticket meeting the queue with no queue label yet (its first pass),
+  #     or a wait/depends one whose free seat went to a lower number this tick — a blocker that
+  #     closed meanwhile turns its label into wait/capacity instead of outliving that seat.
+  # An open blocker gives wait/depends; none gives wait/capacity; an unreadable answer keeps a
+  # wait/depends and otherwise names the one certain reason, capacity.
+  # Reads added per tick: none on a full tick at steady state; one per ticket entering the queue;
+  # one per wait/depends ticket still refused for capacity on a tick that began with a free seat.
+  defp refuse_at_capacity(issue, {_p, item_opts, n, wait}, acc, seat_opened?, seams) do
+    cond do
+      wait == @wait_capacity ->
+        Admission.refuse(:at_capacity, item_opts, n, wait, acc)
+
+      wait == @wait_depends and not seat_opened? ->
+        Admission.refuse_keeping_wait(:at_capacity, item_opts, acc)
+
+      true ->
+        case open_blockers(issue, seams) do
+          {:ok, [blocker | _]} ->
+            Admission.refuse({:depends, blocker}, item_opts, n, wait, acc)
+
+          {:ok, []} ->
+            Admission.refuse(:at_capacity, item_opts, n, wait, acc)
+
+          {:error, _why} when wait == @wait_depends ->
+            Admission.refuse_keeping_wait(:at_capacity, item_opts, acc)
+
+          {:error, _why} ->
+            Admission.refuse(:at_capacity, item_opts, n, wait, acc)
+        end
+    end
+  end
+
+  # Query dependencies only for new candidates with capacity, and at capacity only to settle a
+  # wait diagnosis (refuse_at_capacity/5). A blocked or unreadable
   # response refuses this ticket, allowing other candidates to proceed. Only starts
   # consume seats; both refusals use wait/depends with distinct diagnostic reasons.
-  defp dispatch_unless_blocked({:ok, []}, {payload, item_opts, _n, _wait}, {acc, fan}, seams) do
-    {acc2, started?} = step_do_dispatch(payload, item_opts, acc, seams.dispatcher)
+  defp dispatch_unless_blocked({:ok, []}, item, {acc, fan}, seams) do
+    {acc2, started?} = step_do_dispatch(item, acc, seams.dispatcher)
     {acc2, if(started?, do: fan + 1, else: fan)}
   end
 
@@ -178,15 +233,14 @@ defmodule Fleet.Pilot.Poller.Lease do
     end
   end
 
-  # Account for wake errors separately from already-started work.
-  # The wrapper stores number/labels under issue; these top-level reads currently
-  # produce nil, disabling wait convergence on the dispatch path.
-  defp step_do_dispatch(payload, opts, acc, dispatcher) do
+  # Account for wake errors separately from already-started work. The number and
+  # current wait come from the listed issue, not the wrapper's (absent) top level.
+  defp step_do_dispatch({payload, opts, number, wait}, acc, dispatcher) do
     Admission.admit(
       fn -> dispatcher.dispatch_issue(payload, opts) end,
       opts,
-      payload["number"],
-      Admission.current_wait(payload),
+      number,
+      wait,
       acc
     )
   end
@@ -208,8 +262,14 @@ defmodule Fleet.Pilot.Poller.Lease do
         when is_binary(workflow_map_name) and is_binary(step) ->
           # An unreadable card cannot prove the route is at its first step: hold the
           # seat and pass the same nil prefetch to dispatch for failure reporting.
+          # A first-step route frees a seat only once the route guard follows it; the
+          # dispatch passes the same prefetched route through the same check.
           workflow_map = load_workflow_map_or_nil(workflow_map_name, seams)
-          engaged = is_nil(workflow_map) or not first_step?(workflow_map, step)
+
+          engaged =
+            is_nil(workflow_map) or not first_step?(workflow_map, step) or
+              not followed?(issue, route, workflow_map, seams)
+
           {engaged, [prefetched_route: route, prefetched_workflow_map: workflow_map]}
 
         :none ->
@@ -220,6 +280,19 @@ defmodule Fleet.Pilot.Poller.Lease do
           {true, []}
       end
     end
+  end
+
+  # A route the guard does not follow (or cannot verify) holds its seat: the dispatch rewrites
+  # it or waits, and must not be counted as a ticket queued at its entry step.
+  defp followed?(issue, route, workflow_map, seams) do
+    verdict =
+      Fleet.Project.RouteGuard.check(seams.forge, seams.repo, Map.get(issue, "number"), route,
+        forge_opts: seams.forge_opts,
+        workflow_map_loader: seams.workflow_map_loader,
+        workflow_map: workflow_map
+      )
+
+    match?({:ok, ^route}, verdict)
   end
 
   # Return nil on a safe_load error and attempt to report the missing card.
@@ -269,4 +342,7 @@ defmodule Fleet.Pilot.Poller.Lease do
       "repository" => %{"full_name" => repo}
     }
   end
+
+  defp org_campaign?(issue),
+    do: Fleet.Labels.org_campaign() in Fleet.Forge.Payload.label_names(issue)
 end

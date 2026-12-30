@@ -12,6 +12,7 @@ defmodule Fleet.Pilot.StepRunCompleter.Attestations do
   require Logger
 
   alias Fleet.Layout
+  alias Fleet.Pilot.DeliveryUnavailable
 
   @doc "The project's ops worktree, or `nil` when the project has none (nowhere to pin)."
   @spec verdict_work_dir(String.t(), keyword()) :: Path.t() | nil
@@ -81,21 +82,46 @@ defmodule Fleet.Pilot.StepRunCompleter.Attestations do
       debug_visibility: Fleet.Spawner.debug_visibility?()
     }
 
-    # Check optional subject_workspace for local commit resolution, not ancestry or remote
-    # publication. Nil skips that check. Returned refusals log without failing completion.
-    emit_opts = [
-      push: :ops,
-      subject_workspace: Map.get(dopts, :workspace) || Map.get(dopts, "workspace")
-    ]
+    # The subject must be the head of the branch it was just pushed to, read on the forge, never
+    # in the producer's tree. Without that branch nothing is attested. Returned refusals log
+    # without failing completion.
+    forge = Map.get(dopts, :remote) || Map.get(dopts, "remote")
+    branch = Map.get(dopts, :target_branch) || Map.get(dopts, "target_branch")
+
+    if is_binary(forge) and is_binary(branch) do
+      emit_checked(work_dir, step_run, attrs, forge, branch)
+    else
+      Logger.error(
+        "StepRunCompleter: provenance NOT engraved (#{Map.get(step_run, :repo)}): no forge " <>
+          "branch to check the subject #{livrable_sha} against " <>
+          "(remote=#{DeliveryUnavailable.redacted(forge)}, " <>
+          "target_branch=#{inspect(branch)}) — brick unattested"
+      )
+
+      :ok
+    end
+  end
+
+  defp emit_checked(work_dir, step_run, %{livrable_sha: livrable_sha} = attrs, forge, branch) do
+    emit_opts = [push: :ops, subject_forge: forge, subject_branch: branch]
 
     case Fleet.Workflow.Provenance.emit(work_dir, attrs, emit_opts) do
       {:ok, _} ->
         :ok
 
-      {:error, {:subject_unreachable, workspace}} ->
+      {:error, {:subject_unreachable, _forge, _branch}} ->
         Logger.error(
-          "StepRunCompleter: provenance subject #{livrable_sha} is NOT a commit of the publish " <>
-            "workspace #{workspace} — engrave REFUSED (proof from the wrong viewpoint)"
+          "StepRunCompleter: provenance subject #{livrable_sha} is NOT the head of #{branch} on " <>
+            "the forge — engrave REFUSED (the brick was not pushed there, or the branch moved since)"
+        )
+
+        :ok
+
+      {:error, {:subject_unverifiable, reason}} ->
+        Logger.warning(
+          "StepRunCompleter: provenance NOT engraved (#{Map.get(step_run, :repo)}): the subject " <>
+            "could not be checked on the forge (#{DeliveryUnavailable.redacted(reason)}) — " <>
+            "degraded (completion preserved)"
         )
 
         :ok
@@ -103,14 +129,14 @@ defmodule Fleet.Pilot.StepRunCompleter.Attestations do
       {:error, reason} ->
         Logger.warning(
           "StepRunCompleter: provenance NOT engraved (#{Map.get(step_run, :repo)}): " <>
-            "#{inspect(reason)} — degraded (completion preserved)"
+            "#{DeliveryUnavailable.redacted(reason)} — degraded (completion preserved)"
         )
 
         :ok
     end
   end
 
-  # JSON is an ops object beside the prose pin, not a summarized comment. The review body
+  # JSON is an ops object beside the prose pin, not a comment. The review body
   # separately transports FindingsWire; losing the archive need not lose machine transport.
   @doc "Writes findings beside their prose pin; missing/refused payloads and returned write errors log and return :ok."
   @spec maybe_engrave_findings(map(), Path.t() | nil, String.t()) :: :ok
@@ -148,13 +174,16 @@ defmodule Fleet.Pilot.StepRunCompleter.Attestations do
 
       {findings, work_dir} ->
         ref = Layout.verdict_findings_ref(Map.fetch!(step_run, :issue_number), role)
+        # The judge wrote these findings: its account authors the archive.
+        author = Fleet.Workflow.OpsObjectSync.author_role(Map.get(step_run, :repo), role)
 
         case Fleet.Workflow.OpsObjectSync.commit_object(
                work_dir,
                ref,
                Jason.encode!(findings, pretty: true) <> "\n",
                label: "verdict",
-               push: :ops
+               push: :ops,
+               author_role: author
              ) do
           {:ok, _sha, _push_state} ->
             :ok

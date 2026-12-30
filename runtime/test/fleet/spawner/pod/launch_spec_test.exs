@@ -12,6 +12,98 @@ defmodule Fleet.Spawner.Pod.LaunchSpecTest do
     }
   end
 
+  describe "maybe_put_pod_cwd/4 — the workspace is reached only through its bind" do
+    defp cap(containment, mounts \\ []) do
+      %Fleet.CapProfile{
+        kind: "CapabilityProfile",
+        metadata: %{"name" => "t", "containment" => containment, "mounts" => mounts},
+        spec: %{}
+      }
+    end
+
+    @pod_dir "/home/h/pods/pod_x"
+    @ws "/home/h/pods/.workspaces/pod_x/tree"
+    @repo [project: %{"repo_path" => "https://forge/o/p.git"}]
+
+    test "a project worker sees /home/<project>, bound from its workspace" do
+      env =
+        LaunchSpec.maybe_put_pod_cwd(%{}, [project_slug: "p"] ++ @repo, cap("bwrap"), @pod_dir)
+
+      assert env["LCARS_POD_CWD"] == "/home/p"
+      assert env["LCARS_POD_CWD_SRC"] == @ws
+    end
+
+    test "a sandboxed pod with a repo and no slug sees /home/.workspace, bound from its workspace" do
+      env = LaunchSpec.maybe_put_pod_cwd(%{}, @repo, cap("bwrap"), @pod_dir)
+      assert env["LCARS_POD_CWD"] == "/home/.workspace"
+      assert env["LCARS_POD_CWD_SRC"] == @ws
+    end
+
+    test "a host pod with a repo works in the workspace itself: no bind source" do
+      env = LaunchSpec.maybe_put_pod_cwd(%{}, @repo, cap("none"), @pod_dir)
+      assert env["LCARS_POD_CWD"] == @ws
+      refute Map.has_key?(env, "LCARS_POD_CWD_SRC")
+    end
+
+    test "an orchestrator with a RW mount keeps that mount as cwd, even with a repo" do
+      mounts = [%{"mode" => "rw", "path" => "/home/project"}]
+      env = LaunchSpec.maybe_put_pod_cwd(%{}, @repo, cap("bwrap", mounts), @pod_dir)
+      assert env["LCARS_POD_CWD"] == "/home/project"
+      refute Map.has_key?(env, "LCARS_POD_CWD_SRC")
+    end
+
+    test "a pod without a repo works in its home: no bind source" do
+      env = LaunchSpec.maybe_put_pod_cwd(%{}, [], cap("bwrap"), @pod_dir)
+      assert env["LCARS_POD_CWD"] == "/home/.pod"
+      refute Map.has_key?(env, "LCARS_POD_CWD_SRC")
+    end
+
+    # `/home/<project>` is a bwrap bind: a host launcher finding no such directory exits.
+    test "a HOST project pod has no /home/<project>: it works in its RW face, the real path" do
+      face = "/home/projects.doc/lcars-fleet"
+      opts = [project_slug: "lcars-fleet", mounts: [%{"mode" => "rw", "path" => face}]]
+      env = LaunchSpec.maybe_put_pod_cwd(%{}, opts, cap("none"), @pod_dir)
+      assert env["LCARS_POD_CWD"] == face
+      refute Map.has_key?(env, "LCARS_POD_CWD_SRC")
+    end
+  end
+
+  describe "launch_home/4 and maybe_put_own_home/3 — the fleet's own seat has a home of its own" do
+    defp arch(containment) do
+      %Fleet.CapProfile{
+        kind: "CapabilityProfile",
+        metadata: %{"name" => "architect", "containment" => containment, "role_index" => 13},
+        spec: %{"invocation" => %{"lifetime_scope" => "forever", "slot_scope" => "project"}}
+      }
+    end
+
+    @claude_dir "/home/captain/.claude"
+
+    test "a host pod runs in the human's native home; a sandboxed one in its pod dir" do
+      assert LaunchSpec.launch_home(arch("none"), "none", "/p", @claude_dir) == "/home/captain"
+      assert LaunchSpec.launch_home(arch("bwrap"), "bwrap", "/p", @claude_dir) == "/p"
+      assert LaunchSpec.maybe_put_own_home(%{}, arch("none"), "none") == %{}
+    end
+
+    test "the seat, on the host, lives in its pod dir — where its transcript is read and resumed" do
+      seat = Fleet.CapProfile.as_system_seat(arch("bwrap"))
+      assert LaunchSpec.launch_home(seat, "none", "/p", @claude_dir) == "/p"
+
+      assert LaunchSpec.maybe_put_own_home(%{}, seat, "none") == %{
+               "LCARS_POD_OWN_HOME" => "1",
+               "LCARS_SYSTEM_SEAT" => "1"
+             }
+    end
+
+    # ⚖ capitaine, 2026-10-24 : le siege tourne comme la session d'un admin — aucune approbation
+    # humaine en attente. L'architecte ordinaire garde le mode de son profil.
+    test "the seat runs in bypassPermissions; the plain architect keeps its profile's mode" do
+      seat = Fleet.CapProfile.as_system_seat(arch("bwrap"))
+      assert LaunchSpec.permission_mode(seat) == "bypassPermissions"
+      assert LaunchSpec.permission_mode(arch("bwrap")) == "default"
+    end
+  end
+
   describe "pod_mounts_env/2 — anti-injection LCARS_POD_MOUNTS (R1-27 / DR-021)" do
     test "a mount with a newline (injection) → REFUSAL (raise), no drop-and-launch" do
       # Malformed mount input must reject projection rather than silently alter the requested world.
@@ -127,17 +219,61 @@ defmodule Fleet.Spawner.Pod.LaunchSpecTest do
     end
 
     @tag :tmp_dir
-    test "a FEATURE branch is not a face → nil (a judge clones the producer's head)", %{
+    test "a FEATURE branch with no target face → nil, even for a producer", %{tmp_dir: tmp} do
+      File.mkdir_p!(Path.join([tmp, "code", "myproj"]))
+      File.mkdir_p!(Path.join([tmp, "doc", "myproj"]))
+
+      assert LaunchSpec.other_face_reference_path(
+               [brief_kind: "worker"] ++ face_opts("lcars/issue-3-scribe"),
+               cap_with_mounts([]),
+               roots(tmp)
+             ) == nil
+    end
+
+    defp pr_opts(extra) do
+      project = %{
+        "repo_path" => "http://f/x.git",
+        "base_branch" => "lcars/issue-3-scribe",
+        "pr_base_branch" => "workshop"
+      }
+
+      [rc_name: "myproj_test", project_slug: "myproj", project: project] ++ extra
+    end
+
+    defp cap_of_kind(kind) do
+      %Fleet.CapProfile{kind: "CapabilityProfile", metadata: %{}, spec: %{"brief_kind" => kind}}
+    end
+
+    @tag :tmp_dir
+    test "a feature branch: the dispatch's stamp wins over the profile, both ways", %{
       tmp_dir: tmp
     } do
       File.mkdir_p!(Path.join([tmp, "code", "myproj"]))
       File.mkdir_p!(Path.join([tmp, "doc", "myproj"]))
 
       assert LaunchSpec.other_face_reference_path(
-               face_opts("lcars/issue-3-scribe"),
-               cap_with_mounts([]),
+               pr_opts(brief_kind: "worker"),
+               cap_of_kind("judge"),
+               roots(tmp)
+             ) == Path.join([tmp, "code", "myproj"])
+
+      assert LaunchSpec.other_face_reference_path(
+               pr_opts(brief_kind: "judge"),
+               cap_of_kind("worker"),
                roots(tmp)
              ) == nil
+    end
+
+    @tag :tmp_dir
+    test "a feature branch without a stamp: the profile decides", %{tmp_dir: tmp} do
+      File.mkdir_p!(Path.join([tmp, "code", "myproj"]))
+      File.mkdir_p!(Path.join([tmp, "doc", "myproj"]))
+
+      assert LaunchSpec.other_face_reference_path(pr_opts([]), cap_of_kind("worker"), roots(tmp)) ==
+               Path.join([tmp, "code", "myproj"])
+
+      assert LaunchSpec.other_face_reference_path(pr_opts([]), cap_of_kind("judge"), roots(tmp)) ==
+               nil
     end
 
     @tag :tmp_dir
@@ -271,6 +407,63 @@ defmodule Fleet.Spawner.Pod.LaunchSpecTest do
       assert File.read!(Path.join([pinned, "refs", "ina219.txt"])) == "0x40 shunt"
     end
 
+    # The pod_dir outlives its pod: a `ref` link a previous run left there would carry the
+    # extraction into the directory it names. The reference lands in the pod_dir, nowhere else.
+    test "a link a previous run left as `ref` never receives the extraction", %{tmp_dir: tmp} do
+      src = face_repo(tmp)
+      pod_dir = Path.join(tmp, "pod")
+      File.mkdir_p!(pod_dir)
+      elsewhere = Path.join(tmp, "human-home")
+      File.mkdir_p!(elsewhere)
+      File.ln_s!(elsewhere, Path.join(pod_dir, "ref"))
+
+      assert {:ok, pinned} = LaunchSpec.pin_reference_face(src, pod_dir)
+      assert {:ok, %File.Stat{type: :directory}} = File.lstat(Path.join(pod_dir, "ref"))
+      assert File.read!(Path.join([pinned, "refs", "ina219.txt"])) == "0x40 shunt"
+      assert File.ls!(elsewhere) == []
+      assert Path.wildcard(Path.join(pod_dir, "*.tar")) == []
+    end
+
+    # A face under the workshop root is a pod's repository: read by the sandboxed upload-pack into
+    # a quarantine, archived there. Its HEAD, committed content only.
+    @tag :requires_bwrap
+    @tag :requires_prlimit
+    test "a face a pod writes is pinned from a quarantine, its committed HEAD only",
+         %{tmp_dir: tmp} do
+      src = face_repo(tmp)
+      File.write!(Path.join([src, "refs", "ina219.txt"]), "uncommitted")
+      pod_dir = Path.join(tmp, "pod")
+      File.mkdir_p!(pod_dir)
+
+      # The upload-pack leaves a mark, then serves: the face was read through it, not by Git on the
+      # host in the face.
+      mark = Path.join(tmp, "read-through-upload-pack")
+      real = Application.fetch_env!(:lcars_fleet, :pod_repo_upload_pack_path)
+      wrapper = Path.join(tmp, "marking_upload_pack.sh")
+      File.write!(wrapper, "#!/bin/sh\ntouch '#{mark}'\nexec '#{real}' \"$@\"\n")
+      File.chmod!(wrapper, 0o755)
+
+      assert {:ok, pinned} =
+               LaunchSpec.pin_reference_face(src, pod_dir, workshop_root: tmp, wrapper: wrapper)
+
+      assert File.read!(Path.join([pinned, "refs", "ina219.txt"])) == "0x40 shunt"
+      refute File.exists?(Path.join(pinned, ".git"))
+      assert File.exists?(mark)
+    end
+
+    # The admission stays before the quarantine: a refused face is not mounted at all.
+    test "a face a pod writes with a planted key is refused, nothing pinned", %{tmp_dir: tmp} do
+      src = face_repo(tmp)
+      {_, 0} = System.cmd("git", ["-C", src, "config", "core.hooksPath", "/elsewhere"])
+      pod_dir = Path.join(tmp, "pod")
+      File.mkdir_p!(pod_dir)
+
+      assert {:error, {:untrusted_repo, ^src, _}} =
+               LaunchSpec.pin_reference_face(src, pod_dir, workshop_root: tmp)
+
+      refute File.exists?(Path.join([pod_dir, "ref", "workshop-face"]))
+    end
+
     test "a source that is not its own repo REFUSES — `git -C` walks UP", %{tmp_dir: tmp} do
       # The fixture is inside this checkout; Git could otherwise archive the enclosing runtime.
       plain = Path.join(tmp, "not-a-repo")
@@ -344,6 +537,23 @@ defmodule Fleet.Spawner.Pod.LaunchSpecTest do
 
       assert {:error, {:not_a_commit_sha, "HEAD"}} =
                LaunchSpec.pin_object(src, pod_dir, "HEAD", "briefs/issue-3-engineer.md")
+    end
+
+    # Beta, 2026-10-04 : `gate-briefs/<245 octets>.md` tenait dans l'ops, et sa copie
+    # `obj/gate-briefs_<245 octets>.md/` non — `enametoolong`, le juge ne demarrait jamais.
+    test "a file name the ledger holds is pinned, however long", %{tmp_dir: tmp} do
+      {src, _sha} = ops_repo(tmp)
+      long = "gate-briefs/" <> String.duplicate("a", 242) <> ".md"
+      File.mkdir_p!(Path.join(src, "gate-briefs"))
+      File.write!(Path.join(src, long), "CRITERIA")
+      {_, 0} = System.cmd("git", ["-C", src, "add", "."], stderr_to_stdout: true)
+      {_, 0} = System.cmd("git", ["-C", src, "commit", "-q", "-m", "long"])
+      {sha, 0} = System.cmd("git", ["-C", src, "rev-parse", "HEAD"])
+      pod_dir = Path.join(tmp, "pod")
+      File.mkdir_p!(pod_dir)
+
+      assert {:ok, file} = LaunchSpec.pin_object(src, pod_dir, String.trim(sha), long)
+      assert File.read!(file) == "CRITERIA"
     end
 
     test "a path absent at the sha FAILS — never a silent empty mount", %{tmp_dir: tmp} do
@@ -474,6 +684,35 @@ defmodule Fleet.Spawner.Pod.LaunchSpecTest do
       # Dropping global build vars protects unrelated pods without blocking every spawn.
       envd(root, "a.env", "CC=aarch64-linux-gnu-gcc\nCARGO_HOME=/store/rust\n")
       assert LaunchSpec.toolchain_env() == "CARGO_HOME=/store/rust"
+    end
+
+    # Without it, a `rust-toolchain.toml` asking for clippy makes every `cargo` try to install
+    # into the read-only shared tree, and fail.
+    test "RUSTUP_HOME declare => RUSTUP_AUTO_INSTALL=0 ajoute, rust.env intact", %{root: root} do
+      envd(
+        root,
+        "rust.env",
+        "# genere par le rail toolchain — NE PAS EDITER\n" <>
+          "LCARS_PATH_PREPEND=/store/toolchains/rust/cargo/bin\n" <>
+          "RUSTUP_HOME=/store/toolchains/rust/rustup\n"
+      )
+
+      assert LaunchSpec.toolchain_env() ==
+               "LCARS_PATH_PREPEND=/store/toolchains/rust/cargo/bin\n" <>
+                 "RUSTUP_HOME=/store/toolchains/rust/rustup\n" <>
+                 "RUSTUP_AUTO_INSTALL=0"
+    end
+
+    test "une declaration RUSTUP_AUTO_INSTALL ne rouvre pas l'installation", %{root: root} do
+      envd(root, "rust.env", "RUSTUP_AUTO_INSTALL=1\nRUSTUP_HOME=/store/toolchains/rust/rustup\n")
+
+      assert LaunchSpec.toolchain_env() ==
+               "RUSTUP_HOME=/store/toolchains/rust/rustup\nRUSTUP_AUTO_INSTALL=0"
+    end
+
+    test "sans RUSTUP_HOME, pas de RUSTUP_AUTO_INSTALL", %{root: root} do
+      envd(root, "esp.env", "IDF_PATH=/store/toolchains/esp-idf\n")
+      assert LaunchSpec.toolchain_env() == "IDF_PATH=/store/toolchains/esp-idf"
     end
   end
 end

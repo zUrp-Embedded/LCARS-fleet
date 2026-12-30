@@ -104,6 +104,13 @@ defmodule Fleet.MCP.PodSocketSupervisor do
   end
 
   @doc """
+  The tool definitions a pod's acceptor serves for `tools` (its threaded role tools), as
+  `tools/list` returns them. Read in-process, no acceptor needed.
+  """
+  @spec served_tools([String.t()]) :: {:ok, [map()]}
+  def served_tools(tools) when is_list(tools), do: {:ok, PodSocketAcceptor.served_tools(tools)}
+
+  @doc """
   Builds a socket path without validating the pod ID; ensure/release perform that check.
   """
   @spec socket_path(String.t()) :: Path.t()

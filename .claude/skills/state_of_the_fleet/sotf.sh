@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/sotf.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — les deux entrees du skill : `report` et `diag`
+# actif — les deux entrees du skill : `report` et `diag`
 #
 # DEUX QUESTIONS, PAS UNE. Elles ont l'air voisines et elles ne le sont pas :
 #
@@ -256,7 +253,7 @@ jsonl_exit_code() {
   if [[ "$unr" -gt 0 ]]; then echo 2; elif [[ "$deg" -gt 0 ]]; then echo 1; else echo 0; fi
 }
 
-# Garde de source (meme motif que `publish-transform.sh`) : sourcer ce fichier donne acces aux
+# Garde de source : sourcer ce fichier donne acces aux
 # fonctions SANS declencher un run. Sans elle, les tests du raisonnement de capacite devraient passer
 # par la CLI et donc par de vraies sondes — ils mesureraient la machine au lieu de la logique.
 [[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0

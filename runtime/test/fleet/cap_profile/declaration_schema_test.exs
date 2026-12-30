@@ -75,7 +75,7 @@ defmodule Fleet.CapProfile.DeclarationSchemaTest do
       "_schema" => "lcars/declaration",
       "declared_at" => "2026-08-23",
       "declared_by" => "architect",
-      "justification" => "PoC jetable — carte c0-poc.",
+      "justification" => "PoC jetable — carte par défaut.",
       "pipeline_default" => "brief-gate"
     }
 

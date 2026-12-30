@@ -1,15 +1,29 @@
-# ⚠ DEUX ROLES NE SONT PAS DANS CETTE CARTE, ET CE N'EST PAS UN OUBLI : `architect` et `starfleet`
-# ont un SP ECRIT A LA MAIN (`sp_drafts/agent-architect-base.md`, `agent-starfleet-base.md`), ils ne
-# composent AUCUN bloc. Consequence a ne pas decouvrir apres coup : une regle ajoutee a un
-# `core/*` ci-dessous NE LES ATTEINT PAS. Mesure du 2026-08-12 — en deplacant la doctrine de sortie
-# du `CLAUDE.md` compose vers `core/pod-sanctuary` et `core/evidence`, les huit roles composes l'ont
-# recue et ces deux-la l'auraient perdue en silence ; il a fallu la leur porter a la main.
-# Qui touche un bloc core verifie ces deux fichiers dans le meme geste.
+# ⚠ UN ROLE N'EST PAS DANS CETTE CARTE, ET CE N'EST PAS UN OUBLI : `starfleet` a un SP ECRIT A LA
+# MAIN (`sp_drafts/agent-starfleet-base.md`), il ne compose AUCUN bloc de cette carte. Consequence a
+# ne pas decouvrir apres coup : une regle ajoutee a un bloc de MECANIQUE ci-dessous
+# (`core/pod-sanctuary`, `core/runtime-contract`, `core/wake-longlived`, `core/judge-code-input`)
+# NE L'ATTEINT PAS. Mesure du 2026-08-12 — en deplacant la doctrine de sortie du `CLAUDE.md` compose
+# vers `core/pod-sanctuary` et `core/evidence`, les roles composes l'ont recue et les brouillons
+# l'auraient perdue en silence ; il a fallu la leur porter a la main. Qui touche un bloc de mecanique
+# verifie ce fichier dans le meme geste.
+#
+# LE SOCLE DE POSTURE, LUI, ATTEINT TOUT LE MONDE : `core/evidence`, `core/judge-verdict`,
+# `core/producer-output` (et le bundle `adresser-un-agent`) sont declares par le catalogue systeme
+# (`priv/catalogue-system/sp_builder/socle.yaml`). La composition du prompt de chaque role, brouillon
+# a la main compris, ajoute ceux qui lui reviennent et qu'il ne porte pas. Les lister ici ne fait que
+# choisir leur place dans le brouillon genere ; les omettre ne les retire pas.
+#
+# `architect` en est sorti le 2026-10-19 : son brouillon datait d'un temps ou l'on ne savait pas quoi
+# lui mettre ; le retour d'experience (138 renvois du scoper sur beta) se range maintenant dans des blocs.
+# Il ne compose pas le socle des pods — `pod-sanctuary` et `runtime-contract` decrivent un pod SANS
+# humain en face, et il en a un — seulement `core/evidence`, sa methode et son role.
 
 # Role → SP block map. List order = assembly order; `role/*` always last.
 # The generator (`mix lcars.sp.gen`) composes these blocks → `<catalogue>/sp_builder/sp_drafts/agent-<role>-base.md`.
 # Block names resolve on the SEARCH PATH: `core/*` comes from the system catalogue unless a file of
-# the same relative path sits here. This map is NOT on that path — it is the author's manifest.
+# the same relative path sits here — EXCEPT the socle blocks (`sp_builder/socle.yaml` of the system
+# catalogue), read from the release only: a file here at their path is refused, never composed.
+# This map is NOT on that path — it is the author's manifest.
 #
 # HARD RULE (no-fallback, cf. memory no-sp-no-pod-no-fleet). Every catalogue role owes EXACTLY ONE
 # source for its SP: an entry here, or a draft. Never both, never neither. The generator refuses all
@@ -21,9 +35,15 @@
 # later at spawn with `:agent_draft_missing`. The comment described the code it should have had — it
 # now describes the code that exists.
 #
-# NB: `architect` AND `starfleet` (user-facing orchestrators, outside the pod socle) are NOT here — each
-# keeps a manual draft (a different socle: a human in front — one per-project, one fleet-level). That is
-# the legitimate "draft, no entry" case, and the audit passes it silently.
+# NB: `starfleet` (the fleet-level, user-facing orchestrator) is NOT here — it keeps a manual draft. That
+# is the legitimate "draft, no entry" case, and the audit passes it silently.
+
+# --- The project's architect: a human in front, so no pod socle. `method/brief-write` faces the
+# scoper's `method/brief-review` — the two sides of the ticket contract; who edits one rereads the other.
+architect:
+  - core/evidence
+  - method/brief-write
+  - role/architect
 
 # --- PR judges (judge the diff in their workspace) ---
 qualifier:
@@ -45,7 +65,7 @@ reviewer:
   - role/reviewer
 
 # --- Producer (git-native: commits locally, the system pushes) ---
-# `core/wake-longlived`: Monitor arming — long-lived pods ONLY (pipe/forever). One-shot judges
+# `core/wake-longlived`: the harness-hook wake — long-lived pods ONLY (pipe/run/forever). One-shot judges
 # never receive it: their single mandate is enqueued before spawn, no second wake can reach them.
 engineer:
   - core/pod-sanctuary

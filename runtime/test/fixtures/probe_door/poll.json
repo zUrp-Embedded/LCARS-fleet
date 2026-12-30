@@ -1,0 +1,21 @@
+{
+  "request": {
+    "name": "pi-bench",
+    "description": {
+      "hostname": "pi-bench",
+      "machine": {"model": "Raspberry Pi 5", "arch": "aarch64"},
+      "agent": {"active": "active", "sub": "running"},
+      "syncthing": {"appareil": "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD"}
+    },
+    "results": [],
+    "wait_ms": 50000
+  },
+  "response": {
+    "orders": [{"id": "0123456789abcdef", "verb": "status", "args": {}}],
+    "syncthing": {
+      "dossier": "dossier-de-la-fleet",
+      "pairs": [{"nom": "laptop", "appareil": "P56IOI7-MZJNU2Y-IQGDREY-DM2MGTI-MGL3BXN-PQ6W5BM-TBBZ4TJ-XZWICQ2"}]
+    },
+    "master": {"probe": null, "url": null, "autres": []}
+  }
+}

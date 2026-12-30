@@ -10,7 +10,7 @@ defmodule Mix.Tasks.Lcars.Contracts.NoCheckPassesOnNothingTest do
   alias Mix.Tasks.Lcars.Contracts.Check
 
   # Exemptions are explicit IDs, so changing a note cannot grant an exemption.
-  # This test does not itself verify the exempted notes. Sourcer/face/site/bats checks
+  # This test does not itself verify the exempted notes. Sourcer/face/bats checks
   # can skip absent artifact trees; branch checks skip absent mirror trees.
   # Private-dir checks compare readable declarations without a designated authority
   # and skip when fewer than two remain. The runtime-only artifact can carry just one.
@@ -19,7 +19,6 @@ defmodule Mix.Tasks.Lcars.Contracts.NoCheckPassesOnNothingTest do
     "layout.face_roots_provisioned",
     "toolchain.branch_single_source",
     "bats.descriptions_inert",
-    "site.build_inputs",
     "layout.private_dir_single_source"
   ]
 

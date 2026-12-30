@@ -3,6 +3,11 @@ defmodule Fleet.Pilot.ConflictApplyTest do
 
   alias Fleet.Pilot.ConflictApply
 
+  @moduletag :requires_git
+  @moduletag :requires_prlimit
+
+  @repo "x/r"
+
   defp sh(dir, args), do: System.cmd("git", args, cd: dir, stderr_to_stdout: true)
 
   defp cfg(dir) do
@@ -10,13 +15,15 @@ defmodule Fleet.Pilot.ConflictApplyTest do
     sh(dir, ["config", "user.name", "Test"])
   end
 
-  # Bare remote with main + feature that both change `f.txt` off a common base -> a real conflict.
-  # Returns a fresh clone (standing in for the runtime's local clone).
-  defp setup_remote(base, feature_line, main_line),
-    do: setup_remote(base, "\ta = 1\n", feature_line, main_line)
+  # The forge where the configured address points (`base_url` + `x/r.git`), with main + feature
+  # that both change `f.txt` off a common base -> a real conflict. No clone of the engine's: the
+  # apply reads the forge into a quarantine.
+  defp setup_forge(base, feature_line, main_line),
+    do: setup_forge(base, "\ta = 1\n", feature_line, main_line)
 
-  defp setup_remote(base, base_content, feature_line, main_line) do
-    remote = Path.join(base, "remote.git")
+  defp setup_forge(base, base_content, feature_line, main_line) do
+    forge = Path.join(base, "forge")
+    remote = Path.join(forge, "x/r.git")
     work = Path.join(base, "work")
     System.cmd("git", ["init", "-q", "--bare", "-b", "main", remote])
     System.cmd("git", ["clone", "-q", remote, work])
@@ -37,42 +44,66 @@ defmodule Fleet.Pilot.ConflictApplyTest do
     sh(work, ["commit", "-qam", "main change"])
     sh(work, ["push", "-q", "origin", "main"])
 
-    clone = Path.join(base, "clone")
-    System.cmd("git", ["clone", "-q", remote, clone])
-    cfg(clone)
-    clone
+    %{forge: forge, remote: remote}
   end
 
-  defp main_is_ancestor_of_feature?(clone) do
-    sh(clone, ["fetch", "-q", "origin"])
+  defp apply(forge),
+    do: ConflictApply.apply(@repo, "feature", base_branch: "main", base_url: forge, auth: false)
 
-    {_, code} =
-      sh(clone, ["merge-base", "--is-ancestor", "origin/main", "origin/feature"])
-
+  defp main_is_ancestor_of_feature?(remote) do
+    {_, code} = sh(remote, ["merge-base", "--is-ancestor", "main", "feature"])
     code == 0
   end
 
   @tag :tmp_dir
   test "auto-resolves a WRITABLE conflict (non_overlapping) and pushes", %{tmp_dir: base} do
     # Adjacent edits conflict in Git context but affect disjoint base regions.
-    clone =
-      setup_remote(
+    %{forge: forge, remote: remote} =
+      setup_forge(
         base,
         "un\ndeux\ntrois\nquatre\n",
         "un\nDEUX-feature\ntrois\nquatre\n",
         "un\ndeux\nTROIS-main\nquatre\n"
       )
 
-    assert {:ok, :auto_resolved} =
-             ConflictApply.apply_in(clone, "feature", base_branch: "origin/main", auth: false)
+    assert {:ok, :auto_resolved} = apply(forge)
 
-    # This fixture's pushed feature contains the fetched main commit.
-    assert main_is_ancestor_of_feature?(clone)
+    # The pushed feature contains the forge's main.
+    assert main_is_ancestor_of_feature?(remote)
 
-    sh(clone, ["fetch", "-q", "origin"])
-    {blob, 0} = sh(clone, ["show", "origin/feature:f.txt"])
+    {blob, 0} = sh(remote, ["show", "feature:f.txt"])
     assert blob =~ "DEUX-feature"
     assert blob =~ "TROIS-main"
+
+    # The merge names the branches, never the quarantine's ref.
+    {subject, 0} = sh(remote, ["log", "-1", "--format=%s", "feature"])
+    assert String.trim(subject) == "Merge branch 'main' into feature"
+
+    # A mechanical resolution is the system's act, on both sides: never the human's commit.
+    system = Fleet.Credentials.ForgeIdentity.system_email()
+    {who, 0} = sh(remote, ["log", "-1", "--format=%ae|%ce", "feature"])
+    assert String.trim(who) == "#{system}|#{system}"
+  end
+
+  @tag :tmp_dir
+  test "a base that now merges cleanly is merged under the system's identity too", %{
+    tmp_dir: base
+  } do
+    # Edits far apart: the forge moved since the probe and git merges without a conflict.
+    %{forge: forge, remote: remote} =
+      setup_forge(
+        base,
+        "1\n2\n3\n4\n5\n6\n7\n8\n",
+        "1-feature\n2\n3\n4\n5\n6\n7\n8\n",
+        "1\n2\n3\n4\n5\n6\n7\n8-main\n"
+      )
+
+    assert {:ok, :auto_resolved} = apply(forge)
+    assert main_is_ancestor_of_feature?(remote)
+
+    system = Fleet.Credentials.ForgeIdentity.system_email()
+    {who, 0} = sh(remote, ["log", "-1", "--format=%ae|%ce", "feature"])
+    assert String.trim(who) == "#{system}|#{system}"
   end
 
   @tag :tmp_dir
@@ -81,23 +112,19 @@ defmodule Fleet.Pilot.ConflictApplyTest do
   } do
     # Whitespace can change Python blocks or YAML ownership; format-blind resolution
     # must not auto-push this fixture.
-    clone = setup_remote(base, "  a = 1\n", "    a = 1\n")
+    %{forge: forge, remote: remote} = setup_forge(base, "  a = 1\n", "    a = 1\n")
 
-    assert {:error, _} =
-             ConflictApply.apply_in(clone, "feature", base_branch: "origin/main", auth: false)
-
-    refute main_is_ancestor_of_feature?(clone)
+    assert {:error, _} = apply(forge)
+    refute main_is_ancestor_of_feature?(remote)
   end
 
   @tag :tmp_dir
   test "a complex (value) conflict is NOT auto-resolved; the feature branch is untouched",
        %{tmp_dir: base} do
-    clone = setup_remote(base, "v=2\n", "v=3\n")
+    %{forge: forge, remote: remote} = setup_forge(base, "v=2\n", "v=3\n")
 
-    assert {:error, _} =
-             ConflictApply.apply_in(clone, "feature", base_branch: "origin/main", auth: false)
-
-    refute main_is_ancestor_of_feature?(clone)
+    assert {:error, _} = apply(forge)
+    refute main_is_ancestor_of_feature?(remote)
   end
 
   @tag :tmp_dir
@@ -107,22 +134,42 @@ defmodule Fleet.Pilot.ConflictApplyTest do
     # Regression: the parser discarded that marker and its suffix before an unsafe push.
     doc = "<<<<<<< exemple tire de la doc git\ncinq\n"
 
-    clone =
-      setup_remote(
+    %{forge: forge, remote: remote} =
+      setup_forge(
         base,
         "un\ndeux\ntrois\nquatre\n" <> doc,
         "un\nDEUX-feature\ntrois\nquatre\n" <> doc,
         "un\ndeux\nTROIS-main\nquatre\n" <> doc
       )
 
-    assert {:error, _} =
-             ConflictApply.apply_in(clone, "feature", base_branch: "origin/main", auth: false)
+    assert {:error, _} = apply(forge)
+    refute main_is_ancestor_of_feature?(remote)
 
-    refute main_is_ancestor_of_feature?(clone)
-
-    sh(clone, ["fetch", "-q", "origin"])
-    {blob, 0} = sh(clone, ["show", "origin/feature:f.txt"])
+    {blob, 0} = sh(remote, ["show", "feature:f.txt"])
     assert blob =~ "exemple tire de la doc git"
     assert blob =~ "cinq"
+  end
+
+  # The forge refusing the push (a branch that moved meanwhile, a protection) is the apply's error:
+  # the ladder falls through, the feature branch is as the producer left it. The push is never
+  # forced (`Fleet.Workflow.Git.push/3` refuses a `+` refspec).
+  @tag :tmp_dir
+  test "a push the forge refuses is an error, and the feature branch stays as it was",
+       %{tmp_dir: base} do
+    %{forge: forge, remote: remote} =
+      setup_forge(
+        base,
+        "un\ndeux\ntrois\nquatre\n",
+        "un\nDEUX-feature\ntrois\nquatre\n",
+        "un\ndeux\nTROIS-main\nquatre\n"
+      )
+
+    {before, 0} = sh(remote, ["rev-parse", "feature"])
+    hook = Path.join(remote, "hooks/pre-receive")
+    File.write!(hook, "#!/bin/sh\necho refused by the forge >&2\nexit 1\n")
+    File.chmod!(hook, 0o755)
+
+    assert {:error, {:git_push_failed, _, _}} = apply(forge)
+    assert sh(remote, ["rev-parse", "feature"]) == {before, 0}
   end
 end

@@ -2,8 +2,9 @@
 
 ## Le livrable à juger — tu es forge-aveugle
 
-Tu ne vois ni la PR, ni les labels, ni la forge. Le livrable à juger est **checkout dans ton workspace**. Le
-clone est mono-branche : ni `main`, ni la branche de base ne sont là sous leur nom. Ta base est le ref
+Tu ne vois ni la PR, ni ses labels, ni ses commentaires ; de la forge, tu ne lis que ce que tes outils de
+lecture t'en rendent. Le livrable à juger est **checkout dans ton workspace**. Le clone est mono-branche :
+ni `main`, ni la branche de base ne sont là sous leur nom. Ta base est le ref
 `lcars/base`, que le runtime pose avant ton démarrage sur la base **réelle** de ce travail — celle de la PR
 pour un juge, celle de ta face pour un producteur. Donc :
 

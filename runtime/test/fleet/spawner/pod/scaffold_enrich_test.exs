@@ -29,6 +29,34 @@ defmodule Fleet.Spawner.Pod.ScaffoldEnrichTest do
     dir
   end
 
+  # The pod_dir outlives its pod: links a previous run left as the repo-source and the composed
+  # document never carry the repository's text (pods write it) into a file of the human.
+  test "links left as CLAUDE.md.repo-source and CLAUDE.md are replaced, never written through",
+       %{tmp_dir: tmp} do
+    src = make_repo_with_claude(Path.join(tmp, "doc-src"))
+    pod_dir = Path.join(tmp, "pod-links")
+    File.mkdir_p!(pod_dir)
+    bashrc = Path.join(tmp, "bashrc")
+    File.write!(bashrc, "ORIGINAL\n")
+    File.ln_s!(bashrc, Path.join(pod_dir, "CLAUDE.md.repo-source"))
+    File.ln_s!(bashrc, Path.join(pod_dir, "CLAUDE.md"))
+
+    {:ok, cap} = Fleet.CapProfile.load("engineer")
+    cap = Fleet.CapProfile.with_project(cap, %{"repo_path" => src, "base_branch" => "main"})
+    state = %{pod_id: "t-links", pod_dir: pod_dir, opts: [], cap_profile: cap}
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert :ok = Scaffold.maybe_bootstrap_project_workspace(state)
+    end)
+
+    assert File.read!(bashrc) == "ORIGINAL\n"
+
+    assert {:ok, %File.Stat{type: :regular}} =
+             File.lstat(Path.join(pod_dir, "CLAUDE.md.repo-source"))
+
+    assert File.read!(Path.join(pod_dir, "CLAUDE.md")) =~ "mix compile"
+  end
+
   test "the pod's CLAUDE.md carries the FILTERED repo sections after bootstrap", %{tmp_dir: tmp} do
     src = make_repo_with_claude(Path.join(tmp, "doc-src"))
     pod_dir = Path.join(tmp, "pod-enrich")
@@ -61,12 +89,14 @@ defmodule Fleet.Spawner.Pod.ScaffoldEnrichTest do
 
     # The tracked repository original must remain editable and deliverable, even though the
     # pod-side prompt copy filters hostile sections.
-    ws_md = File.read!(Path.join([pod_dir, "workspace", "CLAUDE.md"]))
+    ws_md = File.read!(Path.join(Fleet.Layout.pod_workspace_path(pod_dir), "CLAUDE.md"))
     assert ws_md =~ "--force"
     refute ws_md =~ "pod engineer"
 
     {out, 0} =
-      System.cmd("git", ["-C", Path.join(pod_dir, "workspace"), "ls-files", "-v", "CLAUDE.md"],
+      System.cmd(
+        "git",
+        ["-C", Fleet.Layout.pod_workspace_path(pod_dir), "ls-files", "-v", "CLAUDE.md"],
         stderr_to_stdout: true
       )
 
@@ -95,7 +125,7 @@ defmodule Fleet.Spawner.Pod.ScaffoldEnrichTest do
 
     assert :ok = Scaffold.maybe_bootstrap_project_workspace(state)
 
-    ws = Path.join(pod_dir, "workspace")
+    ws = Fleet.Layout.pod_workspace_path(pod_dir)
     assert File.exists?(Path.join(ws, "CLAUDE.md"))
 
     {_, 0} = git(["add", "-A"], ws)

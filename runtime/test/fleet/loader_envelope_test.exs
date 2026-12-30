@@ -6,33 +6,13 @@ defmodule Fleet.Workflow.LoaderEnvelopeTest do
   """
   use ExUnit.Case, async: true
 
+  alias Fleet.Test.CardFixtures
   alias Fleet.Workflow.Loader
 
   @canon_pipelines Application.app_dir(
                      :lcars_fleet,
                      "priv/catalogue/workflow/workflow_maps"
                    )
-
-  test "canon standard-qa.yaml normalized → DISPATCHABLE steps only (brief-review gate + build)" do
-    pipe = Loader.load!("standard-qa", workflow_maps_root: @canon_pipelines)
-    assert pipe["name"] == "standard-qa"
-    assert is_map(pipe["steps"]["brief-review"])
-    assert pipe["steps"]["brief-review"]["role"] == "scoper"
-    # Judge mission belongs to the resolved role profile, not a per-step override.
-    assert {:ok, profile} = Fleet.CapProfile.load(pipe["steps"]["brief-review"]["role"])
-    assert Fleet.CapProfile.brief_kind(profile) == "judge"
-    assert pipe["steps"]["brief-review"]["judge_target"] == "brief"
-    assert pipe["steps"]["build"]["needs"] == ["brief-review"]
-    assert pipe["jury"] == ["qualifier", "reviewer"]
-    refute Map.has_key?(pipe, "spec")
-  end
-
-  test "canon audit-only.yaml normalized → name + steps top-level" do
-    pipe = Loader.load!("audit-only", workflow_maps_root: @canon_pipelines)
-    assert pipe["name"] == "audit-only"
-    assert is_map(pipe["steps"])
-    refute Map.has_key?(pipe, "spec")
-  end
 
   # Check the bundled brief-gate shape independently of which card a catalogue selects as default.
   test "canon brief-gate.yaml (prod DEFAULT map) normalized → brief-review(judge) gate build" do
@@ -48,10 +28,11 @@ defmodule Fleet.Workflow.LoaderEnvelopeTest do
     refute Map.has_key?(pipe, "spec")
   end
 
-  # Jury choice is card data, including an intentionally empty panel.
-  test "canon c0-poc.yaml normalized → single build step + DELIBERATE zero-judge jury" do
-    pipe = Loader.load!("c0-poc", workflow_maps_root: @canon_pipelines)
-    assert pipe["name"] == "c0-poc"
+  # Jury choice is card data, including an intentionally empty panel. The shipped catalogue no
+  # longer carries a project card with such a jury: the fixture cards hold the shape.
+  test "a zero-judge card normalized → single build step + DELIBERATE empty jury" do
+    pipe = Loader.load!("jury-vide", workflow_maps_root: CardFixtures.dir())
+    assert pipe["name"] == "jury-vide"
     assert pipe["jury"] == []
     assert Map.keys(pipe["steps"]) == ["build"]
     assert pipe["steps"]["build"]["role"] == "engineer"
@@ -59,9 +40,9 @@ defmodule Fleet.Workflow.LoaderEnvelopeTest do
     assert is_binary(pipe["description"]) and pipe["description"] != ""
   end
 
-  test "canon c1-light.yaml normalized → single build step + qualifier-only jury" do
-    pipe = Loader.load!("c1-light", workflow_maps_root: @canon_pipelines)
-    assert pipe["name"] == "c1-light"
+  test "a qualifier-only card normalized → single build step + qualifier-only jury" do
+    pipe = Loader.load!("jury-qualifier", workflow_maps_root: CardFixtures.dir())
+    assert pipe["name"] == "jury-qualifier"
     assert pipe["jury"] == ["qualifier"]
     assert Map.keys(pipe["steps"]) == ["build"]
     assert pipe["steps"]["build"]["role"] == "engineer"
@@ -69,7 +50,7 @@ defmodule Fleet.Workflow.LoaderEnvelopeTest do
 
   test "spec.ci SURVIVES normalisation — a declared gate that does not cross is a dead guarantee" do
     # Losing ci in normalization silently disables the gate even when declaration and gate tests pass.
-    for name <- ~w(standard-qa brief-gate c1-light) do
+    for name <- ~w(brief-gate code doc) do
       map = Loader.load!(name, workflow_maps_root: @canon_pipelines)
 
       assert Map.get(map, "ci") == "required",
@@ -78,8 +59,8 @@ defmodule Fleet.Workflow.LoaderEnvelopeTest do
     end
 
     # Explicit ignore distinguishes a choice from a missing declaration.
-    audit = Loader.load!("audit-only", workflow_maps_root: @canon_pipelines)
-    assert Map.get(audit, "ci") == "ignore"
+    constat = Loader.load!("ressources", workflow_maps_root: @canon_pipelines)
+    assert Map.get(constat, "ci") == "ignore"
   end
 
   test "NO canon card is silent on ci — the choice is written on every one of them" do

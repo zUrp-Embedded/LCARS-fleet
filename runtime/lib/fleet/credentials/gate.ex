@@ -3,10 +3,25 @@ defmodule Fleet.Credentials.Gate do
   Reads local Claude login-file shape for dashboard status and the spawn gate.
   Returns categories and path/expiry without token material. Token validity, expiry handling,
   scopes and plan eligibility are not checked here; the vendor/launcher handles authentication.
+
+  The caller names the login directory the pod actually uses: `~/.claude` for a pod outside the
+  sandbox, `pods_login_dir/1` for a sandboxed one. There is no fallback from one to the other: a
+  sandboxed pod falling back on `~/.claude` would be bound again to a file the host replaces.
   """
 
+  @pods_login_dirname ".claude-pods"
+
   @doc """
-  Reads <claude_dir>/.credentials.json. An OAuth map with a non-empty string accessToken
+  The login directory dedicated to the sandboxed pods, next to the human's `~/.claude`.
+  Created by `CLAUDE_CONFIG_DIR=<it> claude auth login`, and read by no session of the host.
+  """
+  @spec pods_login_dir(Path.t()) :: Path.t()
+  def pods_login_dir(claude_dir) do
+    claude_dir |> Path.dirname() |> Path.join(@pods_login_dirname)
+  end
+
+  @doc """
+  Reads <login_dir>/.credentials.json. An OAuth map with a non-empty string accessToken
   gives logged_in (including whitespace-only strings); absent/invalid tokens give not_logged_in.
   File/JSON/OAuth-shape errors give unreadable with a categorized reason.
 
@@ -18,8 +33,8 @@ defmodule Fleet.Credentials.Gate do
           %{status: :logged_in, path: Path.t(), expires_at_ms: integer() | nil}
           | %{status: :not_logged_in, path: Path.t()}
           | %{status: :unreadable, path: Path.t(), reason: atom()}
-  def status(claude_dir) do
-    creds_path = Path.join(claude_dir, ".credentials.json")
+  def status(login_dir) do
+    creds_path = Path.join(login_dir, ".credentials.json")
 
     with {:ok, raw} <- File.read(creds_path),
          {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) <- Jason.decode(raw),
@@ -54,8 +69,8 @@ defmodule Fleet.Credentials.Gate do
   credentials_unreadable or not_logged_in reason and path. This is not a live token check.
   """
   @spec validate(Path.t()) :: :ok | {:error, {:credentials_invalid, term()}}
-  def validate(claude_dir) do
-    case status(claude_dir) do
+  def validate(login_dir) do
+    case status(login_dir) do
       %{status: :logged_in} ->
         :ok
 

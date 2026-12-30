@@ -46,9 +46,10 @@ spec:
       - Bash
       - Monitor
       - ToolSearch
-      # Write/Edit : uniquement pour rediger son rapport. Il n'a pas le droit de
-      # commiter (ci-dessous), donc il ne peut pas « corriger en passant » — un
-      # relecteur qui repare ce qu'il relit ne relit plus rien.
+      # Write/Edit : uniquement pour rediger son rapport. La consigne lui interdit
+      # de commiter (ci-dessous) : il ne « corrige pas en passant » — un relecteur
+      # qui repare ce qu'il relit ne relit plus rien. (Une consigne, pas un verrou :
+      # voir `dev.yaml`. Un commit du juge ne partirait de toute facon nulle part.)
       - Write
       - Edit
     disallowedTools:
@@ -66,7 +67,9 @@ spec:
     git_ops_denied: [push, rebase, commit]
 
   knowledge:
-    skills: []
+    # Le juge relit le diff contre les memes guides que le dev a suivis : sans eux, il jugerait
+    # du code moderne avec des reflexes perimes.
+    skills: [modern-web-guidance]
     monk_registry: null
     monk_instance: null
 

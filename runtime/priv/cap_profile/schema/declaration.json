@@ -31,6 +31,54 @@
       "type": "string",
       "minLength": 1
     },
+    "upstream": {
+      "type": "string",
+      "pattern": "^https://[^/@\\s]+(/[^/\\s]+){2,}$",
+      "description": "The public repository the project comes from and goes back to (GitHub or GitLab), without credentials, query or `.git`: a FACT of the project, written by the import, or recorded later from its publication binding by the human (`lcars project upstream`). `lcars publish link <projet>` without --forge binds to it, resolved in the human's forge pool."
+    },
+    "org": {
+      "type": "object",
+      "description": "Declared by the human in the META-PROJECT of an organisation (the project whose upstream is https://github.com/<org>/<org>.github.io), and only there, by the human's gesture (`lcars project org`): the paths the org owns in its members (`owns`). The org and its members are not listed: they are read from each project's `upstream`. Read by Fleet.Project.Org, inert while :project_org_enabled is off.",
+      "additionalProperties": false,
+      "properties": {
+        "owns": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "doc_bound": {
+      "type": "object",
+      "description": "The DOC BOUND, as the project's human declares it: what a ticket of the `doc` card (merge forced without a jury) may change. `paths` = globs over repository-relative paths (Fleet.Workflow.StepOutputs syntax), every changed path must match one; `max_lines` = lines added plus removed by the diff base -> head; `max_files` (optional) = changed paths. Absent, the project takes the DEFAULT its catalogue declares (`doc_bound` in its catalogue.yaml, Fleet.Catalogue.doc_bound/1); declared, it REPLACES that default whole, nothing merged key by key; declared but invalid or unreadable, it never falls back on the default. No bound here and none in the catalogue: the project has no doc card. A hard floor is refused whatever `paths` says (this file, `.gitea/**`, harness instruction files, `.claude`). Read by Fleet.Project.Declaration.doc_bound/2, judged by Fleet.Workflow.DocBound at the delivery and again at the merge. Lives here because no delivery may touch this file.",
+      "required": [
+        "paths",
+        "max_lines"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_files": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "max_fan": {
       "type": "integer",
       "minimum": 1,

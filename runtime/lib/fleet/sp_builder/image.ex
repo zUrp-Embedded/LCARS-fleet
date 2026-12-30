@@ -20,6 +20,9 @@ defmodule Fleet.SPBuilder.Image do
   """
   @spec publish!() :: :ok
   def publish! do
+    # The socle is read from the release, the same for every scope: a broken one refuses the boot.
+    _ = Fleet.SPBuilder.Socle.entries()
+
     # Separate keys prevent same-named roles in different business catalogues sharing an image.
     for root <- Catalogue.installed_roots(), do: publish_scope!(root)
     :ok
@@ -51,7 +54,10 @@ defmodule Fleet.SPBuilder.Image do
       worker_protocol: read_worker_protocol!(root),
       human_protocol: read_protocol!(human_protocol_path(root), "human protocol"),
       # systemPrompt selects a role draft. EEx is frozen as source, evaluated later by SPBuilder.
-      templates: read_dir_map!(template_roots(root), "*.eex", &Path.basename(&1))
+      templates: read_dir_map!(template_roots(root), "*.eex", &Path.basename(&1)),
+      # Who this catalogue's cards convoke as judges: the socle's `judge` audience, frozen with
+      # the prompts it shapes rather than reread from the cards at each spawn.
+      socle_judges: Fleet.SPBuilder.Socle.card_judges(root)
     }
 
     # Re-read sources for drift tracking, including shadowed files. Concurrent edits can make
@@ -158,7 +164,8 @@ defmodule Fleet.SPBuilder.Image do
       {modop_roots(root), "*/sp.md"},
       {subagent_roots(root), "subagent-*.md"},
       {drafts_roots(root), "agent-*-base.md"},
-      {template_roots(root), "*.eex"}
+      {template_roots(root), "*.eex"},
+      {[Path.join(root, Catalogue.rel(:workflow_maps))], "*.yaml"}
     ]
     |> Enum.flat_map(fn {roots, glob} ->
       Enum.flat_map(roots, &(&1 |> Path.join(glob) |> Path.wildcard()))

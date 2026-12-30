@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/lib.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — primitives partagees par toutes les sondes
+# actif — primitives partagees par toutes les sondes
 #
 # Shared primitives for the `state_of_the_fleet` probes. Sourced, never executed.
 #
@@ -29,7 +26,7 @@
 #   0 conforme · 1 drift · 2 erreur-de-sonde
 #
 # Language: comments EN (source prose), emitted strings FR WITHOUT ACCENTS (the output is grepped
-# from a source tree, cf. the shell-CLI rule in fleet/CLAUDE.md).
+# from a source tree, cf. the language rule in runtime/CLAUDE.md).
 
 set -uo pipefail   # NO -e: a probe that fails must EMIT its failure, not abort the run.
 

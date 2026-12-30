@@ -1,7 +1,8 @@
 defmodule Fleet.Workflow.DeliverableGateTrailerTest do
   @moduledoc """
   F-01/F-03: real temporary Git histories exercise parsed coauthor trailers and first-parent
-  traversal. These tests do not authenticate authors or check ambiguous role-name prefixes.
+  traversal, and the exact match of the trailer (a role name that extends the expected one, or
+  the role's name under another address, is refused). These tests do not authenticate authors.
   """
   use ExUnit.Case, async: true
 
@@ -12,7 +13,7 @@ defmodule Fleet.Workflow.DeliverableGateTrailerTest do
   defp init_repo(dir) do
     git!(dir, ["init", "-q"])
     git!(dir, ["config", "user.name", "Lord Zurp"])
-    git!(dir, ["config", "user.email", "lordzurp.dev@gmail.com"])
+    git!(dir, ["config", "user.email", "lordzurp@example.com"])
     File.write!(Path.join(dir, "seed.txt"), "seed")
     git!(dir, ["add", "-A"])
     git!(dir, ["commit", "-q", "-m", "seed"])
@@ -49,6 +50,29 @@ defmodule Fleet.Workflow.DeliverableGateTrailerTest do
   test "trailer present but WRONG role → fail-loud", %{tmp_dir: dir} do
     base = init_repo(dir)
     commit!(dir, "a.txt", "feat: a\n\nCo-authored-by: LCARS-reviewer <reviewer@lcars.local>")
+
+    assert {:error, {:missing_coauthor_trailer, "engineer", [_]}} =
+             DeliverableGate.check_coauthor_trailer(dir, base, "engineer")
+  end
+
+  @tag :tmp_dir
+  test "a role whose name EXTENDS the expected one is not the expected role", %{tmp_dir: dir} do
+    base = init_repo(dir)
+
+    commit!(
+      dir,
+      "a.txt",
+      "feat: a\n\nCo-authored-by: LCARS-engineer-x <engineer-x@lcars.local>"
+    )
+
+    assert {:error, {:missing_coauthor_trailer, "engineer", [_]}} =
+             DeliverableGate.check_coauthor_trailer(dir, base, "engineer")
+  end
+
+  @tag :tmp_dir
+  test "the role's name under another address is not the role's trailer", %{tmp_dir: dir} do
+    base = init_repo(dir)
+    commit!(dir, "a.txt", "feat: a\n\nCo-authored-by: LCARS-engineer <someone@example.com>")
 
     assert {:error, {:missing_coauthor_trailer, "engineer", [_]}} =
              DeliverableGate.check_coauthor_trailer(dir, base, "engineer")
@@ -168,7 +192,7 @@ defmodule Fleet.Workflow.DeliverableGateTrailerTest do
   test "A0: the same merge range passes check_identity (imported system_starfleet author is base-side)",
        %{tmp_dir: dir} do
     {_root, feature_tip} = merge_conflict_fixture(dir)
-    assert :ok = DeliverableGate.check_identity(dir, feature_tip, ["lordzurp.dev@gmail.com"])
+    assert :ok = DeliverableGate.check_identity(dir, feature_tip, ["lordzurp@example.com"])
   end
 
   @tag :tmp_dir

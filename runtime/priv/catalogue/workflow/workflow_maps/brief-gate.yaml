@@ -1,6 +1,5 @@
 # Pipeline V2 — brief-gate (#8, 2026-06-18)
 #
-# Date: 2026-06-18
 # Statut: actif — gate dure de revue de brief (scoper) AVANT dispatch engineer.
 # Dérivé de: DECISIONS-attribution-promotion-concurrence-2026-06-18 + design #8 (build-spec passe 2-4).
 # Consommé par: Fleet.Workflow.Loader / Fleet.Pilot.Entry (type:->workflow_map) + StepDispatcher.workflow_map_role.
@@ -28,12 +27,13 @@ spec:
   # ressembler a un gate qui travaille. Vert -> le jury est convoque et le FAIT voyage dans son
   # brief (le juge ne re-derive pas ce qu'une machine atteste mieux que lui).
   ci: required
-  # C2 — carte par DÉFAUT de la flotte (celle qu'un projet non déclaré obtient : « on ne sait pas,
-  # donc on juge »). Même plancher que standard-qa : seul un finding critique renverse une
-  # approbation. Un seuil plus bas sur la carte par défaut ferait payer la sévérité à des projets
-  # que personne n'a qualifiés — exactement ce qu'interdit l'absence de champ `level` dans le schéma.
+  # C2 — le seuil de la carte : un finding au moins `important` renverse l'approbation du juge
+  # qui l'a mesuré (arbitrage, cf. `VerdictException`). C'est le PLANCHER de toute carte à jury,
+  # tenu hors du catalogue (`Fleet.Workflow.CatalogueGuards`, au démarrage et à
+  # `mix lcars.catalogue.verify`) : une carte peut durcir à `minor`, jamais déclarer `critical` ni
+  # omettre la politique. Un juge qui approuve avec un écart qui coûtera ne fait pas passer la PR.
   verdict_policy:
-    block_at: critical
+    block_at: important
   # Budget anti-emballement (obligatoire, donnée map-level) : nb de restarts complets tolérés avant escalade.
   max_rework_rounds: 2
   steps:

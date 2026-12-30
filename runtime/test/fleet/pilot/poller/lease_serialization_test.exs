@@ -100,6 +100,24 @@ defmodule Fleet.Pilot.Poller.LeaseSerializationTest do
     refute_received {:add_label, 41, _}
   end
 
+  # Revue org 2026-10-08 : une campagne de l'org, sans route, passait par la capacité — elle
+  # recevait wait/capacity, que rien ne levait, et une lecture de dépendances par tick.
+  test "an org campaign takes no seat and gets no wait label" do
+    TestEnv.put_env_restoring(:lcars_fleet, :pilot_max_fan, 1)
+
+    campaign = %{
+      "number" => 40,
+      "labels" => [%{"name" => "lcars-org-campaign"}, %{"name" => "wait/capacity"}]
+    }
+
+    tally = Lease.process_issues([campaign | issues()], MapSet.new(), opts(), seams())
+
+    assert tally.dispatched == 1
+    assert_received {:dispatched, 41}
+    refute_received {:dispatched, 40}
+    refute_received {:add_label, 40, _}
+  end
+
   test "max_fan = 3 → the three queued tickets start in the same tick" do
     TestEnv.put_env_restoring(:lcars_fleet, :pilot_max_fan, 3)
 
@@ -232,12 +250,15 @@ defmodule Fleet.Pilot.Poller.LeaseSerializationTest do
   end
 
   describe "⚖ a ticket parked under lcars-awaits-arch holds a seat iff its route is advanced (2026-09-05)" do
-    # The route is read off the labels by the REAL parser; `standard-qa`'s root is `brief-review`,
+    # The route is read off the labels by the REAL parser; `brief-gate`'s root is `brief-review`,
     # `build` comes after it. The parked ticket carries the HIGHEST number, so that « ENGAGED, seat
     # already counted » and « QUEUED, takes the first seat » cannot produce the same messages.
     defmodule RouteForge do
       def issue_dependencies(_repo, _n, _opts), do: {:ok, []}
       defdelegate route_from_labels(labels), to: Fleet.Forge.Client
+
+      # The fleet wrote the parked ticket's route (checked only at its root, the queued case).
+      def system_route(_repo, 44, _opts), do: {:ok, {"brief-gate", "brief-review"}}
 
       def add_label(_repo, n, label, _opts) do
         send(self(), {:add_label, n, label})
@@ -265,7 +286,7 @@ defmodule Fleet.Pilot.Poller.LeaseSerializationTest do
       %{
         "number" => 44,
         "labels" => [
-          %{"name" => "wfmap/standard-qa"},
+          %{"name" => "wfmap/brief-gate"},
           %{"name" => "stage/#{stage}"},
           %{"name" => "lcars-awaits-arch"}
         ]

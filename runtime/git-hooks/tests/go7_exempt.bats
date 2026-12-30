@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/git-hooks/tests/go7_exempt.bats
-# AUTHOR: DrDree
-# STARDATE: 2026-08-05
-# STATUS: bats tests for pre-commit — the evidence-directory marker, and what it must NOT relax
+# bats tests for pre-commit — the evidence-directory marker, and what it must NOT relax
 #
 # WHY THIS EXISTS. GO-7 requires a declarative header on every versioned file. A campaign corpus —
 # a captured SP, a verbatim brief, a replay input — is worth exactly the byte the agent read, so
@@ -53,7 +50,7 @@ commit_all() {
   commit_all
 
   [ "$status" -ne 0 ]
-  [[ "$output" == *"GO-7 violation"* ]]
+  [[ "$output" == *"header rule"* ]]
 }
 
 @test "with the marker, the same doc goes in" {
@@ -108,22 +105,106 @@ commit_all() {
 
 @test "the exemption covers EVERY extension — a captured script is a piece too" {
   mark_evidence "corpus"
-  printf '#!/usr/bin/env bash\necho ce que le pod a lance\n' > "$REPO/corpus/run.sh"
+  printf '#!/usr/bin/env bash\n# SOURCE: run.sh\n# AUTHOR: engineer\necho ce que le pod a lance\n' \
+    > "$REPO/corpus/run.sh"
 
   commit_all
 
-  # Without the marker this fails on the SOURCE header rule, not the .md one — same falsification,
+  # Without the marker this fails on the code-header rule, not the .md one — same falsification,
   # different branch of the hook.
   [ "$status" -eq 0 ]
 }
 
-@test "a source file outside the marked dir keeps its header requirement" {
+@test "a code file outside the marked dir is refused for its header, and named" {
   mark_evidence "corpus"
   mkdir -p "$REPO/bin"
-  printf '#!/usr/bin/env bash\necho hello\n' > "$REPO/bin/tool.sh"
+  printf '#!/usr/bin/env bash\n# SOURCE: bin/tool.sh\n# STARDATE: 2026.296\necho hello\n' \
+    > "$REPO/bin/tool.sh"
 
   commit_all
 
   [ "$status" -ne 0 ]
   [[ "$output" == *"bin/tool.sh"* ]]
+  [[ "$output" == *"git holds them"* ]]
+}
+
+@test "a code file without a header goes in, its opening comment kept" {
+  mkdir -p "$REPO/bin"
+  printf '#!/usr/bin/env bash\n# tool.sh — says hello, the one thing it does.\necho hello\n' \
+    > "$REPO/bin/tool.sh"
+
+  commit_all
+
+  [ "$status" -eq 0 ]
+}
+
+@test "a boxed banner is a code header too, and an extensionless script is code" {
+  mkdir -p "$REPO/bin"
+  printf '#!/bin/bash\n#     |  |  2026  |  | SOURCE: tool\necho hello\n' > "$REPO/bin/tool"
+
+  commit_all
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"bin/tool "* ]]
+}
+
+# --- The public pages: exempt by PATH, one test per clause, and the refusals that bound them ---
+
+@test "README.fr.md at the root goes in without a header, like README.md" {
+  headerless "README.md"
+  headerless "README.fr.md"
+
+  commit_all
+
+  [ "$status" -eq 0 ]
+}
+
+@test "a README.fr.md anywhere else is REFUSED — the clause is a path, not a basename" {
+  headerless "README.fr.md"
+  headerless "deploy/README.fr.md"
+
+  commit_all
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"✗  deploy/README.fr.md"* ]]
+  [[ "$output" != *"✗  README.fr.md"* ]]
+}
+
+@test "the Markdown pages of 9_Assets go in without a header, manual included" {
+  headerless "9_Assets/certificate.md"
+  headerless "9_Assets/manual/setup.en.md"
+
+  commit_all
+
+  [ "$status" -eq 0 ]
+}
+
+@test "9_Assets is exempt for its .md at the root ONLY — its yml and a nested 9_Assets are refused" {
+  headerless "9_Assets/certificate.md"
+  headerless "runtime/9_Assets/page.md"
+  printf '# SOURCE: 9_Assets/zurp.yml\nname: x\n' > "$REPO/9_Assets/zurp.yml"
+
+  commit_all
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"✗  9_Assets/zurp.yml"* ]]
+  [[ "$output" == *"✗  runtime/9_Assets/page.md"* ]]
+  [[ "$output" != *"certificate.md"* ]]
+}
+
+@test "a page of docs/ and the CHANGELOG without a header are REFUSED next to the exempt pages" {
+  headerless "README.fr.md"
+  headerless "9_Assets/manual/setup.en.md"
+  headerless "docs/architecture.md"
+  headerless "docs/architecture.fr.md"
+  headerless "CHANGELOG.md"
+
+  commit_all
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"✗  docs/architecture.md"* ]]
+  [[ "$output" == *"✗  docs/architecture.fr.md"* ]]
+  [[ "$output" == *"✗  CHANGELOG.md"* ]]
+  [[ "$output" != *"README.fr.md"* ]]
+  [[ "$output" != *"setup.en.md"* ]]
 }

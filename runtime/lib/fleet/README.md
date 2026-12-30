@@ -25,32 +25,39 @@ compile-invisible) are NOT in this table — see the "Seams runtime" section of 
 
 | Layer | Domain | H |
 |-------|--------|---|
-| OTP root | `Fleet.Application` | 12 |
-| surface | `Fleet.API` | 10 |
-| surface | `Fleet.Observation` | 11 |
-| steering | `Fleet.Pilot` | 8 |
-| steering | `Fleet.Admiral` | 9 |
+| OTP root | `Fleet.Application` | 13 |
+| surface | `Fleet.Probe` | 2 |
+| surface | `Fleet.API` | 11 |
+| surface | `Fleet.Observation` | 12 |
+| steering | `Fleet.Pilot` | 9 |
+| steering | `Fleet.Admiral` | 10 |
 | work | `Fleet.Roster` | 3 |
-| work | `Fleet.Workflow` | 5 |
-| work | `Fleet.Forge` | 6 |
-| work | `Fleet.Project` | 7 |
-| work | `Fleet.MCP` | 8 |
-| pod composition | `Fleet.ProjectBootstrap` | 3 |
-| pod composition | `Fleet.Spawner` | 4 |
+| work | `Fleet.Workflow` | 6 |
+| work | `Fleet.Forge` | 7 |
+| work | `Fleet.Project` | 8 |
+| work | `Fleet.MCP` | 9 |
+| pod composition | `Fleet.ProjectBootstrap` | 4 |
+| pod composition | `Fleet.Spawner` | 5 |
 | pod primitives | `Fleet.Credentials` | 2 |
 | pod primitives | `Fleet.SPBuilder` | 2 |
 | pod primitives | `Fleet.TaskQueue` | 2 |
+| pod primitives | `Fleet.PodRepo` | 3 |
+| foundation | `Fleet.BootGuard` | 0 |
 | foundation | `Fleet.Catalogue` | 0 |
 | foundation | `Fleet.Conflict` | 0 |
 | foundation | `Fleet.DurableLog` | 0 |
 | foundation | `Fleet.EnvParse` | 0 |
 | foundation | `Fleet.Event` | 0 |
+| foundation | `Fleet.Facts` | 0 |
 | foundation | `Fleet.FindingsWire` | 0 |
 | foundation | `Fleet.GitRef` | 0 |
 | foundation | `Fleet.Grace` | 0 |
+| foundation | `Fleet.HarnessMaterial` | 0 |
 | foundation | `Fleet.Labels` | 0 |
 | foundation | `Fleet.Layout` | 0 |
+| foundation | `Fleet.NoFollow` | 0 |
 | foundation | `Fleet.Opts` | 0 |
+| foundation | `Fleet.OrgMandate` | 0 |
 | foundation | `Fleet.PeriodicCheck` | 0 |
 | foundation | `Fleet.PodId` | 0 |
 | foundation | `Fleet.Publish.InFlight` | 0 |

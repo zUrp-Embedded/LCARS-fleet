@@ -1,8 +1,9 @@
 defmodule Fleet.MCP.Supervisor do
   @moduledoc """
-  Supervises the MCP boot guard, per-pod acceptors, connection/publish task pools
-  and mutation arbitration. The boot guard defaults to refusing undeclared boots;
-  it is configuration-based (see Server), not a process-origin check.
+  Supervises the MCP boot guard, per-pod acceptors, connection/publish task pools,
+  mutation arbitration and the contribution sas's send (`SasWarden`). The boot guard defaults
+  to refusing undeclared boots; it is configuration-based (see Server), not a process-origin
+  check.
   """
 
   use Supervisor
@@ -25,17 +26,19 @@ defmodule Fleet.MCP.Supervisor do
       {Fleet.MCP.Server, opts},
       # Mutation single-flight precedes connection workers.
       Fleet.MCP.Idempotency,
+      # Successive identical probes resume the run a timed-out call left in flight.
+      Fleet.MCP.ProbeRuns,
       {Registry, keys: :unique, name: Fleet.MCP.PodSocketRegistry},
       # Acceptors add temporary workers here; their own limit protects this fleet-wide ceiling.
       {Task.Supervisor, name: Fleet.MCP.ConnectionTaskSupervisor, max_children: 32},
-      # Off-turn `project_publish` workers: a long, host-side git+filter-repo
-      # job the tool call must not block on. A separate pool so a slow publish never starves the
-      # connection tasks above; the small cap bounds concurrent history rewrites.
+      # Off-turn `project_publish` and `project_contribute` workers: a host-side fetch, scan and push
+      # the tool call must not block on. A separate pool so a slow gesture never starves the
+      # connection tasks above; the small cap bounds concurrent gestures.
       {Task.Supervisor, name: Fleet.MCP.PublishTaskSupervisor, max_children: 4},
       PodSocketSupervisor
     ]
 
-    children = children ++ socket_warden_child()
+    children = children ++ socket_warden_child() ++ sas_warden_child()
 
     Supervisor.init(children,
       strategy: :one_for_one,
@@ -48,6 +51,15 @@ defmodule Fleet.MCP.Supervisor do
   defp socket_warden_child do
     if Application.get_env(:lcars_fleet, :mcp_start_socket_warden, true) do
       [Fleet.MCP.SocketWarden]
+    else
+      []
+    end
+  end
+
+  # Time 2 of a contribution: the send on the captain's yes. Tests drive `Sas` directly.
+  defp sas_warden_child do
+    if Application.get_env(:lcars_fleet, :mcp_start_sas_warden, true) do
+      [Fleet.MCP.SasWarden]
     else
       []
     end

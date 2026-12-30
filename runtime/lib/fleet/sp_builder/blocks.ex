@@ -2,14 +2,20 @@ defmodule Fleet.SPBuilder.Blocks do
   @moduledoc """
   Composes role prompts from ordered block lists, reading live catalogue files.
   Business blocks override system defaults through Catalogue.find/3; removing an override
-  restores the default. Prose can be translated, but runtime identifiers such as get_work_item,
-  submit_result, work_item_id, brief_ref, Monitor, watch.sh, turn.flag, LCARS_POD_DIR,
-  halt_wait_input and engage must retain their operational spelling.
+  restores the default. The socle blocks (`Fleet.SPBuilder.Socle`, `sp_builder/socle.yaml`) are
+  the exception: they are read from the release's system tree only, and a business file at
+  their relative path is refused, never composed.
+
+  Prose can be translated, but runtime identifiers such as get_work_item, submit_result,
+  work_item_id, brief_ref, RÉVEIL LCARS, turn.flag, LCARS_POD_DIR, halt_wait_input and engage
+  must retain their operational spelling.
 
   sp-map.yaml is read only from the supplied blocks_dir: composing catalogues own their
   manifest, while hand-written drafts need no map. Callers must provide trusted role/block
   names and invoke audit!/2 separately before generation when overwrite protection is needed.
   """
+
+  alias Fleet.SPBuilder.Socle
 
   # Static Date header satisfies GO-7 without making regenerated drafts change every day.
   @header "<!-- Date: 2026-07-08 — SP : fichier GÉNÉRÉ par `mix lcars.sp.gen` depuis sp_builder/sp_blocks/. " <>
@@ -126,17 +132,33 @@ defmodule Fleet.SPBuilder.Blocks do
   # Keep business-over-system block precedence and name the resolved path on read errors.
   # With no matching file, Catalogue.find returns the expected business path for diagnosis.
   defp read_block!(role, block, blocks_dir) do
+    if Socle.block?(block),
+      do: socle_block!(role, block, blocks_dir),
+      else: own_block!(role, block, blocks_dir)
+  end
+
+  defp own_block!(role, block, blocks_dir) do
     path = Fleet.Catalogue.find(blocks_dir, Fleet.Catalogue.rel(:sp_blocks), block <> ".md")
 
     case File.read(path) do
       {:ok, content} ->
-        content |> strip_leading_comment() |> String.trim_trailing()
+        Socle.block_body(content)
 
       {:error, reason} ->
         raise "SP blocks: role #{role} — block `#{block}` unreadable (#{path}): #{inspect(reason)} (no-fallback)"
     end
   end
 
-  # Removes any first HTML comment and surrounding whitespace, not only a Date header.
-  defp strip_leading_comment(content), do: String.replace(content, ~r/\A\s*<!--.*?-->\s*/s, "")
+  # A socle block composes the release's text; a business copy at its path is refused.
+  defp socle_block!(role, block, blocks_dir) do
+    own = Path.join(blocks_dir, block <> ".md")
+
+    if File.exists?(own) and not Socle.own_file?(own, block) do
+      raise "SP blocks: role #{role} — #{own} sits at the path of the socle block `#{block}` " <>
+              "(sp_builder/socle.yaml): a catalogue cannot replace the socle. Name your block " <>
+              "otherwise and list it beside `#{block}` — it is added on top."
+    end
+
+    Socle.text_of!(block)
+  end
 end

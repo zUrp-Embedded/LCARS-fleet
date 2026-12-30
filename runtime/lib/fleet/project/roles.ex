@@ -29,6 +29,8 @@ defmodule Fleet.Project.Roles do
   @gatekeeper_uniqueness "single writer of the signed merge"
   @conflict_resolver_uniqueness "single addressee of a conflict the producer could not close"
   @delegate_uniqueness "single addressee of a project escalation, ensured per repo and named by no card"
+  @org_lead_capability :onboarder
+  @org_lead_uniqueness "single lead of the fleet's orgs, the addressee of every mandate's escalation"
 
   @doc """
   Returns the truthy :producer_role option, then :pilot_producer_role application
@@ -73,6 +75,19 @@ defmodule Fleet.Project.Roles do
     Keyword.get(opts, :project_delegate_role) ||
       Application.get_env(:lcars_fleet, :pilot_project_delegate_role) ||
       resolve_structural!(@delegate_capability, "project delegate", @delegate_uniqueness)
+  end
+
+  @doc """
+  The role that LEADS the orgs of this fleet (`Fleet.Project.Org`): the sole role with the
+  `:onboarder` capability — the fleet operator, permanent, fleet-scoped. Mandates are its, and so
+  are their escalations. Overrides as `project_delegate_role/1` (`:org_lead_role`,
+  `:pilot_org_lead_role`).
+  """
+  @spec org_lead_role(keyword()) :: String.t()
+  def org_lead_role(opts \\ []) do
+    Keyword.get(opts, :org_lead_role) ||
+      Application.get_env(:lcars_fleet, :pilot_org_lead_role) ||
+      resolve_structural!(@org_lead_capability, "org lead", @org_lead_uniqueness)
   end
 
   @doc """
@@ -218,11 +233,13 @@ defmodule Fleet.Project.Roles do
     do: verdict_policy(load_project_card(repo, opts))
 
   @doc """
-  Uses the issue route's card when get_route succeeds and the card loads as a map.
-  A routed card with no policy returns nil directly. Returned route/load errors
-  fall back to the project's declared card, which may have a policy of its own.
+  Uses the card of the issue's route as `Fleet.Project.RouteGuard.review_route/4` judges it:
+  the verified route's card, or the ticket's default card for a route the guard does not follow
+  or cannot verify (read only: the dispatch rewrites the labels, this reader does not). A card
+  that loads with no policy returns nil directly. No route, unreadable labels or a card that does
+  not load fall back to the project's declared card, which may have a policy of its own.
 
-  :forge_opts goes to the forge call; routed-card loading uses repo catalogue options,
+  :forge_opts goes to the forge calls; card loading uses repo catalogue options,
   not caller workflow_maps_root overrides. Loader exceptions on that route are caught,
   but forge exceptions and failures of project fallback are not universally rescued.
   Merge decisions and status readers share this resolution to avoid policy drift.
@@ -230,13 +247,21 @@ defmodule Fleet.Project.Roles do
   @spec verdict_policy_for(module(), String.t(), integer(), keyword()) :: map() | nil
   def verdict_policy_for(forge, repo, issue_number, opts \\ [])
       when is_binary(repo) and is_integer(issue_number) do
-    forge_opts = Keyword.get(opts, :forge_opts, [])
+    guard_opts = Keyword.take(opts, [:forge_opts, :card_names, :code_root])
 
-    with {:ok, {map_name, _step}} <- forge.get_route(repo, issue_number, forge_opts),
+    with {:ok, map_name} <- guarded_card(forge, repo, issue_number, guard_opts),
          {:ok, card} when is_map(card) <- safe_load_card(map_name, repo) do
       verdict_policy(card)
     else
       _ -> verdict_policy(load_project_card(repo, opts))
+    end
+  end
+
+  defp guarded_card(forge, repo, issue_number, guard_opts) do
+    case Fleet.Project.RouteGuard.review_route(forge, repo, issue_number, guard_opts) do
+      {:ok, {map_name, _step}} -> {:ok, map_name}
+      {:unverified, _why, {map_name, _step}} -> {:ok, map_name}
+      _ -> :project
     end
   end
 

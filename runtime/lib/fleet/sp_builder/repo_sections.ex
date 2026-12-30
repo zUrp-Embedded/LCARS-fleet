@@ -13,9 +13,12 @@ defmodule Fleet.SPBuilder.RepoSections do
   require Logger
 
   # Doc carries documentation destination/expectations alongside Test's proof commands.
-  @repo_section_re ~r/^##\s+(Stack|Build|Test|Doc|Conventions|Commands|Gotchas)\b/m
-  # Keep the warning's expected names aligned with the matcher.
-  @repo_section_names ~w(Stack Build Test Doc Conventions Commands Gotchas)
+  # The names are Layout's; the matcher and the warning are built from the same list.
+  @repo_section_names Fleet.Layout.prompt_sections()
+  @repo_section_re Regex.compile!(
+                     "^##\\s+(" <> Enum.join(@repo_section_names, "|") <> ")\\b",
+                     "m"
+                   )
 
   @doc """
   Reads and filters named sections through ReceptionFilter. A matching section is
@@ -117,6 +120,10 @@ defmodule Fleet.SPBuilder.RepoSections do
   def extract(content) when is_binary(content) do
     content |> named_sections() |> Enum.join("\n\n")
   end
+
+  @doc "The section names the matcher accepts, as the architect and the scoper are told."
+  @spec section_names() :: [String.t()]
+  def section_names, do: @repo_section_names
 
   defp named_sections(content) do
     lines = String.split(content, "\n")

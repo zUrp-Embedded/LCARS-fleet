@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# SOURCE: deploy/gate.sh
-# AUTHOR: bob
-# STARDATE: 2026-09-12
-# STATUS: la porte de l'installeur — plancher shellcheck, en-têtes déclaratifs, puis le corpus bats, entier ou par couche
+# la porte de l'installeur — plancher shellcheck, en-têtes déclaratifs, puis le corpus bats, entier ou par couche
 #
 # USAGE  deploy/gate.sh [unit | integration | structure]
+#        deploy/gate.sh --suites <témoin>...  ces témoins seulement (tests/….bats, relatifs à deploy/) :
+#                                          l'entrée d'une portée de la CI (.gitea/ci/portees), qui ne
+#                                          joue ni le plancher shellcheck ni GO-7
 #        deploy/gate.sh --list-corpora     le corpus que cette porte joue, lu par mix lcars.contracts.check
 #
 #   unit          les fonctions d'une lib, sourcées et jouées avec des doublures
@@ -27,6 +27,18 @@ if [[ "${1:-}" == "--list-corpora" ]]; then
   [[ -d "$TESTS_DIR" ]] && printf '%s\n' "${TESTS_DIR#"$REPO_ROOT/"}"
   exit 0
 fi
+# --suites : la liste remplace la découverte, chaque témoin passe les mêmes refus (shebang, couche),
+# et seul bats joue ; sans elle, rien ne change
+SUITES=()
+if [[ "${1:-}" == "--suites" ]]; then
+  shift
+  [[ $# -gt 0 ]] || { echo "ÉCHEC: --suites sans témoin — cette entrée ne mesurerait rien." >&2; exit 1; }
+  for _s in "$@"; do
+    [[ "$_s" == tests/*.bats && "$_s" != *..* && -f "$HERE/$_s" ]] || { echo "ÉCHEC: « $_s » n'est pas un témoin de $TESTS_DIR (tests/….bats)" >&2; exit 1; }
+    SUITES+=("$HERE/$_s")
+  done
+  set --
+fi
 COUCHE="${1:-}"
 if [[ -n "$COUCHE" && " $COUCHES " != *" $COUCHE "* ]]; then
   echo "ÉCHEC: couche inconnue « $COUCHE » — unit, integration ou structure." >&2
@@ -37,10 +49,14 @@ if [[ $# -gt 1 ]]; then
   exit 1
 fi
 
-echo "=== gate de l'installeur : $HERE${COUCHE:+ — couche $COUCHE} ==="
+echo "=== gate de l'installeur : $HERE${COUCHE:+ — couche $COUCHE}${SUITES[0]:+ — ${#SUITES[@]} témoin(s) nommé(s)} ==="
 
 # un corpus vide est un échec, jamais un saut : zéro test joué se lirait comme zéro test rouge
-mapfile -t BATS_FILES < <(find "$TESTS_DIR" -type f -name '*.bats' 2>/dev/null | sort)
+if [[ "${#SUITES[@]}" -gt 0 ]]; then
+  mapfile -t BATS_FILES < <(printf '%s\n' "${SUITES[@]}" | sort -u)
+else
+  mapfile -t BATS_FILES < <(find "$TESTS_DIR" -type f -name '*.bats' 2>/dev/null | sort)
+fi
 if [[ "${#BATS_FILES[@]}" -eq 0 ]]; then
   echo "ÉCHEC: aucun .bats sous $TESTS_DIR — la porte de l'installeur ne mesure rien." >&2
   exit 1
@@ -84,32 +100,35 @@ if ! command -v bats >/dev/null 2>&1; then
   exit 1
 fi
 
-# la liste vient d'un find, pas de git : la porte se joue aussi sur un kit détaré sans .git ; les
-# entrées sans extension se reconnaissent à leur shebang, et chaque .bats a le sien (vérifié ci-dessus)
-mapfile -t SHELL_FILES < <(
-  find "$HERE" -type f 2>/dev/null | sort | while IFS= read -r f; do
-    IFS= read -r first < "$f" || true
+if [[ "${#SUITES[@]}" -eq 0 ]]; then
+  # les planchers portent sur tout l'arbre de la porte : une liste nommée (--suites) ne les joue pas
+  # la liste vient d'un find, pas de git : la porte se joue aussi sur un kit détaré sans .git ; les
+  # entrées sans extension se reconnaissent à leur shebang, et chaque .bats a le sien (vérifié ci-dessus)
+  mapfile -t ARBRE < <({ find "$HERE" -type f 2>/dev/null; [[ ! -f "$HERE/../install.sh" ]] || readlink -f "$HERE/../install.sh"; } | sort)
+  SHELL_FILES=()
+  for f in "${ARBRE[@]}"; do
     case "$f" in
-      *.bats|*.sh|*.bash) printf '%s\n' "$f"; continue ;;
+      *.bats|*.sh|*.bash) SHELL_FILES+=("$f"); continue ;;
     esac
-    [[ "$first" =~ ^#!.*(bash|[^a-z]sh)([[:space:]]|$) ]] && printf '%s\n' "$f"
+    IFS= read -r first < "$f" || true
+    [[ ! "$first" =~ ^#!.*(bash|[^a-z]sh)([[:space:]]|$) ]] || SHELL_FILES+=("$f")
   done
-)
-if ! command -v shellcheck >/dev/null 2>&1; then
-  echo "ÉCHEC: shellcheck absent — ${#SHELL_FILES[@]} fichier(s) shell de l'installeur non audités." >&2
-  echo "       Installer : apt install shellcheck." >&2
-  exit 1
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    echo "ÉCHEC: shellcheck absent — ${#SHELL_FILES[@]} fichier(s) shell de l'installeur non audités." >&2
+    echo "       Installer : apt install shellcheck." >&2
+    exit 1
+  fi
+  SC_FLOOR_RC=0
+  SC_FLOOR="$(shellcheck -x --source-path=SCRIPTDIR -S warning -f gcc "${SHELL_FILES[@]}" 2>&1)" || SC_FLOOR_RC=$?
+  if [[ "$SC_FLOOR_RC" -ne 0 ]]; then
+    printf '%s\n' "$SC_FLOOR" >&2
+    echo "ÉCHEC: shellcheck plancher — $(printf '%s\n' "$SC_FLOOR" | grep -c ':') signalement(s) de sévérité >= warning sur $(printf '%s\n' "$SC_FLOOR" | cut -d: -f1 | sort -u | grep -c .) fichier(s)." >&2
+    exit 1
+  fi
+  echo "--- shellcheck plancher (-S warning, ${#SHELL_FILES[@]} fichier(s) shell de l'installeur) : OK ---"
+else
+  echo "--- shellcheck plancher : non joué (--suites, ${#SUITES[@]} témoin(s) nommé(s)) ---"
 fi
-set +e
-SC_FLOOR="$(shellcheck -x --source-path=SCRIPTDIR -S warning -f gcc "${SHELL_FILES[@]}" 2>&1)"
-SC_FLOOR_RC=$?
-set -e
-if [[ "$SC_FLOOR_RC" -ne 0 ]]; then
-  printf '%s\n' "$SC_FLOOR" >&2
-  echo "ÉCHEC: shellcheck plancher — $(printf '%s\n' "$SC_FLOOR" | grep -c ':') signalement(s) de sévérité >= warning sur $(printf '%s\n' "$SC_FLOOR" | cut -d: -f1 | sort -u | grep -c .) fichier(s)." >&2
-  exit 1
-fi
-echo "--- shellcheck plancher (-S warning, ${#SHELL_FILES[@]} fichier(s) shell de l'installeur) : OK ---"
 
 # les deux prédicats GO-7 sont une copie de ceux de runtime/git-hooks/pre-commit : cette porte ne
 # source rien hors de deploy/, c'est ce qu'elle garantit ; installer_gate.bats tient l'accord des copies
@@ -128,45 +147,48 @@ go7_md_header() {
   grep -qE '<!--\s*Date\s*:' <<<"$h" && return 0
   return 1
 }
-go7_source_header() {
-  [[ -n "$(head -20 "$1" 2>/dev/null | grep -Ei 'SOURCE:|AUTHOR:|STARDATE:')" ]]
+# vrai quand le fichier s'ouvre sur un en-tête de code : la date, l'auteur et l'histoire sont à git
+go7_code_header() {
+  local h; h="$(head -20 "$1" 2>/dev/null)"
+  grep -qE '^[[:space:]]*(#|//|--|;)[^A-Za-z]*(SOURCE|AUTHOR|STARDATE|DATE|Date|REVISED):' <<<"$h"
 }
-GO7_BAD=()
-GO7_N=0
-while IFS= read -r f; do
-  go7_exempt "$f" && continue
-  GO7_N=$((GO7_N + 1))
-  case "${f##*.}" in
-    md) go7_md_header "$f" || GO7_BAD+=("${f#"$HERE/"}") ;;
-    sh|py) go7_source_header "$f" || GO7_BAD+=("${f#"$HERE/"}") ;;
-  esac
-done < <(find "$HERE" -type f \( -name '*.md' -o -name '*.sh' -o -name '*.py' \) 2>/dev/null | sort)
-if [[ ${#GO7_BAD[@]} -gt 0 ]]; then
-  echo "ÉCHEC: GO-7 — ${#GO7_BAD[@]} fichier(s) sans en-tête déclaratif sous $HERE :" >&2
-  printf '   %s\n' "${GO7_BAD[@]}" >&2
-  echo "   (.md : une ligne **Date** ; .sh/.py : SOURCE:, AUTHOR: ou STARDATE: dans les 20 premières lignes)" >&2
-  exit 1
+if [[ "${#SUITES[@]}" -eq 0 ]]; then
+  GO7_BAD=()
+  GO7_N=0
+  for f in "${ARBRE[@]}"; do
+    case "${f##*.}" in md|sh|bash|bats|py) ;; *) continue ;; esac
+    go7_exempt "$f" && continue
+    GO7_N=$((GO7_N + 1))
+    case "${f##*.}" in
+      md) go7_md_header "$f" || GO7_BAD+=("${f#"$HERE/"}  ← document sans en-tête") ;;
+      *) ! go7_code_header "$f" || GO7_BAD+=("${f#"$HERE/"}  ← en-tête de code") ;;
+    esac
+  done
+  if [[ ${#GO7_BAD[@]} -gt 0 ]]; then
+    echo "ÉCHEC: GO-7 — ${#GO7_BAD[@]} fichier(s) hors de la règle des en-têtes sous $HERE :" >&2
+    printf '   %s\n' "${GO7_BAD[@]}" >&2
+    echo "   (.md : une ligne **Date** ; le code n'en porte aucun : ni SOURCE:, AUTHOR:, STARDATE:, DATE: ni REVISED:, git les tient)" >&2
+    exit 1
+  fi
+  echo "--- GO-7 : en-têtes ($GO7_N fichier(s) .md et de code de l'installeur) : OK ---"
+else
+  echo "--- GO-7 : non joué (--suites, ${#SUITES[@]} témoin(s) nommé(s)) ---"
 fi
-echo "--- GO-7 : en-têtes déclaratifs ($GO7_N fichier(s) .md/.sh/.py de l'installeur) : OK ---"
 
-# copie assumée du bloc de runtime/test/shell_gate.sh : sans elle, l'environnement du lanceur
-# (FORGE_BASE_URL exporté par provision --env, un LCARS_SEAT_UID_FILE posé à la main, PROV_FLEET_GROUP
-# qui voyage par services.env) retunerait la mesure ; installer_gate.bats tient l'accord des copies
+# l'environnement du lanceur ne règle pas la mesure : un FORGE_BASE_URL exporté par provision --env, ou
+# un LCARS_DECOR_ROOT posé à la main, retuneraient les témoins
+mapfile -t NEUTRES < <(compgen -v | grep -E '^(LCARS_|PROV_|FORGE_)' | sort || true)
 BATS_ENV=()
-while read -r v; do [[ -n "$v" ]] && BATS_ENV+=(-u "$v"); done < <(
-  compgen -v | grep -E '^(LCARS_|PROV_|FORGE_)' | sort
-)
-if [[ "${#BATS_ENV[@]}" -gt 0 ]]; then
-  echo "--- ${#BATS_ENV[@]} variable(s) du lanceur neutralisée(s) : ${BATS_ENV[*]//-u/}"
+for v in "${NEUTRES[@]}"; do BATS_ENV+=(-u "$v"); done
+if [[ "${#NEUTRES[@]}" -gt 0 ]]; then
+  echo "--- ${#NEUTRES[@]} variable(s) du lanceur neutralisée(s) : ${NEUTRES[*]}"
 fi
 
 echo "--- bats${COUCHE:+ (couche $COUCHE)} : ${#JOUES[@]} fichier(s), $BATS_TEST_COUNT cas ---"
 # un cas sauté n'est pas un cas joué : le verdict les compte, sinon un poste qui en saute soixante rend le même vert
 SORTIE="$(mktemp "${TMPDIR:-/tmp}/gate-bats.XXXXXX")"
-set +e
-env "${BATS_ENV[@]}" bats "${JOUES[@]}" | tee "$SORTIE"
-RC="${PIPESTATUS[0]}"
-set -e
+RC=0
+env "${BATS_ENV[@]}" bats "${JOUES[@]}" | tee "$SORTIE" || RC=$?
 SAUTES="$(grep -c '# skip' "$SORTIE" || true)"
 rm -f "$SORTIE"
 

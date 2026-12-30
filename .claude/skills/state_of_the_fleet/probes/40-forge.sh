@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/40-forge.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 40 : la forge
+# actif — sonde 40 : la forge
 #
 # THE PLANE WHERE AMBIGUITY IS THE NORM, which is why `unknown` exists at all. Measured on a live
 # pod: `GET /api/v1/orgs/fleet` answers 404 while `GET /api/v1/orgs/fleet/repos` answers `200 []`.

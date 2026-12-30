@@ -31,7 +31,15 @@ defmodule Fleet.Spawner.Pod.Egress do
   # the sandbox’s refusal as destination authorization failure.
   @refuse_method "HTTP/1.1 501 Not Implemented\r\n\r\n" <>
                    "The LCARS pod proxy tunnels CONNECT only — plain HTTP is not proxied.\r\n" <>
-                   "This is the SANDBOX refusing, not the destination: nothing was sent.\r\n"
+                   "This is the SANDBOX refusing, not the destination: nothing was sent.\r\n" <>
+                   "A pod installs no system package (apt & co.): ask with the `toolchain_request` " <>
+                   "tool; a test suite that needs one is proved by the CI, not in the pod.\r\n"
+  # An ALLOWED host the proxy could not reach (DNS down, network cut): not a policy refusal. Answering
+  # the allowlist's 403 here told agents « blocked » for hosts they are allowed to reach (2026-09-23,
+  # a laptop waking up with no DNS yet).
+  @upstream_down "HTTP/1.1 502 Bad Gateway\r\n\r\n" <>
+                   "The LCARS pod proxy could not reach this ALLOWED host (network or DNS failure). " <>
+                   "Not a policy refusal: retry later.\r\n"
   @connect_timeout_ms 10_000
 
   @doc """
@@ -59,7 +67,7 @@ defmodule Fleet.Spawner.Pod.Egress do
 
   defp provision_socket(pod_id, cap_profile, launcher_path, path) do
     with :ok <- File.mkdir_p(Path.dirname(path)) do
-      case start(path, warn_if_open(allowlist(cap_profile, launcher_path), cap_profile),
+      case start(path, note_policy(allowlist(cap_profile, launcher_path), cap_profile),
              pod_id: pod_id
            ) do
         {:ok, listen} ->
@@ -72,9 +80,13 @@ defmodule Fleet.Spawner.Pod.Egress do
     end
   end
 
-  # Record the role’s open policy explicitly; lack of blocked-host logs does not explain it.
-  defp warn_if_open(:open, cap_profile) do
-    Logger.warning(
+  # ⚠ INFO, NOT WARNING, AND THAT IS THE POINT (⚖ user 2026-09-17): every role now declares
+  # `network: open`. A warning per pod would fire on every spawn, for a decision that was taken —
+  # and a line that always fires stops being read, taking the lines that matter with it. This is a
+  # lifecycle fact: the policy this pod runs under, recorded because the absence of blocked-host
+  # logs does not explain itself. The day a role is closed again, ITS line changes here.
+  defp note_policy(:open, cap_profile) do
+    Logger.info(
       "Egress: role #{CapProfile.name(cap_profile)} runs with an OPEN allowlist (`network: open`) " <>
         "— every host is reachable. The pod is still sealed and still leaves through this proxy; " <>
         "what is gone is the host wall."
@@ -83,7 +95,14 @@ defmodule Fleet.Spawner.Pod.Egress do
     :open
   end
 
-  defp warn_if_open(allowed, _cap_profile), do: allowed
+  defp note_policy(allowed, cap_profile) do
+    Logger.info(
+      "Egress: role #{CapProfile.name(cap_profile)} runs behind a host wall " <>
+        "(`network: #{CapProfile.network(cap_profile)}`, #{length(allowed)} host(s) allowed)."
+    )
+
+    allowed
+  end
 
   @doc """
   Closes the listener and attempts to remove its socket file/directory.
@@ -323,27 +342,25 @@ defmodule Fleet.Spawner.Pod.Egress do
   end
 
   # The host resolver appends its search list to a bare name: on a network whose DNS answers
-  # every name under that suffix, a host that does not exist resolves and the wall opens.
-  # An absolute name (trailing dot) is looked up as is; an IP literal is used as is.
-  defp upstream_name(host) do
-    chars = String.to_charlist(host)
+  # every name under that suffix, a host that does not exist resolves and the wall opens. An IP
+  # literal is used as is; a name the hosts file declares (/etc/hosts, a container's `extra_hosts`)
+  # connects to that address; any other name is looked up absolute (trailing dot).
+  defp upstream_address(host) do
+    name = String.to_charlist(host)
 
-    case :inet.parse_address(chars) do
-      {:ok, _} -> chars
-      _ -> String.to_charlist(String.trim_trailing(host, ".") <> ".")
+    with {:error, _} <- :inet.parse_address(name),
+         {:error, _} <- :inet_hosts.gethostbyname(name, :inet) do
+      String.to_charlist(String.trim_trailing(host, ".") <> ".")
+    else
+      {:ok, {:hostent, _name, _aliases, :inet, 4, [ip | _]}} -> ip
+      {:ok, ip} -> ip
     end
   end
 
   defp serve(client, allowed, pod_id) do
     with {:ok, line} <- :gen_tcp.recv(client, 0, @connect_timeout_ms),
          {:ok, host, port} <- decide(line, allowed),
-         {:ok, upstream} <-
-           :gen_tcp.connect(
-             upstream_name(host),
-             port,
-             [:binary, active: false],
-             @connect_timeout_ms
-           ) do
+         {:ok, upstream} <- connect_upstream(host, port) do
       :ok = :gen_tcp.send(client, @accept)
       splice(client, upstream)
     else
@@ -352,10 +369,28 @@ defmodule Fleet.Spawner.Pod.Egress do
         _ = :gen_tcp.send(client, refusal_for(reason))
         :gen_tcp.close(client)
 
-      {:error, reason} ->
-        Logger.warning("Egress[#{pod_id}]: upstream failed (#{inspect(reason)})")
-        _ = :gen_tcp.send(client, @refuse)
+      {:error, {:upstream, host, port, reason}} ->
+        Logger.warning("Egress[#{pod_id}]: upstream #{host}:#{port} failed (#{inspect(reason)})")
+        _ = :gen_tcp.send(client, @upstream_down)
         :gen_tcp.close(client)
+
+      {:error, reason} ->
+        Logger.warning("Egress[#{pod_id}]: client request unreadable (#{inspect(reason)})")
+        :gen_tcp.close(client)
+    end
+  end
+
+  # The failure names the host it was for: an `:nxdomain` without a host says nothing to whoever
+  # reads the log.
+  defp connect_upstream(host, port) do
+    case :gen_tcp.connect(
+           upstream_address(host),
+           port,
+           [:binary, active: false],
+           @connect_timeout_ms
+         ) do
+      {:ok, socket} -> {:ok, socket}
+      {:error, reason} -> {:error, {:upstream, host, port, reason}}
     end
   end
 

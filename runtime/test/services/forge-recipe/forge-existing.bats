@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/forge-recipe/forge-existing.bats
-# AUTHOR: drdree
-# STARDATE: 2026-08-16
-# STATUS: bats tests for deps/forge-existing.sh — la sonde qui alimente les blocs `import`
+# bats tests for deps/forge-existing.sh — la sonde qui alimente les blocs `import`
 #
 # CE QUE CETTE SONDE DECIDE. Sa sortie EST le jeu de blocs `import` de l'apply. Un objet qu'elle
 # oublie est un objet que tofu tente de creer, et Gitea rend 409 — loin d'ici. Un objet qu'elle
@@ -41,6 +38,7 @@ esac
 if [[ "$code" != 200 ]]; then printf '\n%s' "$code"; exit 0; fi
 case "$path" in
   users/*)      printf '{"id":%s,"login":"%s"}\n%s' "${FAKE_USER_ID:-13}" "${path#users/}" "$code" ;;
+  orgs/*/teams*page=2*) printf '%s\n%s' "${FAKE_TEAMS_PAGE2:-[]}" "$code" ;;
   orgs/*/teams*) printf '[{"id":4,"name":"humans"},{"id":6,"name":"system"},{"id":1,"name":"Owners"}]\n%s' "$code" ;;
   orgs/*)       printf '{"id":10,"username":"%s"}\n%s' "${path#orgs/}" "$code" ;;
   *)            printf '{}\n%s' "$code" ;;
@@ -123,6 +121,20 @@ probe() { # $1..= paires cle=valeur qui ecrasent le defaut
   jq_out '(has("team:fantome") | not) and has("team:humans")'
 }
 
+# La forge plafonne `limit` (50 par defaut, reglable) : l'ancienne garde « >= 100 » ne pouvait jamais
+# se declencher. Une page 2 non vide EST la troncature, quel que soit le plafond.
+@test "sonde: des teams au-dela d'une page de la forge => echec FORT, jamais un ensemble tronque" {
+  FAKE_TEAMS_PAGE2='[{"id":99,"name":"en-trop"}]' probe "teams=humans"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ne tiennent pas dans une page"* ]]
+}
+
+@test "sonde: une page 2 ILLISIBLE ne vaut pas une page 2 vide" {
+  FAKE_CODE_orgs_fleet_teams_limit_50_page_2=500 probe "teams=humans"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"page 2 est"*"illisible"* ]]
+}
+
 @test "sonde: une forge VIERGE rend {} et pas null — null n'est pas une map" {
   # `jq -s add` sur une liste vide rend `null`, que tofu refuse avec un message qui ne nomme rien.
   # C'est le cas NOMINAL du premier deploiement, donc celui qu'on ne peut pas se permettre de rater.
@@ -145,7 +157,7 @@ probe() { # $1..= paires cle=valeur qui ecrasent le defaut
   # Le mensonge que ce temoin interdit : rendre {} ferait creer par tofu des teams qui existent, et
   # le 409 tomberait a l'apply, loin d'ici. Le message doit NOMMER la variable a exporter.
   run env -u FORGE_ADMIN_TOKEN -u TF_VAR_gitea_token bash -c \
-    "printf '%s' '{\"gitea_url\":\"http://forge.test\",\"org\":\"fleet\",\"users\":\"\",\"teams\":\"humans\"}' | FAKE_CODE_orgs_fleet_teams_limit_100=401 '$SCRIPT'"
+    "printf '%s' '{\"gitea_url\":\"http://forge.test\",\"org\":\"fleet\",\"users\":\"\",\"teams\":\"humans\"}' | FAKE_CODE_orgs_fleet_teams_limit_50_page_1=401 '$SCRIPT'"
   [ "$status" -ne 0 ]
   [[ "$output" == *"TF_VAR_gitea_token"* ]]
 }

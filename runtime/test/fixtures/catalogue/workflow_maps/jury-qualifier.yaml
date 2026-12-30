@@ -1,0 +1,15 @@
+# Carte de TEST — une carte de projet jugée par le seul qualifier, CI requise. Le catalogue livré
+# n'en porte plus : les témoins qui mesurent une variation de jury la lisent ici.
+kind: WorkflowMap
+metadata:
+  name: jury-qualifier
+  description: "Carte de test : un engineer, le qualifier seul juge"
+  presentation: "Carte de test — un seul step, jury réduit au qualifier."
+spec:
+  jury: [qualifier]
+  ci: required
+  max_rework_rounds: 1
+  steps:
+    build:
+      role: engineer
+      needs: []

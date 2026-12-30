@@ -1,76 +1,65 @@
 defmodule Fleet.Pilot.ConflictApply do
   @moduledoc """
-  Tier-0 conflict writer: merges the requested base into a temporary feature worktree,
-  resolves unmerged files, and pushes only after all resolutions and the commit succeed.
-  Review of the resulting head is the caller's responsibility.
+  Tier-0 conflict writer: reads the PR's base and feature branches from the forge into an engine
+  quarantine, merges the base into a worktree of the feature there, resolves unmerged files, and
+  pushes the result to the forge's feature branch, never forced, only after all resolutions and
+  the commit succeed. No face is touched (the workshop face is a pod's repository, the code face
+  the human's working tree). Review of the resulting head is the caller's responsibility.
   """
   alias Fleet.Conflict
+  alias Fleet.PodRepo.Fetch
   alias Fleet.Project.GitOps
 
+  # A mechanical resolution is an act of the system: its identity on both sides.
   defp author, do: Fleet.Credentials.ForgeIdentity.system_identity()
 
   @doc """
-  Merges and pushes `feature_ref`; requires `:dir` and `:base_branch` for the PR's face.
-  `:auth` and `:fetch` default to true. Returns `{:ok, :auto_resolved}` or a returned
-  Git/file/resolution error. Missing required options raise. The clone check requires
-  a `.git` directory, so linked worktrees are rejected. `repo` is unused.
+  Merges `:base_branch` (a branch name) into `feature_ref` and pushes it. Returns
+  `{:ok, :auto_resolved}` or a returned Git/file/resolution/push error (a feature branch moved
+  meanwhile is a refused push, never overwritten). Missing required options raise. Options:
+  `:auth` (the forge read, default true), `:base_url` (as for
+  `Fleet.Project.Onboard.repo_url/2`), `:scratch_root`.
   """
   @spec apply(String.t(), String.t(), keyword()) :: {:ok, :auto_resolved} | {:error, term()}
-  def apply(_repo, feature_ref, opts \\ []) do
-    dir = Keyword.fetch!(opts, :dir)
+  def apply(repo, feature_ref, opts \\ []) do
+    base_branch = Keyword.fetch!(opts, :base_branch)
 
-    if File.dir?(Path.join(dir, ".git")) do
-      apply_in(dir, feature_ref, opts)
-    else
-      {:error, :no_local_clone}
+    with {:ok, url} <- Fleet.Project.Onboard.repo_url(repo, Keyword.take(opts, [:base_url])) do
+      opts
+      |> Fetch.scratch_root()
+      |> Fetch.with_quarantine(&apply_in(&1, url, feature_ref, base_branch, opts))
     end
   end
 
-  @doc """
-  Runs against an explicit clone, requiring `:base_branch`. Uses a unique worktree
-  directory but a shared sanitized branch name; concurrent calls are not isolated.
-  Cleanup errors are ignored and exceptions bypass cleanup.
-  """
-  @spec apply_in(String.t(), String.t(), keyword()) :: {:ok, :auto_resolved} | {:error, term()}
-  def apply_in(dir, feature_ref, opts \\ []) do
-    base_branch = Keyword.fetch!(opts, :base_branch)
-    auth = Keyword.get(opts, :auth, true)
-    fetch? = Keyword.get(opts, :fetch, true)
-    apply_branch = "lcars-apply-" <> sanitize(feature_ref)
-    wt = Path.join(System.tmp_dir!(), "lcars-apply-#{:erlang.unique_integer([:positive])}")
+  # The worktree lives inside the quarantine: removing the quarantine removes it.
+  defp apply_in(q, url, feature_ref, base_branch, opts) do
+    wt = Path.join(q, "worktree")
 
-    result =
-      with :ok <- maybe_fetch(dir, fetch?, auth),
-           :ok <-
-             GitOps.run([
-               "-C",
-               dir,
-               "worktree",
-               "add",
-               "-f",
-               "-B",
-               apply_branch,
-               wt,
-               "origin/#{feature_ref}"
-             ]),
-           :ok <- merge_and_resolve(wt, base_branch),
-           :ok <- GitOps.run(["-C", wt, "push", "origin", "HEAD:#{feature_ref}"], auth: auth) do
-        {:ok, :auto_resolved}
-      end
-
-    cleanup(dir, wt, apply_branch)
-    result
+    with :ok <-
+           Fleet.Pilot.ConflictProbe.forge_branches(q, url, [base_branch, feature_ref], opts),
+         :ok <-
+           GitOps.run(["-C", q, "worktree", "add", "-q", "--detach", wt, forge(feature_ref)]),
+         :ok <- merge_and_resolve(wt, base_branch, feature_ref),
+         {:ok, sha} <- GitOps.read(["-C", wt, "rev-parse", "HEAD"]),
+         {:ok, true} <-
+           Fleet.Workflow.Git.push(q, url, "#{sha}:refs/heads/#{feature_ref}") do
+      {:ok, :auto_resolved}
+    end
   end
 
-  defp maybe_fetch(_dir, false, _auth), do: :ok
-  defp maybe_fetch(dir, true, auth), do: GitOps.run(["-C", dir, "fetch", "origin"], auth: auth)
+  defp forge(branch), do: "refs/forge/" <> branch
 
   # diff3 supplies the base needed by one_side_change, delete_no_change and
   # non_overlapping. Without it the write path cannot reproduce those probe classifications.
-  defp merge_and_resolve(wt, base_branch) do
+  # The message names the branches: Git's own would name the quarantine's ref.
+  defp merge_and_resolve(wt, base_branch, feature_ref) do
+    message = "Merge branch '#{base_branch}' into #{feature_ref}"
+
     case GitOps.run(
-           ["-C", wt, "-c", "merge.conflictStyle=diff3", "merge", "--no-edit", base_branch],
-           author: author()
+           ["-C", wt, "-c", "merge.conflictStyle=diff3", "merge", "--no-edit", "-m", message] ++
+             [forge(base_branch)],
+           author: author(),
+           committer: :author
          ) do
       :ok ->
         :ok
@@ -91,7 +80,7 @@ defmodule Fleet.Pilot.ConflictApply do
 
   defp resolve_unmerged(wt, {:ok, files}) do
     case resolve_all(wt, files) do
-      :ok -> GitOps.run(["-C", wt, "commit", "--no-edit"], author: author())
+      :ok -> GitOps.run(["-C", wt, "commit", "--no-edit"], author: author(), committer: :author)
       {:error, _} = err -> abort(wt, err)
     end
   end
@@ -105,13 +94,13 @@ defmodule Fleet.Pilot.ConflictApply do
     end
   end
 
+  # The checkout is the PR's content, which pods write: a conflicted path that is a link (or lies
+  # under one) is never read nor written through — it is a conflict this engine does not resolve.
   defp resolve_all(wt, files) do
     Enum.reduce_while(files, :ok, fn file, :ok ->
-      path = Path.join(wt, file)
-
-      with {:ok, content} <- File.read(path),
+      with {:ok, content} <- Fleet.NoFollow.read(wt, file),
            {:ok, %{merged: merged}} when is_binary(merged) <- Conflict.resolve(content),
-           :ok <- File.write(path, merged),
+           :ok <- Fleet.NoFollow.write(wt, file, merged),
            :ok <- GitOps.run(["-C", wt, "add", "--", file]) do
         {:cont, :ok}
       else
@@ -125,13 +114,4 @@ defmodule Fleet.Pilot.ConflictApply do
     _ = GitOps.run(["-C", wt, "merge", "--abort"])
     err
   end
-
-  defp cleanup(dir, wt, apply_branch) do
-    _ = GitOps.run(["-C", dir, "worktree", "remove", "--force", wt])
-    _ = GitOps.run(["-C", dir, "branch", "-D", apply_branch])
-    _ = File.rm_rf(wt)
-    :ok
-  end
-
-  defp sanitize(ref), do: String.replace(ref, ~r/[^A-Za-z0-9._-]/, "_")
 end

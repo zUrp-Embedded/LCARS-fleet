@@ -1,13 +1,15 @@
 defmodule Fleet.Pilot.ConflictReport do
   @moduledoc """
-  Renders per-hunk classification and trace summaries for auto-resolution or
-  semantic hand-off reports. This exposes reasons that routing totals omit.
+  Renders per-hunk classification and trace summaries for an auto-resolution, or for a conflict
+  the engine recognises no hunk of and hands to the producer. This exposes reasons that routing
+  totals omit.
   Posting belongs to the caller; the auto-resolution footer reads the runtime identity.
   """
 
   @doc """
   Renders `%{files: %{path => Report.t()}, totals: map}` for `:auto_resolved`
-  or `:all_semantic`, which select the headline and footer. Missing sections and
+  or `:all_semantic` (no hunk matched the engine's patterns: nothing written, the conflict goes to
+  the producer's rounds), which select the headline and footer. Missing sections and
   non-map diagnoses have fallbacks; malformed nested values can still raise.
   """
   @spec render(map(), :auto_resolved | :all_semantic) :: String.t()
@@ -43,10 +45,12 @@ defmodule Fleet.Pilot.ConflictReport do
 
   defp headline(:all_semantic, _totals),
     do:
-      "## Conflit de merge : rien n'est résoluble mécaniquement\n\n" <>
-        "Le moteur déterministe n'a trouvé aucun hunk qu'il puisse résoudre seul. Le round de " <>
-        "producteur est SAUTÉ sur cette preuve — il ne redécouvrirait que ça — et la passe " <>
-        "d'exception prend la main."
+      "## Conflit de merge : rien n'est résoluble mécaniquement — il part au producteur\n\n" <>
+        "Le moteur déterministe n'a reconnu aucun de ces hunks parmi ses motifs : il n'écrit " <>
+        "rien. Ce n'est pas la preuve que le conflit est difficile, seulement qu'il sort de ce que " <>
+        "le moteur sait écrire. Le conflit part donc au **producteur**, qui a le brief et le code " <>
+        "de ce ticket, dans son budget de reprises ; s'il n'en vient pas à bout, la passe " <>
+        "d'exception puis l'architecte prennent la suite."
 
   defp summary_line(totals) do
     "**#{Map.get(totals, :total, 0)} hunk(s)** — #{Map.get(totals, :trivial, 0)} superficiel(s), " <>
@@ -57,10 +61,31 @@ defmodule Fleet.Pilot.ConflictReport do
   defp files_section(files) when files == %{},
     do: "_(pas de détail par fichier dans ce diagnostic — seuls les totaux étaient disponibles)_"
 
-  defp files_section(files),
-    do: files |> Enum.sort_by(&elem(&1, 0)) |> Enum.map_join("\n", &file_section/1)
+  # The probe examines every path changed on both sides, so clean merges come back too: they
+  # are dropped here, while the probe's diagnosis stays whole for the routing decision.
+  defp files_section(files) do
+    case files |> Enum.reject(&clean_file?/1) |> Enum.sort_by(&elem(&1, 0)) do
+      [] ->
+        "_(aucun fichier en conflit — chaque fichier examiné fusionne proprement)_"
 
-  defp file_section({path, %{hunks: hunks}}) do
+      listed ->
+        Enum.map_join(listed, "\n", &file_section/1)
+    end
+  end
+
+  # Clean means no hunk AND a zero total; a report missing either is not presumed clean.
+  defp clean_file?({_path, %{hunks: [], stats: %{total: 0}}}), do: true
+  defp clean_file?(_), do: false
+
+  # The probe's residual (unreadable blob, merge-file failure, unclosed markers) has no hunk
+  # but counts a conflict: it is a real conflict nobody analysed.
+  defp file_section({path, %{hunks: [], stats: %{total: total}}})
+       when is_integer(total) and total > 0,
+       do:
+         "### `#{path}`\n\n- **conflit non analysé** : le moteur n'a pas pu lire ou découper " <>
+           "ce conflit — à résoudre à la main."
+
+  defp file_section({path, %{hunks: hunks}}) when is_list(hunks) and hunks != [] do
     "### `#{path}`\n\n" <> Enum.map_join(hunks, "\n", &hunk_line/1)
   end
 

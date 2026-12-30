@@ -6,6 +6,23 @@ metadata:
   name: reviewer
   # vitrine: Il juge la qualité | Pas la conformité : la facture. Ce que vous auriez dit en relecture si vous aviez eu le temps de la faire.
   containment: bwrap
+  # ⚠ RESEAU OUVERT, PAR DECISION (⚖ user 2026-09-17) — et la mecanique d'egress reste ENTIERE.
+  # Mesure sur le banc beta : quatre roles butaient sur le proxy (`pypi.org`,
+  # `raw.githubusercontent.com`, `github.com`), et une liste d'hotes deplace la friction sur
+  # l'humain au lieu de la supprimer : un role qui cherche, construit ou verifie ne peut pas
+  # declarer d'avance ce qu'il lira.
+  #
+  # CE QUE CA NE RETIRE PAS : le pod garde SON namespace reseau, sans aucune route vers l'exterieur ;
+  # il sort par son proxy CONNECT, ne resout aucun nom lui-meme, et une requete hors tunnel reste
+  # refusee. Le mur, le proxy, les hotes du vendor, les hotes converges : tout est en place.
+  #
+  # CE QUE CA RETIRE, ET IL FAUT LE SAVOIR : le mur d'hotes tenait aussi ce pod a l'ecart du
+  # loopback de la MACHINE (la forge, l'API du BEAM, le deck) et du LAN — le proxy compose depuis le
+  # reseau de l'hote, et `open` accepte n'importe quel hote et n'importe quel port.
+  #
+  # REFERMER EST UNE LIGNE : `network: egress` ici, et `scope.egress_hosts` nomme les hotes. Le
+  # defaut du code reste `vendor-only`, ferme — c'est ce fichier qui ouvre, pas le moteur.
+  network: open
   # Role identity coordinates, read by the session_id builder (single source of the WHAT):
   # role_index = role slot in the hexspeak UUID.
   role_index: 5
@@ -24,13 +41,14 @@ spec:
       - Glob
       - Grep
       # GENERIC Bash (a SCOPED pattern-list hangs in --permission-mode default). Real
-      # enforcement = the MOUNT (RO/RW) + git_ops_denied (push/rebase/commit hard-denied
-      # -> forge-blind AND commit-less).
+      # enforcement = the MOUNT (RO/RW) + the absence of any forge token (forge-blind);
+      # git_ops_denied (push/rebase/commit as `Bash(git <op>:*)` patterns) is a denial
+      # `git -C . commit` escapes, not a wall.
       - Bash
       # Report writing: Write/Edit bounded by the RW MOUNT (not by the tool-list).
       - Write
       - Edit
-      # Wake rail (Monitor loaded via ToolSearch) — required in --permission-mode default.
+      # Monitor (loaded via ToolSearch) watches a background process; the wake itself needs no tool.
       - Monitor
       - ToolSearch
       # LA MESURE, ET ELLE NE DONNE AUCUN ACCES. Ce role juge un LIVRABLE : sans elle son verdict
@@ -44,6 +62,15 @@ spec:
       # aucun des deux n'a rien a mesurer — leur donner l'outil ouvrirait un dispatch de runner
       # pour une question qu'ils ne posent pas.
       - mcp__fleet__run_probe
+      # Ce que la CI a prouvé sur la tete jugee : l'environnement qui fait foi, lu, jamais rejoue.
+      - mcp__fleet__ci_results
+      # Les runs que le producteur cite comme preuve hors de la tete (un essai `ci_trial`, des
+      # mutants, un rouge avant le correctif) : le juge les LIT au lieu de les croire sur parole
+      # (decision capitaine 2026-12-21). Lecture seule, dans le depot du canal (`project_ci.ex`,
+      # `bound_repo/1`). Ni `project_ci_rerun` ni `ci_trial`, et l'omission est une decision : un
+      # juge qui relancerait ou dispatcherait sa propre preuve choisirait ce qu'il mesure.
+      - mcp__fleet__project_ci_runs
+      - mcp__fleet__project_ci_log
     disallowedTools:
       - web_search
       - web_fetch
@@ -98,7 +125,12 @@ spec:
     # `Scaffold.maybe_recall_restore/1` (resume-si-graine) — et la capture est ARMEE PAR CE DRAPEAU
     # (`pod.ex:265`, « a no-RC pod never registers »). Le mettre a `true`, c'est donc allumer le
     # mecanisme, pas ajouter du churn : le slot se RE-ATTACHE au lieu de se multiplier.
-    remote_control: true
+    # ⚖ USER 2026-10-11 — FALSE : seuls starfleet, les architectes (et admiral) sont dans Claude
+    # Desktop. La capture de slot ci-dessus ne tenait pas sa promesse : sur beta, la liste comptait
+    # des milliers d'entrees, un meme `basilisk#584_reviewer` plus de vingt fois — et chaque ticket a
+    # son nom, donc la liste grossit de toute facon. `fleet start --debug` les rend visibles a la
+    # demande, le temps d'un debogage.
+    remote_control: false
   modop_set:
     # `adresser-un-agent` est dans le default de TOUS les roles (contrat `sp.adresser_un_agent`).
     # Un juge ecrit un `reason` et des `findings` que d'autres agents executent. Jamais dans un

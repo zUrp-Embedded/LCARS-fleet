@@ -17,14 +17,21 @@ defmodule Fleet.Forge.Client.ActionsTest do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       send(self(), {:req, conn.method, conn.request_path, conn.query_string, body})
 
-      {status, ctype, payload} =
+      answer =
         Enum.find_value(routes, {404, "application/json", "{}"}, fn {match, resp} ->
           if String.contains?(conn.request_path, match), do: resp
         end)
 
-      conn
-      |> Plug.Conn.put_resp_header("content-type", ctype)
-      |> Plug.Conn.send_resp(status, payload)
+      case answer do
+        # No answer at all: the connection dropped, as a forge past its receive timeout reads.
+        {:transport_error, reason} ->
+          Req.Test.transport_error(conn, reason)
+
+        {status, ctype, payload} ->
+          conn
+          |> Plug.Conn.put_resp_header("content-type", ctype)
+          |> Plug.Conn.send_resp(status, payload)
+      end
     end
   end
 
@@ -269,6 +276,35 @@ defmodule Fleet.Forge.Client.ActionsTest do
       assert out =~ "logs unreadable"
     end
 
+    # #541 : la sonde lit son verdict dans ce journal ; un trou devenu section se lisait
+    # `probe-run-died`, une mesure gardée, fausse.
+    test "strict_job_logs : un job SANS RÉPONSE fait échouer la lecture, pour être relue" do
+      routes = [
+        {"/actions/runs/9/jobs",
+         json(200, %{"jobs" => [%{"id" => 11, "name" => "ok"}, %{"id" => 12, "name" => "ko"}]})},
+        {"/actions/jobs/11/logs", text(200, "je suis lisible")},
+        {"/actions/jobs/12/logs", {:transport_error, :timeout}}
+      ]
+
+      assert {:error, {:transport, %Req.TransportError{reason: :timeout}}} =
+               Actions.run_logs("fleet/p", 9, [strict_job_logs: true] ++ opts(routes))
+
+      # without the option, the contract of the other callers is unchanged: a section says it
+      assert {:ok, out} = Actions.run_logs("fleet/p", 9, opts(routes))
+      assert out =~ "je suis lisible"
+      assert out =~ "logs unreadable"
+    end
+
+    test "strict_job_logs : une RÉPONSE de la forge (un 500) reste une section, même stricte" do
+      routes = [
+        {"/actions/runs/9/jobs", json(200, %{"jobs" => [%{"id" => 12, "name" => "ko"}]})},
+        {"/actions/jobs/12/logs", json(500, %{"message" => "boom"})}
+      ]
+
+      assert {:ok, out} = Actions.run_logs("fleet/p", 9, [strict_job_logs: true] ++ opts(routes))
+      assert out =~ "logs unreadable"
+    end
+
     test "aucun job → {:ok, \"\"} : « le runner n'a pas encore pris » n'est pas un échec" do
       # Aucun job retourné ne suffit pas à diagnostiquer l'état du runner malgré le titre.
       routes = [{"/actions/runs/9/jobs", json(200, %{"total_count" => 0, "jobs" => []})}]
@@ -289,6 +325,133 @@ defmodule Fleet.Forge.Client.ActionsTest do
       # Le retour conserve status et conclusion séparément ; ce test ne vérifie pas leur
       # interprétation par le rail de merge (« pas encore terminé » versus « échec »).
       assert_received {:req, "GET", "/api/v1/repos/fleet/p/actions/runs/9", _, _}
+    end
+  end
+
+  # L'opérateur de la fleet (starfleet) lit les runs d'un projet et en relance un.
+  describe "list_runs/3 — une page, filtrée par la forge, projetée ici" do
+    @capture Path.join([__DIR__, "..", "..", "fixtures", "forge", "action_run.json"])
+
+    test "la projection lit la capture réelle d'un run, champ par champ" do
+      run = @capture |> File.read!() |> JSON.decode!()
+      o = opts([{"/actions/runs", json(200, %{"workflow_runs" => [run], "total_count" => 7})}])
+
+      assert {:ok, %{runs: [summary], total: 7}} = Actions.list_runs("fleet/p", [], o)
+
+      assert summary == %{
+               id: run["id"],
+               workflow: run["path"],
+               event: run["event"],
+               status: run["status"],
+               conclusion: run["conclusion"],
+               branch: run["head_branch"],
+               head_sha: run["head_sha"],
+               started_at: run["started_at"],
+               completed_at: run["completed_at"]
+             }
+
+      # rien d'inventé : chaque fait projeté existe dans la capture
+      for {k, v} <- summary, k not in [:conclusion, :completed_at], do: assert(v != nil, "#{k}")
+    end
+
+    test "seuls les filtres que la forge connaît partent ; la limite est bornée" do
+      o = opts([{"/actions/runs", json(200, %{"workflow_runs" => [], "total_count" => 0})}])
+
+      assert {:ok, %{runs: [], total: 0}} =
+               Actions.list_runs(
+                 "fleet/p",
+                 [status: "failure", nope: "x", branch: "", limit: 999],
+                 o
+               )
+
+      assert_received {:req, "GET", "/api/v1/repos/fleet/p/actions/runs", qs, _}
+      q = URI.decode_query(qs)
+      assert q == %{"status" => "failure", "limit" => "50", "page" => "1"}
+    end
+
+    test "une enveloppe inattendue est une erreur, jamais une liste vide" do
+      o = opts([{"/actions/runs", json(200, %{"runs" => []})}])
+      assert {:error, {:unexpected_runs_shape, _}} = Actions.list_runs("fleet/p", [], o)
+    end
+  end
+
+  describe "org_jobs/3 — les jobs de toute l'org (ticket 38)" do
+    # La forme mesurée sur Gitea 1.26.1 (.gitea/probes/runner-activity/probe.sh) : un job en file.
+    @queued_job %{
+      "id" => 1,
+      "run_id" => 1,
+      "name" => "gates",
+      "labels" => ["personne"],
+      "status" => "queued",
+      "runner_id" => 0,
+      "started_at" => "1970-01-01T00:00:00Z",
+      "completed_at" => "1970-01-01T00:00:00Z"
+    }
+
+    test "lit /orgs/{org}/actions/jobs, rend les jobs tels quels et le total à côté" do
+      o = opts([{"/actions/jobs", json(200, %{"jobs" => [@queued_job], "total_count" => 2})}])
+
+      assert {:ok, %{jobs: [@queued_job], total: 2}} =
+               Actions.org_jobs("fleet", [status: "in_progress", limit: 1], o)
+
+      assert_received {:req, "GET", "/api/v1/orgs/fleet/actions/jobs", qs, _}
+      assert URI.decode_query(qs) == %{"status" => "in_progress", "limit" => "1", "page" => "1"}
+    end
+
+    test "seul `status` part ; la limite est bornée, la page aussi" do
+      o = opts([{"/actions/jobs", json(200, %{"jobs" => [], "total_count" => 0})}])
+
+      assert {:ok, %{jobs: [], total: 0}} =
+               Actions.org_jobs("fleet", [status: "completed", nope: "x", limit: 999, page: 3], o)
+
+      assert_received {:req, "GET", _, qs, _}
+      assert URI.decode_query(qs) == %{"status" => "completed", "limit" => "50", "page" => "3"}
+
+      assert {:ok, _} = Actions.org_jobs("fleet", [limit: 0, page: 0], o)
+      assert_received {:req, "GET", _, qs, _}
+      assert URI.decode_query(qs) == %{"limit" => "1", "page" => "1"}
+    end
+
+    test "un refus de la forge et une enveloppe inattendue sont des erreurs, jamais une liste vide" do
+      o = opts([{"/actions/jobs", json(403, %{"message" => "required=[read:admin]"})}])
+      assert {:error, {:http, 403, _}} = Actions.org_jobs("fleet", [], o)
+
+      o = opts([{"/actions/jobs", json(200, %{"workflow_runs" => []})}])
+      assert {:error, {:unexpected_jobs_shape, _}} = Actions.org_jobs("fleet", [], o)
+    end
+  end
+
+  describe "job_summaries/3 et rerun/4" do
+    test "les jobs d'un run, projetés sur les champs mesurés" do
+      job = %{
+        "id" => 3,
+        "name" => "test",
+        "status" => "completed",
+        "conclusion" => "failure",
+        "steps" => []
+      }
+
+      o = opts([{"/jobs", json(200, %{"jobs" => [job], "total_count" => 1})}])
+
+      assert {:ok, [%{id: 3, name: "test", status: "completed", conclusion: "failure"}]} =
+               Actions.job_summaries("fleet/p", 9, o)
+    end
+
+    test "relancer : tous les jobs, ou les seuls en échec — deux routes" do
+      o = opts([{"/rerun", json(201, %{})}])
+
+      assert {:ok, :rerun} = Actions.rerun("fleet/p", 9, :all, o)
+      assert_received {:req, "POST", "/api/v1/repos/fleet/p/actions/runs/9/rerun", _, _}
+
+      assert {:ok, :rerun} = Actions.rerun("fleet/p", 9, :failed, o)
+
+      assert_received {:req, "POST", "/api/v1/repos/fleet/p/actions/runs/9/rerun-failed-jobs", _,
+                       _}
+    end
+
+    test "un run encore en vol : le refus de la forge, tel quel" do
+      o = opts([{"/rerun", json(400, %{"message" => "run is not done"})}])
+      assert {:error, {:http, 400, _}} = Actions.rerun("fleet/p", 9, :all, o)
     end
   end
 end

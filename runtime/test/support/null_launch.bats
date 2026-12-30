@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/support/null_launch.bats
-# AUTHOR: DrDree
-# STARDATE: 2026-08-11
-# STATUS: la preuve de la frontiere N0/N1 — le gate echoue si le contrat bouge sans que le double suive
+# la preuve de la frontiere N0/N1 — le gate echoue si le contrat bouge sans que le double suive
 #
 # Ce que ce fichier epingle : la frontiere vendor n'est pas une intention verifiee a la lecture. Un
 # launcher qui ne lance AUCUN vendor honore le meme contrat qu'un launcher vendor, donc le contrat

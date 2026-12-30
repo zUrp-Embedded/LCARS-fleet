@@ -223,5 +223,22 @@ defmodule Fleet.Pilot.StepRunCompleterAsRoleTest do
       assert log =~ "carries no role"
       refute log =~ "engineer"
     end
+
+    # The note shown on the ticket opens with ProducerNote's header: one heading for the view,
+    # whatever the archive answers (here, no ops face: the note is shown unarchived).
+    @tag :tmp_dir
+    test "the posted note opens with the producer note's header", %{tmp_dir: tmp} do
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok =
+                 Fleet.Pilot.StepRunCompleter.Emissions.post_eng_summary(
+                   %{repo: "org/repo", issue_number: 7, role: "engineer", eng_summary: "done"},
+                   forge_client: CountingForge,
+                   ops_root: Path.join(tmp, "nowhere")
+                 )
+      end)
+
+      assert_received {:posted, body}
+      assert String.starts_with?(body, Fleet.Pilot.ProducerNote.header("engineer") <> "\n\ndone")
+    end
   end
 end

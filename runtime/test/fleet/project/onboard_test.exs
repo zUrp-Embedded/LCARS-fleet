@@ -33,6 +33,9 @@ defmodule Fleet.Project.OnboardTest do
   end
 
   describe "delete_project/2 (general project teardown — FAIL-CLOSED, CI-07)" do
+    # The workshop face's origin is read in its sandbox.
+    @describetag :requires_bwrap
+
     defmodule OkRepo do
       def default_branch(_repo, _opts), do: {:ok, "main"}
 
@@ -152,6 +155,22 @@ defmodule Fleet.Project.OnboardTest do
       assert_received {:kill_pod, "architect-demo"}
       refute File.exists?(ctx.proj_dir)
       refute File.exists?(ctx.work_dir)
+      refute File.exists?(ctx.doc_dir)
+    end
+
+    # The workshop face's identity is read in its sandbox, which binds only a path resolving to
+    # itself: a face reached through a link is refused there, and a face whose identity cannot be
+    # read is kept — never removed on a failure to look.
+    @tag :tmp_dir
+    test "a workshop face the sandbox cannot read is KEPT, never removed on a failure", ctx do
+      real = Path.join(ctx.tmp_dir, "elsewhere-demo")
+      File.rename!(ctx.doc_dir, real)
+      File.ln_s!(real, ctx.doc_dir)
+
+      assert {:ok, %{local: %{workshop: :kept_identity_unproven}}} =
+               del(ctx, force: true, forge_repo: OkRepo)
+
+      assert File.exists?(Path.join(real, ".git"))
     end
 
     @tag :tmp_dir

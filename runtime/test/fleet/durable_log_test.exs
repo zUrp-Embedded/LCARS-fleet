@@ -18,10 +18,27 @@ defmodule Fleet.DurableLogTest do
     {:ok, path: path}
   end
 
+  # `logger_std_h` writes asynchronously: the logging process casts to the handler process, which
+  # sends the line on to its file process. The read does not call `filesync/1`, a call under OTP's
+  # 5 s deadline that a loaded machine answers `{:error, :handler_busy}`; it waits instead, with no
+  # deadline but the test's own, for two facts:
+  #   1. the handler has taken every line logged here — `:sys.get_state/2` queues behind this
+  #      process's casts (one sender, one order), and its `:infinity` waits for them all;
+  #   2. the handler is GONE — removed, it stops its file process (buffer written, datasync, close)
+  #      before exiting, and its lines are ahead of that stop in the file process's queue.
+  # No sleep, no polling, no retry. The handler registers as `logger_std_h_<id>`, the name OTP's own
+  # calls to it use.
   defp read_log(path) do
-    # `logger_std_h` writes asynchronously; sync/1 flushes it, so no sleep and no polling.
-    :ok = :logger_std_h.filesync(:lcars_durable_log)
-    File.read!(path)
+    handler = Process.whereis(:logger_std_h_lcars_durable_log)
+    assert is_pid(handler), "no process registered as logger_std_h_lcars_durable_log"
+    _ = :sys.get_state(handler, :infinity)
+
+    ref = Process.monitor(handler)
+    :ok = :logger.remove_handler(:lcars_durable_log)
+
+    receive do
+      {:DOWN, ^ref, :process, ^handler, _reason} -> File.read!(path)
+    end
   end
 
   test "warning+ lands on disk, and the parent directory is CREATED", %{path: path} do

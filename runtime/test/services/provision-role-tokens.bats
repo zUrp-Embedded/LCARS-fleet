@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/provision-role-tokens.bats
-# AUTHOR: DrDree
-# STARDATE: 2026-07-05
-# STATUS: bats tests for runtime/services/provision-role-tokens.sh (A4) — usage, check, idempotent provisioning, failures
+# bats tests for runtime/services/provision-role-tokens.sh (A4) — usage, check, idempotent provisioning, failures
 #
 # The forge is stubbed by a curl SHIM (prepended to PATH): the validity probe (`-w %{http_code}`) reads
 # $MOCK/probe_code; the mint POST returns $MOCK/post_response and is COUNTED in $MOCK/calls.log — so
@@ -31,7 +28,10 @@ if [[ " \$* " == *" -K "* ]]; then cfg="\$(cat)"; printf '%s\n' "\$cfg" >> "$MOC
 case " \$* " in
   # Le PATCH de la voie « forcer puis oublier » : la vraie forge rend 200 avec un jeton master
   # valide (mesure du 2026-08-19 sur instance vierge).
+  # The organization-scope probe (\`/user/orgs\`) answers 403 to the token named in
+  # \$MOCK/orgs_403_for — one minted with the minimal scope — and as /user does otherwise.
   *" -w "*) if [[ "\$cfg" == *'request = "PATCH"'* ]]; then printf '200'
+            elif [[ " \$* " == *"/user/orgs"* && -s "$MOCK/orgs_403_for" && "\$cfg" == *"\$(cat "$MOCK/orgs_403_for")"* ]]; then printf '403'
             else cat "$MOCK/probe_code" 2>/dev/null || printf '401'; fi ;;
   *" DELETE "*) exit 0 ;;
   *" POST "*) cat "$MOCK/post_response" 2>/dev/null || printf '{}' ;;
@@ -47,11 +47,6 @@ SHIM
 }
 
 teardown() { rm -rf "$TMP"; }
-
-@test "LCARS header present (SOURCE/AUTHOR/STARDATE/STATUS)" {
-  head -5 "$SCRIPT" | grep -q "SOURCE: runtime/services/provision-role-tokens.sh"
-  head -5 "$SCRIPT" | grep -q "STATUS:"
-}
 
 @test "--help → exit 0 + usage" {
   run "$SCRIPT" --help
@@ -99,6 +94,20 @@ teardown() { rm -rf "$TMP"; }
   [ "$status" -eq 2 ]
   [[ "$output" == *"FAIL  engineer"* ]]
   [ "$(cat "$TOKDIR/engineer.gitea_token")" = "tok-mort" ]
+}
+
+@test "--check: a token that answers 403 on /user (minted before read:user) → FAIL, it must be re-minted" {
+  # 2026-09-23: role tokens without read:user; the runtime could not resolve their login (dedup never
+  # verified, role markers never recognised). A 403 used to count as alive, so nothing ever converged.
+  printf 'tok-vieux-scope\n' > "$TOKDIR/engineer.gitea_token"
+  printf '403' > "$MOCK/probe_code"
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --roles engineer --check
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"FAIL  engineer"* ]]
+}
+
+@test "the mint asks for read:user — the runtime resolves a role token's own login" {
+  grep -qE '^SCOPES="write:repository,write:issue,read:user"$' "$SCRIPT"
 }
 
 @test "le compte est le LOGIN, et le FICHIER aussi" {
@@ -179,7 +188,7 @@ teardown() { rm -rf "$TMP"; }
 #
 # ⚠ ET CE TEMOIN EPINGLAIT `700`, CE QUI EST DEVENU FAUX. Mesure du 2026-08-25 sur une install
 # reelle : `/opt/lcars/var/tokens` ne contient pas que des secrets — `forge.url` et `forge.public.url` y sont
-# en 0644 — et TROIS modules `NEEDS: human` les lisent sous l'uid de l'humain. En `0700` ils
+# en 0644 — et TROIS modules de `human.d` les lisent sous l'uid de l'humain. En `0700` ils
 # prenaient « Permission denied » et le conteneur finissait sans `FORGE_BASE_URL`.
 #
 # L'exigence n'a pas bouge d'un mot : AUCUN uid humain ne LIT un secret. Ce qui bouge est le moyen —
@@ -366,3 +375,68 @@ mint_ok() {   # etat nominal du shim pour un mint qui aboutit
   [ "$status" -eq 0 ]
   grep -q 'pw-eng' "$MOCK/stdin.log"
 }
+
+# ═══ LE SAS DE CONTRIBUTION — write:organization sur le SEUL jeton de l'architecte ══════════════
+#
+# L'architecte cree et supprime les sas de contribution dans leur org, avec son jeton ordinaire
+# (⚖ architecte, 2026-11-15) : la creation exige write:organization (403 sans, 201 avec, mesure du
+# banc de #185). Lui seul parmi les roles le recoit. Et un jeton deja emis au scope minimal ne
+# le gagnerait jamais sans la sonde : un jeton present et valide est garde.
+
+_scopes_of() { # the scopes of the last mint POSTed for <account>, from the shim's log
+  grep -- "-X POST" "$MOCK/calls.log" | grep -- "/users/$1/tokens" | tail -1 | sed -n 's/.*"scopes":\[\([^]]*\)\].*/\1/p'
+}
+
+@test "sas : le jeton de system_architect porte write:organization, les autres roles non" {
+  printf '{"system_architect":"pw-a","fleet_engineer":"pw-e","system_chief":"pw-c"}' > "$TMP/roles.json"
+  mint_ok
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --passwords-file "$TMP/roles.json" \
+      --roles "system_architect fleet_engineer system_chief"
+  [ "$status" -eq 0 ]
+  [ "$(_scopes_of system_architect)" = '"write:repository","write:issue","read:user","write:organization"' ]
+  [ "$(_scopes_of fleet_engineer)" = '"write:repository","write:issue","read:user"' ]
+  [ "$(_scopes_of system_chief)" = '"write:repository","write:issue","read:user"' ]
+}
+
+@test "sas : un jeton d'architecte deja emis au scope minimal (valide, /user/orgs 403) est re-minte avec le scope" {
+  printf '{"system_architect":"pw-a"}' > "$TMP/roles.json"
+  printf 'tok-minimal\n' > "$TOKDIR/system_architect.gitea_token"
+  printf 'tok-minimal' > "$MOCK/orgs_403_for"
+  mint_ok
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --passwords-file "$TMP/roles.json" \
+      --roles system_architect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SCOPE system_architect"*"re-minte"* ]]
+  [[ "$output" == *"POSE  system_architect"* ]]
+  [ "$(_scopes_of system_architect)" = '"write:repository","write:issue","read:user","write:organization"' ]
+  [ "$(cat "$TOKDIR/system_architect.gitea_token")" = "TOKEN-MINTE" ]
+  # converged: the next run keeps it, no new mint
+  local posts; posts="$(grep -c -- "-X POST" "$MOCK/calls.log")"
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --passwords-file "$TMP/roles.json" \
+      --roles system_architect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"OK    system_architect"* ]]
+  [ "$(grep -c -- "-X POST" "$MOCK/calls.log")" = "$posts" ]
+}
+
+@test "sas : --check dit qu'un jeton d'architecte sans write:organization est a re-minter, sans l'ecrire" {
+  printf 'tok-minimal\n' > "$TOKDIR/system_architect.gitea_token"
+  printf 'tok-minimal' > "$MOCK/orgs_403_for"
+  printf '200' > "$MOCK/probe_code"
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --roles system_architect --check
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"SCOPE system_architect"* ]]
+  [[ "$output" == *"FAIL  system_architect"* ]]
+  [ "$(cat "$TOKDIR/system_architect.gitea_token")" = "tok-minimal" ]
+}
+
+@test "sas : la sonde d'org ne vise que l'architecte — un autre role au scope minimal reste valide" {
+  printf 'tok-minimal\n' > "$TOKDIR/fleet_engineer.gitea_token"
+  printf 'tok-minimal' > "$MOCK/orgs_403_for"
+  printf '200' > "$MOCK/probe_code"
+  run "$SCRIPT" --forge http://f --owner "$(id -un)" --tokens-dir "$TOKDIR" --roles fleet_engineer --check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"OK    fleet_engineer"* ]]
+  refute grep -q "/user/orgs" "$MOCK/calls.log"
+}
+

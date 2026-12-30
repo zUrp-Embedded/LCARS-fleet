@@ -1,0 +1,133 @@
+---
+import Site from '../../layouts/Site.astro';
+import SectionHead from '../../components/SectionHead.astro';
+import Seat from '../../components/Seat.astro';
+import { seats } from '../../lib/catalogue.js';
+
+// Les memes sieges que `equipage.astro`, lus de la meme facon. Leur libelle et leur presentation
+// (`# vitrine:`) sont ecrits EN FRANCAIS dans les cap-profiles, que la fleet lit elle-meme : on ne
+// les traduit pas ici, on les CITE, marques `lang="fr"`, et la page dit que ce sont des citations.
+const SEATS = seats();
+const byCat = (c) => SEATS.filter((s) => s.catalogue === c);
+const socle = byCat('système');
+const fleet = byCat('fleet');
+const demo = byCat('web-demo');
+
+// La couleur encode la NATURE (derivee), pas le role — memes cles que la page francaise : ce sont
+// les valeurs que `seats()` rend.
+const NATURE = {
+  producteur: 'var(--salmon)',
+  juge:       'var(--mauve)',
+  mécanique:  'var(--amber)',
+  réservé:    'var(--faint)'
+};
+
+const ref = [...socle, ...fleet];
+const refJudges = ref.filter((s) => s.judge).length;
+
+const sections = [
+  { id: 'socle',   label: 'The system base' },
+  { id: 'fleet',   label: 'The reference catalogue' },
+  { id: 'exemple', label: 'An example catalogue' },
+  { id: 'sas',     label: 'Only one talks to you' },
+  { id: 'juge',    label: 'A judge does not code' }
+];
+---
+<Site title="LCARS — The crew" current="/en/crew/" sections={sections}>
+  <header class="head">
+    <div class="elbow" aria-hidden="true"></div>
+    <div>
+      <div class="caps" aria-hidden="true"><i></i><i></i><i></i></div>
+      <p class="eyebrow">The crew</p>
+      <h1>These are not roles.<br /><em>They are different powers.</em></h1>
+      <p class="lede">Each seat receives a mandate, tools, and a projected world that stops where
+      its work stops. A judge does not have the means to write code; a producer does not have the
+      means to approve its own. <b>The separation is not a rule of politeness, it is a difference
+      in rights</b> — and that is what makes the judgement credible.</p>
+      <p class="lede">The crew comes from the <b>catalogues</b>: the <b>system</b> brings the
+      mechanics that run the fleet, the <b>business</b> catalogue brings a project's producers and
+      judges. It is the boundary of the catalogues page — <em>machine and business</em>.</p>
+      <p class="sig">{ref.length} reference seats across two catalogues, including <b>{refJudges} judges</b>
+      · each with its own identity on <b>your</b> forge: commits and opinions are attributed, not anonymous
+      · each seat's title and presentation are quoted from its catalogue, in French</p>
+    </div>
+  </header>
+
+  <section>
+    <SectionHead id="socle" title="The base — system" cap="the mechanics, which no project chooses" />
+    <p class="intro">These seats come from no project: they run <b>the fleet itself</b>. Always
+    there, never declared — it is the machine, not the business.</p>
+    <div class="seats">
+      {socle.map((s) => (
+        <Seat name={s.name} role={s.label} color={NATURE[s.nature]} ghost={s.reserved} lang="fr">{s.text}</Seat>
+      ))}
+    </div>
+  </section>
+
+  <section>
+    <SectionHead id="fleet" title="The reference catalogue — fleet" cap="the crew you get by default" />
+    <p class="intro">The producers and judges shipped with LCARS. This is the crew a project uses
+    if it declares nothing else.</p>
+    <div class="seats">
+      {fleet.map((s) => (
+        <Seat name={s.name} role={s.label} color={NATURE[s.nature]} ghost={s.reserved} lang="fr">{s.text}</Seat>
+      ))}
+    </div>
+    <p class="note">This grid is <b>built from the canon</b>: each seat carries its own
+    presentation in its cap-profile, its judge status derived from its <code>brief_kind</code>. A
+    seat without a presentation is not displayed under its bare name — it breaks the build.</p>
+  </section>
+
+  <section>
+    <SectionHead id="exemple" title="An example catalogue — web-demo" cap="the proof that the crew is a choice" />
+    <p class="intro">web-demo is not the fleet: it is a catalogue shipped as an <b>example</b>,
+    available and <b>ready to fork</b>. It defines its OWN roles — same shape, other names — and
+    it is the mechanical proof that the crew is not a fixed cast: <b>it is what a catalogue
+    brings</b>. The <code>-demo</code> suffix itself says it is example material, not an
+    offer.</p>
+    <div class="seats">
+      {demo.map((s) => (
+        <Seat name={s.name} role={s.label} color={NATURE[s.nature]} ghost={s.reserved} lang="fr">{s.text}</Seat>
+      ))}
+    </div>
+  </section>
+
+  <section>
+    <SectionHead id="sas" title="Only one talks to you" cap="the front desk, and why there is only one" />
+    <p class="intro">You do not have a fleet of interlocutors to follow. You have one, and it
+    carries the responsibility of translating what you want into something executable. The others
+    never address you directly — they lay their work down on the forge.</p>
+    <div class="two">
+      <div class="tile"><b>A single door, both ways</b><span>Your instructions come in through
+      it. The fleet's requests go out through it. Nothing reaches you from an agent that would
+      have decided on its own to interrupt you.</span></div>
+      <div class="tile m"><b>It does not code</b><span>It splits the work, writes the briefs,
+      follows its projects and hands back to you. The day it started producing, it would judge
+      its own work.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <SectionHead id="juge" title="A judge does not code" cap="and it cannot become one along the way" />
+    <p class="intro">It is the most important security property of the system, and it is
+    mechanical. An agent does not “become” a judge because it was asked nicely: its seat gives
+    it a set of tools, a contract, and a mission order of a different kind. A judge that received
+    an executable brief by mistake <b>would do the work instead of judging it</b> — so the system
+    refuses loudly rather than let doubt settle in.</p>
+    <div class="two">
+      <div class="tile g"><b>The producer does not review itself</b><span>Whoever wrote the code is
+      never on the jury of their own delivery. It is not configurable: it is structural.</span></div>
+      <div class="tile b"><b>The judge does not push</b><span>It has no access to the forge and no
+      right to merge. Its only power is to give an opinion — which the system will publish under
+      its name.</span></div>
+      <div class="tile s"><b>No status is inferred</b><span>A badly declared seat does not
+      silently fall back to “producer”. The system stops and says so.</span></div>
+    </div>
+    <blockquote style="margin-top:18px">
+      <p class="q">“The sandbox does not protect the world from the agent. It protects the agent from the world.”</p>
+      <p class="a">Each seat sees only its project, its mission order and the doctrine that
+      concerns it. Not out of distrust: because an agent starved of context <b>guesses</b>, and a
+      guess that compiles is the most expensive defect to find.</p>
+    </blockquote>
+  </section>
+</Site>

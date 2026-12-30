@@ -5,8 +5,8 @@ defmodule Fleet.Project.Onboard.Migration do
   Only reconcile's check mode avoids project mutations.
   """
 
-  alias Fleet.Project.GitOps
   alias Fleet.Project.Onboard
+  alias Fleet.Project.Onboard.FaceCmd
   alias Fleet.Project.Onboard.Faces
   alias Fleet.Project.Onboard.Refute
   alias Fleet.Project.Onboard.Repo
@@ -65,13 +65,14 @@ defmodule Fleet.Project.Onboard.Migration do
 
   # Report completed repoints, not the target list: this container may have no local faces.
   defp repoint_faces(dirs, url) do
-    Enum.reduce_while(Map.values(dirs), {:ok, []}, &repoint_one(&1, &2, url))
+    Enum.reduce_while(Map.values(dirs), {:ok, []}, &repoint_one(&1, &2, url, dirs))
   end
 
-  # Skipping a missing .git directory does not undo the already completed forge transfer.
-  defp repoint_one(dir, {:ok, done}, url) do
+  # Skipping a missing .git directory does not undo the already completed forge transfer. The
+  # workshop face is a pod's repository: repointed in its sandbox (`FaceCmd`).
+  defp repoint_one(dir, {:ok, done}, url, dirs) do
     if File.dir?(Path.join(dir, ".git")) do
-      case GitOps.run(["-C", dir, "remote", "set-url", "origin", url], auth: false) do
+      case FaceCmd.run(dir, ["remote", "set-url", "origin", url], FaceCmd.for_face(dir, dirs)) do
         :ok -> {:cont, {:ok, [dir | done]}}
         {:error, reason} -> {:halt, {:error, {:remote_repoint_failed, dir, reason}}}
       end

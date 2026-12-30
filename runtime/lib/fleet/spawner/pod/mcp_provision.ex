@@ -42,6 +42,33 @@ defmodule Fleet.Spawner.Pod.McpProvision do
   end
 
   @doc """
+  Returns the tool definitions the pod's server serves for `tools`, as `tools/list` does,
+  read in-process (never over the pod's socket). Any failure is an error, never a raise: a
+  provider without `served_tools/1`, a refusal, a crash.
+  """
+  @spec served_tools([String.t()]) :: {:ok, [map()]} | {:error, term()}
+  def served_tools(tools) when is_list(tools) do
+    with {:ok, mod} <- conforming_provisioner(),
+         :ok <- provides_served_tools(mod) do
+      served_result(mod.served_tools(tools))
+    end
+  rescue
+    e -> {:error, {:served_tools_raised, Exception.message(e)}}
+  catch
+    kind, value -> {:error, {:served_tools_failed, kind, value}}
+  end
+
+  defp provides_served_tools(mod) do
+    if function_exported?(mod, :served_tools, 1),
+      do: :ok,
+      else: {:error, {:served_tools_not_provided, mod}}
+  end
+
+  defp served_result({:ok, served}) when is_list(served), do: {:ok, served}
+  defp served_result({:error, reason}), do: {:error, reason}
+  defp served_result(other), do: {:error, {:served_tools_unexpected, other}}
+
+  @doc """
   Releases the pod listener and socket without propagating failures from termination.
 
   A state without a pod identifier is a no-op.
@@ -111,6 +138,7 @@ defmodule Fleet.Spawner.Pod.McpProvision do
           config = %{"mcpServers" => %{"fleet" => fleet_entry}}
 
           Fs.safe_write(
+            pod_dir,
             Path.join(pod_dir, ".mcp-fleet.json"),
             Jason.encode!(config, pretty: true)
           )
@@ -129,7 +157,7 @@ defmodule Fleet.Spawner.Pod.McpProvision do
     ns_bridge = Path.join([sandbox_home, ".lcars", "fleet_mcp_bridge.py"])
     ns_log = Path.join([sandbox_home, ".lcars", "fleet_mcp_bridge.log"])
 
-    with :ok <- copy_bridge_into_pod(spec["bridge_source"], host_bridge) do
+    with :ok <- copy_bridge_into_pod(spec["bridge_source"], pod_dir, host_bridge) do
       # The placeholders occur inside bash -c (needed for log redirection). Quote paths so
       # spaces and shell metacharacters in a host pod’s home cannot become command syntax.
       args =
@@ -158,12 +186,12 @@ defmodule Fleet.Spawner.Pod.McpProvision do
   # POSIX single-quoting: close, escape and reopen for embedded apostrophes.
   defp sh_quote(s), do: "'" <> String.replace(s, "'", "'\\''") <> "'"
 
-  defp copy_bridge_into_pod(nil, _dest), do: :ok
+  defp copy_bridge_into_pod(nil, _pod_dir, _dest), do: :ok
 
-  defp copy_bridge_into_pod(source, dest) when is_binary(source) do
-    with :ok <- File.mkdir_p(Path.dirname(dest)),
-         {:ok, _bytes} <- File.copy(source, dest),
-         :ok <- File.chmod(dest, 0o755) do
+  # The engine's own bridge, written under the pod_dir without following a link left there.
+  defp copy_bridge_into_pod(source, pod_dir, dest) when is_binary(source) do
+    with {:ok, content} <- File.read(source),
+         :ok <- Fs.safe_write(pod_dir, dest, content, mode: 0o755) do
       :ok
     else
       {:error, reason} -> {:error, {:mcp_bridge_provision_failed, source, reason}}

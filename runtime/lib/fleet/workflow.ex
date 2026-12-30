@@ -17,8 +17,11 @@ defmodule Fleet.Workflow do
       Fleet.CapProfile,
       Fleet.Spawner,
       Fleet.Credentials,
+      Fleet.PodRepo,
       Fleet.EventRouter,
-      Fleet.TaskQueue
+      Fleet.TaskQueue,
+      # The severity order the verdict floor of a card with a jury is read on (CatalogueGuards).
+      Fleet.FindingsWire
     ],
     exports: [
       GateBrief,
@@ -36,11 +39,25 @@ defmodule Fleet.Workflow do
       Provenance,
       Provenance.Verifier,
       BriefTemplate,
+      # The runtime's own description of what it enforces, appended to every order.
+      ContractFloor,
       # Pilot emitters use the domain's summary/pointer representation for committed objects.
       Pinning,
+      # The architect's arbitrations in ops: MCP archives one and checks the last, Pilot hands them.
+      Arbitration,
+      # The architect's instruction when it sends a PR back: MCP archives it, Pilot serves it.
+      ArchReworkInstruction,
+      # A producer's delivery note and reason for blocking: Pilot archives them, then shows them.
+      ProducerWord,
       # MCP user lots share the publication gate (ancestry, commit identity and secret scan).
       Deliverable,
+      # The workshop scratchpad's notes: one system commit on the forge's tip, pushed alone.
+      ForgeNote,
       # CI-11: Pilot supervises this serializer; OpsObject remains the domain's internal engine.
-      OpsObjectSync
+      OpsObjectSync,
+      # An architect's per-ticket card choice: MCP validates and records it, Pilot honours it.
+      CardChoice,
+      # The doc card's bound: Project reads it, MCP requires it, Pilot judges deliveries and merges.
+      DocBound
     ]
 end

@@ -9,6 +9,7 @@ defmodule Fleet.MCP.PodTools.Delegation.Portfolio do
 
   alias Fleet.Catalogue
   alias Fleet.MCP.PodTools.Delegation.{Gate, Render}
+  alias Fleet.MCP.PodTools.ProjectContribute
   alias Fleet.MCP.PodTools.ProjectPublish
   alias Fleet.Workflow.Loader
 
@@ -294,17 +295,57 @@ defmodule Fleet.MCP.PodTools.Delegation.Portfolio do
     end
   end
 
-  # Remove the binding after deletion so a future homonym does not inherit its destination.
-  # Absence is normal; other removal errors are logged but also rendered as absent.
+  # The binding leaves the project's name after deletion: a future homonym must not inherit its
+  # destination — its architect could publish an unrelated project there (an empty destination has
+  # no previous publication to refuse it). A binding WITHOUT public identity (one an agent
+  # wrote, before linking became the human's alone) is removed. One the human linked (`lcars publish
+  # link` froze the human's identity in it), or an unreadable one, is the human's: an agent's
+  # deletion sets it ASIDE, out of every listing,
+  # under `.retirees/` (`set_aside`) — the human puts it back, or deletes it. A binding that cannot
+  # be moved stays where it is (`kept`), logged. Absence is normal.
   defp remove_publish_binding(full_name) do
-    path =
-      Path.join([
-        System.user_home!(),
-        ".lcars",
-        "publish",
-        "#{ProjectPublish.binding_key(full_name)}.json"
-      ])
+    dir = Path.join([System.user_home!(), ".lcars", "publish"])
+    key = ProjectPublish.binding_key(full_name)
+    path = Path.join(dir, "#{key}.json")
 
+    # The last publication's outcome goes with the binding: a homonym would read it as its own.
+    _ = File.rm(ProjectPublish.last_path(full_name))
+    _ = File.rm(ProjectContribute.last_path(full_name))
+
+    if human_binding?(path),
+      do:
+        set_aside(path, Path.join([dir, ".retirees", "#{key}.#{System.os_time(:second)}.json"])),
+      else: rm_binding(path)
+  end
+
+  defp human_binding?(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, map} when is_map(map) <- Jason.decode(raw) do
+      ProjectPublish.human_binding?(map)
+    else
+      {:error, :enoent} -> false
+      _ -> true
+    end
+  end
+
+  # The retired bindings' directory is the human's alone, like the bindings' (0700).
+  defp set_aside(path, target) do
+    with :ok <- File.mkdir_p(Path.dirname(target)),
+         :ok <- File.chmod(Path.dirname(target), 0o700),
+         :ok <- File.rename(path, target) do
+      :set_aside
+    else
+      {:error, reason} ->
+        Logger.warning(
+          "Delegation: delete_project could not set the publish binding aside (#{path}): " <>
+            inspect(reason)
+        )
+
+        :kept
+    end
+  end
+
+  defp rm_binding(path) do
     case File.rm(path) do
       :ok ->
         :removed
@@ -567,7 +608,7 @@ defmodule Fleet.MCP.PodTools.Delegation.Portfolio do
              # FR : la seule sémantique que l'humain doit entendre à cet instant.
              "note" =>
                "le rail de `main` est remis a l'etat livre — une PR DEJA ouverte garde le sien " <>
-                 "jusqu'a ce que son producteur le corrige ou qu'elle rebase"
+                 "jusqu'a ce que son producteur le corrige ou y fusionne `main`"
            }
            |> Render.put_present("protection", Map.get(result, :protection))}
 
@@ -580,17 +621,17 @@ defmodule Fleet.MCP.PodTools.Delegation.Portfolio do
   @doc """
   Reopens an existing local project and ensures its per-project architect.
   """
-  @spec open_project(String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def open_project(full_name, state) when is_binary(full_name) do
+  @spec open_project(String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def open_project(full_name, state, opts \\ []) when is_binary(full_name) do
     case Gate.require_onboarder(state) do
       {:error, reason} -> {:error, reason}
-      {:ok, _role} -> do_open_project(full_name)
+      {:ok, _role} -> do_open_project(full_name, Keyword.take(opts, [:fresh]))
     end
   end
 
-  defp do_open_project(full_name) do
+  defp do_open_project(full_name, opts) do
     with {:ok, onboard} <- Gate.conforming_onboard() do
-      case onboard.open(full_name, []) do
+      case onboard.open(full_name, opts) do
         {:ok, %{repo: repo, project_dir: pdir, work_dir: wdir, doc_dir: ddir} = result} ->
           {:ok,
            %{
@@ -600,11 +641,18 @@ defmodule Fleet.MCP.PodTools.Delegation.Portfolio do
              "work_dir" => wdir,
              "doc_dir" => ddir
            }
-           |> Render.put_architect(result)}
+           |> Render.put_architect(result)
+           |> put_fresh(result)}
 
         {:error, reason} ->
           {:error, {:open_failed, inspect(reason)}}
       end
     end
   end
+
+  # The architect's earlier conversation, archived: named so the human knows where it went.
+  defp put_fresh(rendered, %{fresh: %{archived_in: dest}}),
+    do: Map.put(rendered, "fresh", %{"archived_in" => dest})
+
+  defp put_fresh(rendered, _result), do: rendered
 end

@@ -1,7 +1,9 @@
 defmodule Fleet.Observation.Application do
   @moduledoc """
-  Supervises optional event projection and the observation deck's UNIX listener.
-  Live pods come from Spawner; event-derived views come from ReadModel.
+  Supervises optional event projection, the usage history, the projects' cost cache and the
+  observation deck's UNIX listener. Live pods come from Spawner; event-derived views come from
+  ReadModel; the recent cost of the seat's pods comes from UsageHistory; the projects' costs from
+  Costs, which reads the forge.
   """
 
   use Supervisor
@@ -13,7 +15,8 @@ defmodule Fleet.Observation.Application do
 
   @impl Supervisor
   def init(_init_arg) do
-    children = readmodel_children() ++ listener_children()
+    children =
+      readmodel_children() ++ usage_history_children() ++ costs_children() ++ listener_children()
 
     opts = [
       strategy: :one_for_one,
@@ -28,6 +31,24 @@ defmodule Fleet.Observation.Application do
   defp readmodel_children do
     if Application.get_env(:lcars_fleet, :observation_start_readmodel, true) do
       [Fleet.Observation.ReadModel]
+    else
+      []
+    end
+  end
+
+  # Tests start isolated instances: the default one reads the real pods and writes the real state.
+  defp usage_history_children do
+    if Application.get_env(:lcars_fleet, :observation_start_usage_history, true) do
+      [Fleet.Observation.UsageHistory]
+    else
+      []
+    end
+  end
+
+  # Tests start isolated instances, with their own table and forge.
+  defp costs_children do
+    if Application.get_env(:lcars_fleet, :observation_start_costs, true) do
+      [Fleet.Observation.Costs]
     else
       []
     end

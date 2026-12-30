@@ -127,10 +127,12 @@ defmodule Fleet.Workflow.BriefArtifactTest do
     git_init(tmp)
     {:ok, %{sha: sha}} = BriefArtifact.commit(tmp, "attributed\n")
 
-    {out, 0} = System.cmd("git", ["show", "-s", "--format=%an <%ae>", sha], cd: tmp)
+    {out, 0} = System.cmd("git", ["show", "-s", "--format=%an <%ae>|%cn <%ce>", sha], cd: tmp)
     expected = Fleet.Credentials.ForgeIdentity.system_identity()
     # Keep local attribution aligned with the account identity used for forge email linking.
-    assert String.trim(out) == "#{expected.name} <#{expected.email}>"
+    # A work order is the system's composition: author and committer alike.
+    who = "#{expected.name} <#{expected.email}>"
+    assert String.trim(out) == "#{who}|#{who}"
   end
 
   test "idempotence: same content re-committed → same {ref, sha}, ZERO new commit", %{

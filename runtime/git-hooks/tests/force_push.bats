@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/git-hooks/tests/force_push.bats
-# AUTHOR: drdree
-# STARDATE: 2026-08-14
-# STATUS: bats tests for pre-push — 6-073, la face OPS n'etait pas protegee du force-push
+# bats tests for pre-push — 6-073, la face OPS n'etait pas protegee du force-push
 #
 # CE QUE CE MUR DOIT COUVRIR (6-073). Un `PROTECTED_BRANCH="main"` unique, avec `continue` sur tout
 # le reste AVANT meme le test d'ancestralite, laisserait la face OPS nue.

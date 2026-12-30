@@ -92,15 +92,16 @@ defmodule Fleet.Pilot.ConflictProbeTest do
   end
 
   describe "probe/3 (fetch layer) — la sonde juge la base d'AUJOURD'HUI" do
-    # The local clone predates a base-branch change. Fetching only the feature would
-    # miss the conflict; the probe must also refresh origin/main.
+    # The probe reads both branches from the forge as they are now, into a quarantine of its own:
+    # a base-branch change pushed after the PR opened is seen. No clone of the engine's is read.
     @tag :tmp_dir
-    test "une brique soeur posee sur main apres le dernier fetch du clone est VUE", %{
+    @tag :requires_prlimit
+    test "une brique soeur posee sur main apres l'ouverture de la PR est VUE", %{
       tmp_dir: dir
     } do
-      remote = Path.join(dir, "remote.git")
+      forge = Path.join(dir, "forge")
+      remote = Path.join(forge, "x/probe-fetch.git")
       work = Path.join(dir, "work")
-      clone = Path.join(dir, "pilot-clone")
       git = fn cd, args -> {_, 0} = System.cmd("git", args, cd: cd, stderr_to_stdout: true) end
 
       File.mkdir_p!(remote)
@@ -120,8 +121,6 @@ defmodule Fleet.Pilot.ConflictProbeTest do
       git.(work, ["commit", "-qm", "base"])
       git.(work, ["remote", "add", "origin", remote])
       git.(work, ["push", "-q", "origin", "main"])
-
-      {_, 0} = System.cmd("git", ["clone", "-q", remote, clone], stderr_to_stdout: true)
 
       # Adjacent feature/base edits give a writable non_overlapping conflict.
       git.(work, ["checkout", "-qb", "feature"])
@@ -147,8 +146,8 @@ defmodule Fleet.Pilot.ConflictProbeTest do
         ConflictProbe.probe(
           "x/probe-fetch",
           "feature",
-          base_branch: "origin/main",
-          dir: clone,
+          base_branch: "main",
+          base_url: forge,
           auth: false
         )
 

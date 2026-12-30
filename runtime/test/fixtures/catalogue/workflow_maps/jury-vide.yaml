@@ -1,0 +1,15 @@
+# Carte de TEST — une carte de projet sans juge. Le catalogue livré n'en porte plus : les témoins
+# qui mesurent une variation de jury (révision de carte, jury du projet) la lisent ici.
+kind: WorkflowMap
+metadata:
+  name: jury-vide
+  description: "Carte de test : un engineer, aucun juge"
+  presentation: "Carte de test — un seul step, jury vide."
+spec:
+  jury: []
+  ci: ignore
+  max_rework_rounds: 1
+  steps:
+    build:
+      role: engineer
+      needs: []

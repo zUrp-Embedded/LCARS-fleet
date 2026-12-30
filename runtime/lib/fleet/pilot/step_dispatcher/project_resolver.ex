@@ -6,13 +6,10 @@ defmodule Fleet.Pilot.StepDispatcher.ProjectResolver do
   """
 
   @doc """
-  Returns `{:ok, project}` with repo URL, clone branch and base/gate SHAs, or a typed error.
-  Returns `{:ok, nil}` when no forge URL is configured. `:base_branch` is required even
-  in that case: a missing value raises rather than silently choosing the code face.
-
-  An absent or identical gate branch reuses the clone SHA, avoiding two inconsistent
-  observations of the same moving ref. A distinct gate branch requires another read;
-  those two refs are not sampled atomically.
+  Returns `{:ok, project}` with repo URL, clone branch and base/gate SHAs (the same read),
+  or a typed error. Returns `{:ok, nil}` when no forge URL is configured. `:base_branch` is
+  required even in that case: a missing value raises rather than silently choosing the code
+  face.
   """
   @spec default_project_resolver(String.t(), keyword()) ::
           {:ok, map() | nil} | {:error, term()}
@@ -29,9 +26,6 @@ defmodule Fleet.Pilot.StepDispatcher.ProjectResolver do
             "(single-default-site doctrine, face-projet)."
         )
 
-    # Rebase resolution may need a distinct gate base from clone base.
-    gate_base_branch = Keyword.get(opts, :gate_base_branch)
-
     case forge_base_url(forge_opts) do
       nil ->
         {:ok, nil}
@@ -39,34 +33,21 @@ defmodule Fleet.Pilot.StepDispatcher.ProjectResolver do
       base_url ->
         repo_url = "#{String.trim_trailing(base_url, "/")}/#{repo}.git"
 
-        with {:ok, sha} <- ls_remote_sha(repo_url, base_branch),
-             {:ok, gate_sha} <-
-               resolve_gate_base_sha(repo_url, gate_base_branch, sha, base_branch) do
+        with {:ok, sha} <- ls_remote_sha(repo_url, base_branch) do
           # Carry the full repository identity through pod completion; repo_path is the remote URL.
+          # The gate judges the work since the clone pin: a producer extends its base (conflicts
+          # are merged in, never rebased), so the two pins are one observation.
           {:ok,
            %{
              "repo" => repo,
              "repo_path" => repo_url,
              "base_branch" => base_branch,
              "base_sha" => sha,
-             "gate_base_sha" => gate_sha
+             "gate_base_sha" => sha
            }}
         end
     end
   end
-
-  # Default ancestry checks start at the clone pin; rebase paths may choose a different gate target.
-  defp resolve_gate_base_sha(_repo_url, nil, clone_base_sha, _base_branch),
-    do: {:ok, clone_base_sha}
-
-  # Reuse one observation when branches match; a second read could see a concurrent push.
-  defp resolve_gate_base_sha(_repo_url, branch, clone_base_sha, base_branch)
-       when is_binary(branch) and branch == base_branch,
-       do: {:ok, clone_base_sha}
-
-  defp resolve_gate_base_sha(repo_url, branch, _clone_base_sha, _base_branch)
-       when is_binary(branch),
-       do: ls_remote_sha(repo_url, branch)
 
   defp forge_base_url(forge_opts) do
     Keyword.get(forge_opts, :base_url) ||

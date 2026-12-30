@@ -13,13 +13,18 @@ defmodule Fleet.Project.Declaration do
   Read paths deliberately skip whole-schema validation for legacy declarations.
   pipeline_default/2 accepts any binary card value without loading it, including
   an empty string; subsequent consumers decide whether the card can run.
+
+  The doc bound (doc_bound/2) is the declaration's when it carries one, else the
+  default its catalogue declares — taken whole, never merged with the project's. A
+  declared but invalid bound, or an unreadable declaration, does not fall back on
+  that default: it refuses the doc card with its cause.
   """
 
   require Logger
 
   alias Fleet.Layout
   alias Fleet.Project.Roles
-  alias Fleet.Workflow.Loader
+  alias Fleet.Workflow.{DocBound, Loader}
 
   # Layout shares this name with DeliverableGate across domain boundaries.
   # The .json suffix distinguishes the tool's config file from .lcars state directories.
@@ -35,7 +40,10 @@ defmodule Fleet.Project.Declaration do
   The project directory must already exist; concurrent writers share the temp name.
 
   Options include :repo for catalogue selection, :workflow_maps_root for explicit
-  disk reads, :justification, :onboarded_by and integer :max_fan (schema range 1..15).
+  disk reads, :justification, :onboarded_by, integer :max_fan (schema range 1..15), :upstream,
+  :org_block (a meta-project's org block, carried as the human wrote it — Fleet.Project.Org reads
+  it; not `:org`, which onboarding passes for the forge org) and :doc_bound (the project's doc
+  bound, a map carried as the human wrote it — `doc_bound/2` reads it).
   Non-integer max_fan is omitted. Returns validation/file errors; configuration or
   composition exceptions are not universally rescued.
   """
@@ -232,6 +240,78 @@ defmodule Fleet.Project.Declaration do
     end
   end
 
+  @doc """
+  The project's DOC BOUND (`Fleet.Workflow.DocBound`): the one its `.lcars.json` declares under the
+  code root (`:code_root`, default `Fleet.Layout.code_root/0`) — the declaration as `main` has it,
+  which no delivery can change — or else the DEFAULT its catalogue declares (`doc_bound` in
+  `catalogue.yaml`, `Fleet.Catalogue.doc_bound/1`).
+
+  The catalogue is the one the repository's owner names (`Fleet.Catalogue.root_for_repo/1`), the
+  default catalogue otherwise — the same fallback as the project's card (`pipeline_default/2`), so
+  a project outside every catalogue org, lcars-fleet among them, takes the default catalogue's
+  bound. Option `:catalogue_root` names it explicitly.
+
+  - A declared `doc_bound` REPLACES the catalogue's whole: nothing is merged key by key.
+  - No key, or no `.lcars.json` at all: the catalogue's bound, judged by the same rules
+    (`{:error, {:catalogue_invalid, why}}`, `{:error, {:catalogue_unreadable, why}}`); a catalogue
+    that declares none gives today's `:absent` and `:no_declaration`.
+  - A declared bound that is invalid (`{:invalid, why}`), or a declaration that cannot be read
+    (`{:unreadable, why}`), NEVER falls back on the catalogue's: the declaration says something
+    the machine cannot read, and a default taken in its place would be a bound nobody chose.
+
+  Every error means no doc card for this project.
+  """
+  @spec doc_bound(String.t(), keyword()) ::
+          {:ok, Fleet.Workflow.DocBound.t()}
+          | {:error,
+             :absent
+             | :no_declaration
+             | {:invalid, String.t()}
+             | {:unreadable, term()}
+             | {:catalogue_invalid, String.t()}
+             | {:catalogue_unreadable, term()}}
+  def doc_bound(repo, opts \\ []) when is_binary(repo) do
+    root = Keyword.get(opts, :code_root, Layout.code_root())
+    path = Path.join([root, Layout.project_name(repo), @file_name])
+
+    with {:read, {:ok, raw}} <- {:read, File.read(path)},
+         {:decode, {:ok, %{} = declaration}} <- {:decode, Jason.decode(raw)},
+         {:key, {:ok, block}} <- {:key, Map.fetch(declaration, DocBound.key())} do
+      case DocBound.parse(block) do
+        {:ok, bound} -> {:ok, bound}
+        {:error, why} -> {:error, {:invalid, why}}
+      end
+    else
+      {:read, {:error, :enoent}} -> catalogue_doc_bound(repo, opts, :no_declaration)
+      {:read, {:error, why}} -> {:error, {:unreadable, why}}
+      {:decode, {:ok, _not_a_map}} -> {:error, {:unreadable, :not_a_map}}
+      {:decode, {:error, _}} -> {:error, {:unreadable, :invalid_json}}
+      {:key, :error} -> catalogue_doc_bound(repo, opts, :absent)
+    end
+  end
+
+  # The catalogue's default, whole; `none` is what the project's side said when it has none either.
+  defp catalogue_doc_bound(repo, opts, none) do
+    root =
+      Keyword.get_lazy(opts, :catalogue_root, fn ->
+        Fleet.Catalogue.root_for_repo(repo) || Fleet.Catalogue.root()
+      end)
+
+    case Fleet.Catalogue.doc_bound(root) do
+      :none ->
+        {:error, none}
+
+      {:ok, block} ->
+        case DocBound.parse(block) do
+          {:ok, bound} -> {:ok, bound}
+          {:error, why} -> {:error, {:catalogue_invalid, why}}
+        end
+
+      {:error, why} ->
+        {:error, {:catalogue_unreadable, why}}
+    end
+  end
+
   defp compose(opts) do
     justification = Keyword.get(opts, :justification)
     card = Keyword.get(opts, :workflow_map)
@@ -250,10 +330,116 @@ defmodule Fleet.Project.Declaration do
       "pipeline_default" => card || Roles.delegation_workflow_map(opts)
     }
 
+    base
     # Omit an unspecified limit so future fleet defaults can still apply.
-    case Keyword.get(opts, :max_fan) do
-      n when is_integer(n) -> Map.put(base, "max_fan", n)
-      _ -> base
+    |> put_given("max_fan", Keyword.get(opts, :max_fan), &is_integer/1)
+    |> put_given("upstream", Keyword.get(opts, :upstream), &is_binary/1)
+    # The org block is the human's: carried as it is, validated with the rest.
+    |> put_given("org", Keyword.get(opts, :org_block), &is_map/1)
+    # The doc bound is the human's too: carried as written, validated with the rest.
+    |> put_given(DocBound.key(), Keyword.get(opts, :doc_bound), &is_map/1)
+  end
+
+  defp put_given(declaration, key, value, given?) do
+    if given?.(value), do: Map.put(declaration, key, value), else: declaration
+  end
+
+  @doc """
+  The import's source URL as the declaration keeps it: `https://host/owner/name`, without the
+  credentials a clone URL may carry (`https://<token>@github.com/...`), its query, fragment, trailing
+  slash or `.git`. `:error` for anything that is not such a URL — never a guess.
+  """
+  @spec upstream_url(String.t()) :: {:ok, String.t()} | :error
+  def upstream_url(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{scheme: "https", host: host, port: port, path: path}
+      when is_binary(host) and host != "" and is_binary(path) ->
+        clean = path |> String.trim("/") |> String.replace_suffix(".git", "")
+        # A self-hosted forge on another port keeps it: it is part of where the pool finds it.
+        authority = String.downcase(host) <> if(port in [nil, 443], do: "", else: ":#{port}")
+
+        if Regex.match?(~r{\A[^/\s]+(/[^/\s]+)+\z}, clean),
+          do: {:ok, "https://" <> authority <> "/" <> clean},
+          else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  @doc """
+  Removes an `org` block the declaration carries — one an imported repository BROUGHT: another
+  fleet's norm, which would hold paths in the projects of this machine once the import is an org's
+  site (`Fleet.Project.Org`). What an org holds is declared by this machine's human.
+  `:unchanged` when there is none, or when the declaration does not read as a map.
+  """
+  @spec drop_org(Path.t()) :: :ok | :unchanged | {:error, term()}
+  def drop_org(proj_dir) when is_binary(proj_dir) do
+    path = Path.join(proj_dir, @file_name)
+
+    with {:ok, raw} <- File.read(path),
+         {:ok, %{"org" => _} = declaration} <- Jason.decode(raw) do
+      atomic_write(path, Jason.encode!(Map.delete(declaration, "org"), pretty: true) <> "\n")
+    else
+      {:error, reason} when is_atom(reason) and reason != :enoent -> {:error, reason}
+      _ -> :unchanged
+    end
+  end
+
+  @doc """
+  Removes an `upstream` the declaration carries — one an imported repository BROUGHT, on a door
+  that has no external source to record (a personal-space deposit). `:unchanged` when there is
+  none, or when the declaration does not read as a map (left as it is, like at any import).
+  """
+  @spec drop_upstream(Path.t()) :: :ok | :unchanged | {:error, term()}
+  def drop_upstream(proj_dir) when is_binary(proj_dir) do
+    path = Path.join(proj_dir, @file_name)
+
+    with {:ok, raw} <- File.read(path),
+         {:ok, %{"upstream" => _} = declaration} <- Jason.decode(raw) do
+      atomic_write(path, Jason.encode!(Map.delete(declaration, "upstream"), pretty: true) <> "\n")
+    else
+      {:error, reason} when is_atom(reason) and reason != :enoent -> {:error, reason}
+      _ -> :unchanged
+    end
+  end
+
+  @doc """
+  Records `upstream` (an `upstream_url/1` result) in the project's EXISTING declaration — an
+  imported repository that already carried one keeps it, plus this fact. The rest of the
+  declaration is kept as it is, unvalidated, like any existing declaration at import; one that does
+  not read as a map is left alone and the refusal said.
+  """
+  @spec put_upstream(Path.t(), String.t()) :: :ok | :unchanged | {:error, term()}
+  def put_upstream(proj_dir, url) when is_binary(proj_dir) and is_binary(url),
+    do: put_key(proj_dir, "upstream", url)
+
+  @doc """
+  Records the human's `org` block (`Fleet.Project.Org`: `%{}`, or `%{"owns" => paths}` already
+  judged by `Org.owned/1`) in the project's EXISTING declaration, the rest kept as it is, like
+  `put_upstream/2`. Written by the console verb `lcars project org` alone (the human's, or the fleet operator's on
+  the human's word), never by an import or a delivery.
+  """
+  @spec put_org(Path.t(), map()) :: :ok | :unchanged | {:error, term()}
+  def put_org(proj_dir, block) when is_binary(proj_dir) and is_map(block),
+    do: put_key(proj_dir, "org", block)
+
+  defp put_key(proj_dir, key, value) do
+    path = Path.join(proj_dir, @file_name)
+
+    with {:ok, raw} <- File.read(path),
+         {:ok, %{} = declaration} <- Jason.decode(raw) do
+      if Map.get(declaration, key) == value,
+        do: :unchanged,
+        else:
+          atomic_write(
+            path,
+            Jason.encode!(Map.put(declaration, key, value), pretty: true) <> "\n"
+          )
+    else
+      {:ok, _not_a_map} -> {:error, {:declaration_not_a_map, path}}
+      {:error, %Jason.DecodeError{}} -> {:error, {:declaration_unreadable, path}}
+      {:error, _} = err -> err
     end
   end
 

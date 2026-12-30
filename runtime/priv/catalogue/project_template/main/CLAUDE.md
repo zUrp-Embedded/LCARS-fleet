@@ -14,7 +14,8 @@ un état du fichier. Elle vivait dans le `**Statut**`, où elle devenait FAUSSE 
 faisait le travail : mesuré le 2026-08-12, un dépôt dont les sept sections étaient remplies par un
 producteur annonçait encore « squelette d'onboarding, à remplir » dans son en-tête. Un statut décrit
 un état durable ; une instruction s'adresse à celui qui lit. Qui remplit une section met aussi à
-jour la **Dernière révision** — c'est la seule ligne de l'en-tête qui a le droit de bouger.
+jour la **Dernière révision** — c'est la seule ligne de l'en-tête qui a le droit de bouger, et elle
+ne porte qu'une date : ce qui a changé et pourquoi va dans le message de commit.
 
 
 À chaque spawn, la fleet lit ce fichier et recopie dans le `CLAUDE.md` du pod **sept sections de

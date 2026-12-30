@@ -9,7 +9,7 @@ defmodule Fleet.Workflow.GateBriefFindingsContractTest do
       brief =
         Fleet.Workflow.GateBrief.build(%{
           step: "review",
-          workflow_map_id: "standard-qa",
+          workflow_map_id: "brief-gate",
           gate: nil,
           outputs: %{},
           kind: unquote(kind)

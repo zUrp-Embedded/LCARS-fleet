@@ -32,6 +32,7 @@ defmodule Fleet.Pilot.StepDispatcherSpawnAsRoleTest do
 
     def stop_stopwatch(_repo, _n, _opts), do: :ok
     def get_route(_repo, _n, opts), do: Keyword.get(opts, :_test_route, :none)
+    def system_route(repo, n, opts), do: get_route(repo, n, opts)
   end
 
   defmodule StubLoader do

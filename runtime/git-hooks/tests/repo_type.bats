@@ -1,14 +1,10 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/git-hooks/tests/repo_type.bats
-# AUTHOR: drdree
-# STARDATE: 2026-08-14
-# STATUS: bats tests for hook-config.sh — 6-117, la branche `lcars` du detecteur etait morte
+# bats tests for hook-config.sh — 6-117, la branche `lcars` du detecteur etait morte
 #
 # CE QUE CE DETECTEUR NE DOIT PAS FAIRE (6-117). Un `HOOK_REPO_TYPE=lcars` decide par l'existence de
 # `fleet/fleet-env.sh` — un fichier qui n'est nulle part dans le depot et n'a aucun producteur —
-# enverrait toute installation nominale des hooks DANS LCARS sur la branche `project` : le tampon
-# STARDATE annonce par `pre-commit` ne s'executerait jamais, et les variables de politique LCARS
-# seraient inatteignables.
+# enverrait toute installation nominale des hooks DANS LCARS sur la branche `project` : la politique
+# LCARS de `pre-push` serait inatteignable.
 #
 # Un detecteur qui ne detecte rien NE LEVE PAS : il repond l'autre branche, et le systeme tourne
 # comme si le choix avait ete fait. C'est la meme famille que les exemptions GO-7 mortes, un cran
@@ -52,7 +48,7 @@ make_repo() {
 
 # Source la config DEPUIS le depot cible, comme le fait un hook installe.
 detect() {
-  ( cd "$1" && source "$HOOKS_SRC/hook-config.sh" && printf '%s %s' "$HOOK_REPO_TYPE" "$HOOK_DATE_FORMAT" )
+  ( cd "$1" && source "$HOOKS_SRC/hook-config.sh" && printf '%s' "$HOOK_REPO_TYPE" )
 }
 
 @test "6-117: un depot portant l'app lcars_fleet est detecte LCARS" {
@@ -65,7 +61,7 @@ detect() {
 
   run detect "$repo"
   [ "$status" -eq 0 ]
-  [ "$output" = "lcars stardate" ]
+  [ "$output" = "lcars" ]
 }
 
 @test "6-117: un depot projet ordinaire reste PROJECT" {
@@ -73,7 +69,7 @@ detect() {
 
   run detect "$repo"
   [ "$status" -eq 0 ]
-  [ "$output" = "project iso" ]
+  [ "$output" = "project" ]
 }
 
 @test "6-117: le CHEMIN seul ne suffit pas — un projet peut porter son propre runtime/mix.exs" {
@@ -88,7 +84,7 @@ detect() {
 
   run detect "$repo"
   [ "$status" -eq 0 ]
-  [ "$output" = "project iso" ]
+  [ "$output" = "project" ]
 }
 
 @test "6-117: l'ANCIEN sentinel ne ressuscite pas la branche — il ne veut plus rien dire" {
@@ -100,7 +96,7 @@ detect() {
 
   run detect "$repo"
   [ "$status" -eq 0 ]
-  [ "$output" = "project iso" ]
+  [ "$output" = "project" ]
 }
 
 @test "6-117: VERROU — le depot LCARS lui-meme est detecte LCARS" {
@@ -109,5 +105,5 @@ detect() {
   # de rendre le detecteur muet.
   run detect "$REPO_ROOT"
   [ "$status" -eq 0 ]
-  [ "$output" = "lcars stardate" ]
+  [ "$output" = "lcars" ]
 }

@@ -18,8 +18,20 @@ defmodule Fleet.MCP.PodTools.Delegation.ForgeWriter do
             ) :: {:ok, term()} | {:error, term()}
 
   @doc """
+  Reads a file at `:ref`: its content and blob sha, or `:not_found`. A toolchain request reads
+  the declaration already there — on the protected branch to refuse a request that changes
+  nothing, on the request branch for the sha its update needs.
+  """
+  @callback get_file(
+              repo :: String.t(),
+              path :: String.t(),
+              opts :: keyword()
+            ) :: {:ok, %{content: String.t(), sha: String.t()}} | {:error, term()}
+
+  @doc """
   Writes/replaces a file on a branch. Toolchain uses one path per ecosystem so
   successive requests modify the same declaration instead of accumulating files.
+  Replacing an existing file takes its blob sha (`:sha`); without it the forge refuses (422).
   """
   @callback put_file(
               repo :: String.t(),

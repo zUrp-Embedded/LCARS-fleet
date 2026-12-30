@@ -9,9 +9,18 @@ defmodule Fleet.Pilot.StepRunCompleter.TextsTest do
     assert body =~ "#42"
     assert body =~ "**engineer**"
     refute body =~ "Closes #"
-    refute body =~ "Note de l'"
+    refute body =~ "Note du producteur"
 
-    assert Texts.pr_body(42, "engineer", true) =~ "Note de l'engineer"
+    assert Texts.pr_body(42, "engineer", true) =~ "Note du producteur **engineer**"
+    # bench 2004 read « Note de l'dev »: the wording must hold for any role name
+    assert Texts.pr_body(42, "dev", true) =~ "Note du producteur **dev**"
+  end
+
+  test "pr_body/2,3 opens on the lead that links the PR to its ticket once its branch is deleted" do
+    for note? <- [false, true] do
+      body = Texts.pr_body(42, "engineer", note?)
+      assert {:ok, {42, "engineer"}} = Fleet.Forge.Protocol.parse_deliverable_pr_lead(body)
+    end
   end
 
   test "review_body/2: approve is an OPINION, request_changes asks for a re-push, else pending" do

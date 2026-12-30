@@ -1,0 +1,30 @@
+name: trial merge protection
+
+# Sonde à blanc, jouée par `ci_trial` (workflow: trial-merge-protection.yml) : une forge Gitea de
+# l'image du déploiement, montée et détruite dans ce job, sous la protection de `main` que pose
+# l'onboarding. Aucune forge réelle n'est appelée. Ce n'est pas une CI : son nom ne commence pas
+# par CI, aucun statut `CI / *` n'en sort, et elle ne se déclenche qu'à la main.
+# Les réponses mesurées : .gitea/probes/merge-protection/REPONSES.md
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: lcars-ci
+    container:
+      image: ubuntu:26.04
+    timeout-minutes: 30
+    steps:
+      - name: outils
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends nodejs git ca-certificates curl jq >/dev/null
+      - uses: actions/checkout@v4
+      - name: forge éphémère
+        run: bash .gitea/probes/merge-protection/forge.sh /opt/probe-forge
+      - name: sonde
+        run: bash .gitea/probes/merge-protection/probe.sh /opt/probe-forge
+      - name: journal de la forge
+        if: always()
+        run: tail -n 40 /opt/probe-forge/gitea.log || true

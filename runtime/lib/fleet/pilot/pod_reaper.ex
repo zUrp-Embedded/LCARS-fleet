@@ -6,7 +6,8 @@ defmodule Fleet.Pilot.PodReaper do
 
   reap_issue/2 enumerates reachable registry info maps and matches issue references
   through PodId.parse_ref/2, excluding PR references and ordinary project IDs.
-  It inherits that parser's lossy repo-slug matching; unreachable pods are omitted.
+  It inherits that parser's lossy repo-slug matching; a pod that does not answer (launching) is
+  listed from its card and reaped like any other.
   Producer and judge entry points instead construct one ID after checking profiles.
   MCP retirement uses :mcp_pod_reaper to cross its upward dependency boundary;
   :pilot_spawner selects this module's spawner implementation.
@@ -44,7 +45,7 @@ defmodule Fleet.Pilot.PodReaper do
   @spec reap_producer(String.t(), pos_integer(), String.t()) :: :ok
   def reap_producer(repo, issue_n, producer) when is_binary(repo) and is_integer(issue_n) do
     with true <- producer != "",
-         {:ok, profile} <- Fleet.CapProfile.load(producer),
+         {:ok, profile} <- Fleet.CapProfile.load(producer, Fleet.Catalogue.root_for_repo(repo)),
          "instance" <- Fleet.CapProfile.slot_scope(profile) do
       pod_id = Fleet.PodId.for_issue(repo, issue_n, producer)
 
@@ -72,7 +73,7 @@ defmodule Fleet.Pilot.PodReaper do
   """
   @spec reap_judge(String.t(), integer(), String.t()) :: :ok
   def reap_judge(repo, pr, role) when is_binary(role) and role != "" do
-    with {:ok, profile} <- Fleet.CapProfile.load(role),
+    with {:ok, profile} <- Fleet.CapProfile.load(role, Fleet.Catalogue.root_for_repo(repo)),
          "judge" <- Fleet.CapProfile.brief_kind(profile),
          "instance" <- Fleet.CapProfile.slot_scope(profile) do
       pod_id = Fleet.PodId.for_pr(repo, pr, role)

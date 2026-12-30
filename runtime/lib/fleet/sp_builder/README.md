@@ -1,7 +1,7 @@
 # Fleet.SPBuilder — domain card
 
 **Date**: 2026-07-13
-**Last revised**: 2026-09-04
+**Last revised**: 2026-11-22
 **Status**: active — System Prompt composer from blocks
 **Referenced by**: —
 
@@ -17,6 +17,7 @@ there, not restated here.
 ## Modules
 - `Fleet.SPBuilder` — the facade + `Composer` impl (`compose/3`, `compose_claude_md/3`, `filter_skills/2`, `resolve_monk_injection/2` defdelegate); EEx templating (`priv/catalogue/sp_builder/templates/*.eex`) + role-SP / modop reads + path resolution
 - `Fleet.SPBuilder.Blocks` — block-based composition of the per-role SPs (`<catalogue>/sp_builder/sp_blocks/` + `sp-map.yaml`, i.e. `priv/catalogue/` and `priv/catalogue-system/`; `mix lcars.sp.gen` writes the flat drafts that `Fleet.Spawner.Pod.Assets` reads, N2); fail-loud no-fallback (no SP → no pod)
+- `Fleet.SPBuilder.Socle` — the posture socle declared by the system catalogue (`sp_builder/socle.yaml`), read from the release only: who each element is due to (profile + cards, never the role name), its assembly into every pod prompt (`SPBuilder.system_prompt/3`, the socle bundle through `compose/3`), and the catalogue files that would shadow it (refused by `Fleet.Spawner.CanonProof`)
 - `Fleet.SPBuilder.Monk` — monk-injection resolution (`resolve/2`, `resolve_or_empty/2`, `persona_section/1`); the composer's only YAML-registry I/O. NB: the monks are FROZEN — dormant by design, empty injection everywhere (its `@moduledoc`)
 - `Fleet.SPBuilder.RepoSections` — markdown mini-parser lifting the target repo `CLAUDE.md` named sections into the pod `CLAUDE.md`
 - `Fleet.SPBuilder.Composer` — the behaviour (test mock + future 2nd vendor)

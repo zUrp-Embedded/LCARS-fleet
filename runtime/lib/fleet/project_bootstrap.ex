@@ -10,6 +10,8 @@ defmodule Fleet.ProjectBootstrap do
       Fleet.EnvParse,
       Fleet.GitRef,
       Fleet.Layout,
+      # Every Git gesture on a workspace runs in its sandbox.
+      Fleet.PodRepo,
       Fleet.Event,
       Fleet.SchemaCache,
       Fleet.CapProfile,

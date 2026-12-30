@@ -19,8 +19,9 @@ defmodule Fleet.MCP.PodTools.Delegation.DependencyForge do
 
   @doc ~S"""
   Adds number's dependency on blocker in the same repo.
-  Retirement carry-over treats HTTP 409 as replay success without readback;
-  direct edits and creation-time attachment do not normalize that error here.
+  Retirement carry-over treats HTTP 409 as replay success without readback; direct edits
+  read the edge first and never write one already there; creation-time attachment does not
+  normalize that error here.
   """
   @callback add_issue_dependency(
               repo :: String.t(),

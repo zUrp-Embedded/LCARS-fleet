@@ -2,6 +2,8 @@ defmodule Fleet.Spawner do
   use Boundary,
     deps: [
       Fleet.Slug,
+      # The engine's writes under a pod_dir, never through a link a pod left there.
+      Fleet.NoFollow,
       Fleet.PodId,
       Fleet.EnvParse,
       Fleet.GitRef,
@@ -14,13 +16,24 @@ defmodule Fleet.Spawner do
       Fleet.Credentials,
       Fleet.EventRouter,
       Fleet.ProjectBootstrap,
+      # A dead pod's workspace is purged in the sandbox when rm_rf alone cannot remove it.
+      Fleet.PodRepo,
       Fleet.TaskQueue,
       Fleet.Shutdown.Quiesce,
       Fleet.PeriodicCheck,
       Fleet.Grace,
       Fleet.Publish.InFlight
     ],
-    exports: [Application, PermanentBoot, PodTmux, Pod.McpProvision, LaunchBackend]
+    exports: [
+      Application,
+      PermanentBoot,
+      PodTmux,
+      Pod.McpProvision,
+      LaunchBackend,
+      CostLedger,
+      # The usage history (Fleet.Observation.UsageHistory) reads every pod's cost through it.
+      CostLedger.Snapshot
+    ]
 
   @moduledoc """
   API for starting, inspecting, waking and terminating agent pods.
@@ -71,13 +84,14 @@ defmodule Fleet.Spawner do
   end
 
   @doc """
-  Returns whether a role declares a business capability.
+  Returns whether a role declares a business capability, read in the catalogue of `repo` when a
+  project is bound (its org's root; the default catalogue otherwise, and without a repository).
 
   This cross-boundary resolver fails closed when the role's profile cannot be loaded.
   """
-  @spec role_has_capability?(String.t(), atom() | String.t()) :: boolean()
-  def role_has_capability?(role, cap) when is_binary(role) do
-    case CapProfile.load(role) do
+  @spec role_has_capability?(String.t(), atom() | String.t(), String.t() | nil) :: boolean()
+  def role_has_capability?(role, cap, repo \\ nil) when is_binary(role) do
+    case CapProfile.load(role, Fleet.Catalogue.root_for_repo(repo)) do
       {:ok, profile} -> CapProfile.has_capability?(profile, cap)
       _ -> false
     end
@@ -275,8 +289,8 @@ defmodule Fleet.Spawner do
   Kills registered pods whose IDs carry the repository's scope prefix.
 
   Returns the count and sorted IDs of successful kills. Permanent and architect
-  IDs without that prefix are spared. Registry enumeration includes unresponsive
-  pods that `list_pods/0` would omit.
+  IDs without that prefix are spared. It enumerates the Registry directly and asks no pod
+  anything before killing it.
   """
   @spec kill_project_pods(String.t()) ::
           {:ok, %{killed: non_neg_integer(), pod_ids: [String.t()]}}
@@ -375,7 +389,11 @@ defmodule Fleet.Spawner do
     case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
       [{pid, _}] ->
         try do
-          GenServer.call(pid, {:refresh_work_base, project}, 30_000)
+          GenServer.call(
+            pid,
+            {:refresh_work_base, project},
+            Fleet.Spawner.Pod.refresh_call_timeout_ms()
+          )
         catch
           :exit, reason -> {:error, {:refresh_call_failed, reason}}
         end
@@ -389,6 +407,96 @@ defmodule Fleet.Spawner do
   @spec pod_workspace_path(Path.t()) :: Path.t()
   def pod_workspace_path(pod_dir) when is_binary(pod_dir),
     do: Fleet.Spawner.Pod.Paths.pod_workspace_path(pod_dir)
+
+  @doc """
+  The paths a pod of `cap_profile` is given before its spawn mounts, with the configured
+  launcher (`Pod.LaunchSpec.implicit_mount_paths/2`). A caller adding a writable spawn mount
+  checks it against them.
+  """
+  @spec implicit_mount_paths(CapProfile.t()) :: [Path.t()]
+  def implicit_mount_paths(%CapProfile{} = cap_profile),
+    do: Pod.LaunchSpec.implicit_mount_paths(cap_profile, Pod.Backend.claude_launch_path())
+
+  @doc """
+  Ends a STOPPED pod's conversation so its next spawn starts a new one. A pod whose transcript
+  is still in its directory is resumed at spawn (`--resume`, same deterministic session id) — the
+  case after a fleet restart, when no `killed` tombstone makes the spawn archive and wipe the
+  directory itself. The transcripts are first copied to the transcript archive, the same
+  `Pod.TranscriptArchive` a wiped pod goes through; only once that copy is made is the live
+  session removed from the pod. Refused while the pod's tmux session lives (a Claude would write
+  on). Returns the archive directory, nil when there was no transcript.
+  """
+  @spec archive_sessions(String.t(), keyword()) :: {:ok, Path.t() | nil} | {:error, term()}
+  def archive_sessions(pod_id, opts \\ []) when is_binary(pod_id) do
+    tmux = Keyword.get(opts, :pod_tmux, Fleet.Spawner.PodTmux)
+    pod_dir = Pod.Paths.pod_dir(pod_id, opts)
+    keep_opts = if root = opts[:transcript_archive_root], do: [root: root], else: []
+
+    with false <- tmux.alive?(pod_id),
+         {:ok, dest} <- Pod.TranscriptArchive.keep(pod_dir, keep_opts),
+         :ok <- remove_sessions(pod_dir) do
+      {:ok, dest}
+    else
+      true -> {:error, {:pod_still_running, pod_id}}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp remove_sessions(pod_dir) do
+    pod_dir
+    |> Pod.SessionFiles.jsonl_paths()
+    |> Enum.reduce_while(:ok, fn path, :ok ->
+      case File.rm(path) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:session_not_removed, path, reason}}}
+      end
+    end)
+  end
+
+  @doc """
+  Returns the `pod.completed` payload a live pod would emit, without a result: its workspace,
+  bases, role, repository and remote. A producer's CI essay publishes through it exactly as its
+  completion will. Same errors as `pod_info/2`.
+  """
+  @spec completion_context(String.t(), timeout()) ::
+          {:ok, map()} | {:error, :not_found | :unreachable}
+  def completion_context(pod_id, timeout \\ 5_000) when is_binary(pod_id) do
+    case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
+      [{pid, _}] ->
+        try do
+          {:ok, GenServer.call(pid, :completion_context, timeout)}
+        catch
+          :exit, {:noproc, _} -> {:error, :not_found}
+          :exit, {:normal, _} -> {:error, :not_found}
+          :exit, _other -> {:error, :unreachable}
+        end
+
+      [] ->
+        {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Whether the runtime human's Claude login file would pass the spawn gate — read by THIS node,
+  which runs as that human: the landing, a service account, cannot traverse a `0750` home.
+  """
+  @spec claude_login_status() :: map()
+  defdelegate claude_login_status(), to: Fleet.Spawner.Pod.LaunchEnv
+
+  @doc """
+  The vendor binary a pod of the runtime human launches — the `LCARS_VENDOR_BIN` its launch
+  environment carries (`Fleet.Spawner.Pod.LaunchEnv.vendor_bin/1`).
+  """
+  @spec vendor_bin() :: {:ok, String.t()} | {:error, String.t()}
+  defdelegate vendor_bin(), to: Fleet.Spawner.Pod.LaunchEnv
+
+  @doc """
+  The vendor contract probe, `claude_probe.sh`, installed beside the Claude launcher
+  (`etc/release.manifest`), as the pod's status line is.
+  """
+  @spec vendor_probe_path() :: String.t()
+  def vendor_probe_path,
+    do: Path.join(Path.dirname(Fleet.Spawner.Pod.Backend.claude_launch_path()), "claude_probe.sh")
 
   @doc """
   Returns a live pod's info, `:not_found` for proven absence, or `:unreachable` when
@@ -433,20 +541,58 @@ defmodule Fleet.Spawner do
   end
 
   @doc """
-  Enumerates reachable live pods for observability without exposing the Registry.
+  Enumerates live pods without exposing the Registry: the pods are asked in parallel, each for at
+  most `:timeout_ms` (default 5 000).
 
-  Absent and unreachable entries are both omitted; destructive decisions use `pod_info/2`.
+  A pod that does not answer in time is NOT absent: it is listed from the card it posted in its
+  registry value at its last change of phase, with `unreachable: true` — it is typically launching,
+  busy in a synchronous step. Only a pod proven gone is omitted. Destructive decisions use
+  `pod_info/2`.
   """
-  @spec list_pods() :: [map()]
-  def list_pods do
-    Fleet.Spawner.Registry
-    |> Registry.select([{{:"$1", :_, :_}, [], [:"$1"]}])
-    |> Enum.flat_map(fn pod_id ->
-      case pod_info(pod_id) do
-        {:ok, info} -> [info]
-        {:error, _} -> []
-      end
+  @spec list_pods(keyword()) :: [map()]
+  def list_pods(opts \\ []) do
+    timeout = Keyword.get(opts, :timeout_ms, 5_000)
+
+    ids = Registry.select(Fleet.Spawner.Registry, [{{:"$1", :_, :_}, [], [:"$1"]}])
+
+    # ⚠ EN PARALLELE. Un pod lent n'attend que pour lui : appeles l'un apres l'autre, chaque pod
+    # en lancement ajoutait son delai entier a la liste de tous les autres.
+    ids
+    |> Task.async_stream(&pod_info(&1, timeout),
+      timeout: timeout + 1_000,
+      on_timeout: :kill_task,
+      max_concurrency: 64
+    )
+    |> Enum.zip(ids)
+    |> Enum.flat_map(fn
+      {{:ok, {:ok, info}}, _pod_id} -> [info]
+      {{:ok, {:error, :not_found}}, _pod_id} -> []
+      {_unanswered, pod_id} -> card_now(pod_id)
     end)
+  end
+
+  # The card as the Registry holds it NOW: a pod that died during the call is gone ([]), and one
+  # re-registered under the same id in the meantime is the new one — a pid captured before the
+  # call would have omitted it.
+  defp card_now(pod_id) do
+    case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
+      [{pid, value}] -> if Process.alive?(pid), do: [card_of(pod_id, value)], else: []
+      [] -> []
+    end
+  end
+
+  # What a pod that does not answer said of itself (`Fleet.Spawner.Pod` posts it at each phase);
+  # nothing yet, between its registration and its first phase.
+  defp card_of(pod_id, value) do
+    card =
+      case value do
+        %{card: %{} = card} -> card
+        _ -> %{}
+      end
+
+    %{phase: :unknown}
+    |> Map.merge(card)
+    |> Map.merge(%{pod_id: pod_id, unreachable: true})
   end
 
   @doc """
@@ -461,7 +607,9 @@ defmodule Fleet.Spawner do
   @doc """
   Reads `:lcars_fleet, :spawner_output_compression` (default `true`).
 
-  `false` disables compression fleet-wide; `true` allows each profile to decide.
+  `false` disables compression fleet-wide; `true` leaves the decision to the card and to the
+  administrator's per-project activation (`Fleet.Spawner.Pod.OutputCompression`). `true` alone
+  compresses nothing: no project is activated by default.
   """
   @spec output_compression_allowed?() :: boolean()
   def output_compression_allowed? do
@@ -506,9 +654,39 @@ defmodule Fleet.Spawner do
   are asynchronous. The pod observes delivery and response separately.
   Returns `{:error, :not_found | :unreachable | :not_a_tmux_pod}` when the pod is
   absent or unreachable, or has no tmux session.
+
+  A pod still in its boot (`Fleet.Spawner.Pod.boot_state?/1`, read from its card without calling
+  it) is not asked: it answers nothing until its agent is launched, and that launch's own `engage`
+  kick loop delivers the work already queued. Its wake is `:ok`, not `:unreachable` — a slow clone
+  is not a pod that does not answer. Nothing is cast to it: re-arming its kick here would replace
+  the launch's loop with the wake fallback.
   """
   @spec wake_pod(String.t()) :: :ok | {:error, :not_found | :not_a_tmux_pod | :unreachable}
   def wake_pod(pod_id) when is_binary(pod_id) do
+    if booting?(pod_id), do: :ok, else: wake_launched_pod(pod_id)
+  end
+
+  @doc """
+  Whether `phase` — a pod's phase as `pod_info/2` or `list_pods/1` reports it — is a boot state,
+  before its agent is launched (`Fleet.Spawner.Pod.boot_state?/1`).
+  """
+  @spec boot_state?(term()) :: boolean()
+  defdelegate boot_state?(phase), to: Pod
+
+  @doc """
+  Whether the pod registered under `pod_id` is alive and its card says it is still booting
+  (`Fleet.Spawner.Pod.boot_state?/1`). Reads the registry only, never the pod. A pod with no card
+  yet, or no pod, is not reported as booting.
+  """
+  @spec booting?(String.t()) :: boolean()
+  def booting?(pod_id) when is_binary(pod_id) do
+    case Registry.lookup(Fleet.Spawner.Registry, pod_id) do
+      [{pid, %{card: %{phase: phase}}}] -> Pod.boot_state?(phase) and Process.alive?(pid)
+      _ -> false
+    end
+  end
+
+  defp wake_launched_pod(pod_id) do
     case pod_info(pod_id) do
       {:ok, %{tmux_session: session} = info} when is_binary(session) ->
         _ = Fleet.Spawner.Pod.TurnFlag.touch(info)

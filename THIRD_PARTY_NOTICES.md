@@ -1,9 +1,9 @@
 # Third-Party Notices
 
 **Date** : 2026-08-04
-**Dernière révision** : 2026-08-09
+**Dernière révision** : 2026-11-15
 **Statut** : actif — recensement des emprunts externes (Apache-2.0 §4)
-**Référencé par** : `runtime/vendor/*/VENDOR.md`
+**Référencé par** : `runtime/vendor/*/VENDOR.md`, `catalogues/web-demo/GUIDE.md`
 
 LCARS-fleet est distribué sous **AGPL-3.0** (voir [`LICENSE`](LICENSE)). Ce document recense les travaux tiers dont le projet dérive, sous quelque forme que ce soit — code copié, code réimplémenté, ou méthode reprise.
 
@@ -34,6 +34,7 @@ Chaque emprunt est qualifié par sa **forme**, parce que les obligations et les 
 | [wshobson/agents](https://github.com/wshobson/agents) | wshobson et contributeurs | MIT | `import` — **RETIRÉ le 2026-09-07** | *(plus aucun fichier ; archivé hors dépôt)* |
 | [GitWand](https://github.com/devlint/GitWand) | devlint | MIT | `recode` | `runtime/lib/fleet/conflict.ex` |
 | [superpowers](https://github.com/obra/superpowers) | Jesse Vincent | MIT | `pattern` + `dep` — **RETIRÉ le 2026-08-19** | *(plus aucun fichier ; cf. §4)* |
+| [Modern Web Guidance](https://github.com/GoogleChrome/modern-web-guidance-src) | Google LLC | Apache-2.0 | `import` | `catalogues/web-demo/skills/modern-web-guidance/` |
 
 ---
 
@@ -132,6 +133,21 @@ lot B (→ `sp_blocks/method/test-evidence-review.md`).
 
 Le corpus d'origine cite lui-même ses sources (Cialdini 2007, Meincke 2025) ; cette filiation
 partait avec les fichiers dérivés.
+
+---
+
+## 5. Modern Web Guidance — `import`
+
+- **Source** : le paquet npm `modern-web-guidance` (https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-1.0.0.tgz) ; dépôt source https://github.com/GoogleChrome/modern-web-guidance-src
+- **Auteur** : Google LLC (« Copyright 2026 Google LLC » dans le code), avec les équipes Edge, Firefox et MDN
+- **Licence** : Apache License 2.0 — `LICENSE` et `THIRD_PARTY_NOTICES` du paquet conservés à l'octet dans [`catalogues/web-demo/skills/modern-web-guidance/`](catalogues/web-demo/skills/modern-web-guidance/)
+- **Version reprise** : `1.0.0`, **l'archive fait foi** : sha1 `e8d27ab97ab9fe7ba0885c9db72d53e9d8d28b9b` et intégrité sha512 du registre, épinglés dans `catalogues/web-demo/vendor/modern-web-guidance/pin`, l'archive gardée à côté. Vérifiable : `catalogues/web-demo/vendor/modern-web-guidance/vendor.sh verify`.
+
+**Ce qui est repris** : `package/skills/modern-web-guidance/` — le binaire, ses guides et son index.
+
+**Ce qui ne l'est pas** : la skill `chrome-extensions`, les manifestes de plugins, le README, les images.
+
+**Modifications apportées au code repris : le seul `SKILL.md`**, qui le dit en tête (Apache-2.0 §4(b)) : le binaire installé lancé par `node` à la place de `npx`, et la télémétrie coupée sur chaque appel. Elles sont déclarées dans `catalogues/web-demo/vendor/modern-web-guidance/SKILL.md.diff` et listées ligne à ligne, avec leur raison, dans le [`GUIDE.md`](catalogues/web-demo/GUIDE.md) du catalogue (§7 bis).
 
 ---
 

@@ -71,7 +71,7 @@ defmodule Fleet.Pilot.ApplicationTest do
     end
 
     @tag :tmp_dir
-    test "a JUDGE role that is also a step is LEGITIMATE — gk-smoke ships exactly that", %{
+    test "a JUDGE role that is also a step is LEGITIMATE — a reviewer step on a reviewer jury", %{
       tmp_dir: tmp
     } do
       # Judge roles may also be steps on different objects; appearance in steps

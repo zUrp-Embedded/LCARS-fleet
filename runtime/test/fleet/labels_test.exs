@@ -18,6 +18,8 @@ defmodule Fleet.LabelsTest do
       assert Labels.wait_for(:draining) == "wait/draining"
       assert Labels.wait_for(:criterion_unavailable) == "wait/criterion"
       assert Labels.wait_for(:ci_pending) == "wait/ci"
+      # A head that holds its base, read not mergeable: the merge waits on the forge, visibly.
+      assert Labels.wait_for({:conflict_unconfirmed, 6}) == "wait/merge"
 
       # Forge.Client uses / to set exclusive at label creation; this checks naming, not server state.
       for r <- [:at_capacity, :role_busy, :draining, :criterion_unavailable, :ci_pending] do
@@ -26,7 +28,7 @@ defmodule Fleet.LabelsTest do
       end
     end
 
-    test "les DOUZE silences sont NOMMÉS un par un — un nil par décision n'est pas un nil par oubli" do
+    test "les TREIZE silences sont NOMMÉS un par un — un nil par décision n'est pas un nil par oubli" do
       # These nils are policy choices documented beside their clauses.
       for reason <- [
             # déjà porté par un label existant → une seconde vérité
@@ -39,6 +41,8 @@ defmodule Fleet.LabelsTest do
             # transitions et terminaux
             :onboarded,
             :merged,
+            # un ticket retiré (tamponné avant sa fermeture) ne se rattend pas
+            :retired,
             {:cancelled, 7},
             # escalades DÉJÀ résolues (elles posent `lcars-awaits-arch` elles-mêmes)
             {:rework_exhausted_escalated, 7},

@@ -84,6 +84,8 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
     }
     |> put_unless_nil(:comment_body, Map.get(route, :comment_body))
     |> put_unless_nil(:judge_target, Map.get(route, :judge_target))
+    # A producer's PR carries its ticket's title; without one the completer keeps its default.
+    |> put_unless_nil(:title, pr_title(payload["issue_title"]))
     |> put_unless_nil(:brief_sha, payload["brief_sha"])
     |> put_unless_nil(:brief_ref, payload["brief_ref"])
     |> maybe_put_deliverable(pr_role, role, payload, n, seams)
@@ -158,6 +160,23 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
 
   defp maybe_put_deliverable(step_run, :judge, _role, _payload, _n, _seams), do: step_run
 
+  # What the org of a member project holds there is kept out of a producer's delivery, unless the
+  # ticket is a mandate of that org (`Fleet.Pilot.OffLimits`).
+  defp off_limits(n, seams) do
+    case seams.repo do
+      repo when is_binary(repo) ->
+        Fleet.Pilot.OffLimits.for_ticket(
+          seams.forge_client || Fleet.Forge.Client,
+          repo,
+          n,
+          seams.forge_opts
+        )
+
+      _ ->
+        []
+    end
+  end
+
   # An outsider must publish back onto the producer's cloned branch, not its own role's
   # new branch that the existing PR does not watch. This checks shape, not matching issue identity.
   defp delivery_branch(role, payload, n) do
@@ -170,16 +189,23 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
   end
 
   defp build_deliverable_opts(role, payload, n, seams) do
+    {gate_base, reference} = Fleet.Workflow.Deliverable.gate_base(payload)
+
     %{
       mode: :git_native,
       workspace: payload["workspace"],
-      base_sha: payload["gate_base_sha"] || payload["base_sha"],
+      base_sha: gate_base,
       allowed_emails: seams.role_emails.(role),
       coauthor_role: role,
       remote: seams.remote,
       target_branch: delivery_branch(role, payload, n),
       push?: true,
       local_ref: "HEAD",
+      # The commit whose delivered files the gate judged: publication pushes it or nothing. Nil when
+      # no view was taken (no declared outputs) or it was refused (outputs judged absent): the
+      # publication's own gate then judges the commit it pushes.
+      expected_head: Fleet.Workflow.StepOutputs.viewed_commit(payload["delivered"]),
+      off_limits: off_limits(n, seams),
       # Declare known provenance inputs now; publication supplies the output SHA.
       # Visibility is sampled here, not recovered from a per-pod launch record.
       provenance: %{
@@ -192,15 +218,66 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
         debug_visibility: Fleet.Spawner.debug_visibility?()
       }
     }
+    |> put_reference(reference)
   end
 
+  # Only a resumed branch names the branch « nothing to deliver » is read against.
+  defp put_reference(opts, nil), do: opts
+  defp put_reference(opts, reference), do: Map.put(opts, :reference_branch, reference)
+
+  # An envelope the runtime cannot read is no verdict on the deliverable: the juror's run is frozen
+  # to the architect instead of sending the producer back to work. A juror's escalation
+  # (`escalate_user`, `halt_wait_input`, `abandon`) says the producer has nothing to correct: it
+  # goes to the architect too, with the juror's verdict, and no review is posted.
   defp maybe_put_review_event(step_run, :judge, :reviewed, payload) do
     result = Verdict.unwrap_worker_envelope(payload["result"] || %{})
-    event = Verdict.review_event(Verdict.gate_decision(result))
+
+    case Verdict.gate_decision_with_reason(result) do
+      {"halt_invalid", invalid_reason} ->
+        Map.put(
+          step_run,
+          :invalid_verdict,
+          invalid_verdict_body(step_run.role, result, invalid_reason)
+        )
+
+      {decision, _} ->
+        if Verdict.escalation_decision?(decision),
+          do: put_escalation(step_run, decision, result),
+          else: put_review(step_run, Verdict.review_event(decision), result)
+    end
+  end
+
+  defp maybe_put_review_event(step_run, _pr_role, _intent, _payload), do: step_run
+
+  defp invalid_verdict_body(role, result, invalid_reason) do
+    Verdict.verdict_comment(role, "halt_invalid", result) <>
+      if(invalid_reason, do: "\nEnveloppe refusée : #{invalid_reason}", else: "")
+  end
+
+  defp put_review(step_run, event, result) do
     step_run = Map.put(step_run, :review_event, event)
 
     # Extract schema-valid findings separately from prose after deriving the review event.
     # Invalid/absent findings leave result unchanged; optional payload refusal does not flip it.
+    {step_run, result} = put_findings(step_run, result)
+
+    case Verdict.judge_review_body(event, result) do
+      body when is_binary(body) and body != "" -> Map.put(step_run, :review_body, body)
+      _ -> step_run
+    end
+  end
+
+  # The escalated verdict keeps its findings for the archive, like a review does.
+  defp put_escalation(step_run, decision, result) do
+    {step_run, result} = put_findings(step_run, result)
+
+    Map.put(step_run, :escalated_verdict, %{
+      decision: decision,
+      body: Verdict.escalation_body(step_run.role, decision, result)
+    })
+  end
+
+  defp put_findings(step_run, result) do
     {findings, result} = Verdict.take_findings(result)
     step_run = put_unless_nil(step_run, :review_findings, findings)
 
@@ -212,13 +289,8 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
         step_run
       end
 
-    case Verdict.judge_review_body(event, result) do
-      body when is_binary(body) and body != "" -> Map.put(step_run, :review_body, body)
-      _ -> step_run
-    end
+    {step_run, result}
   end
-
-  defp maybe_put_review_event(step_run, _pr_role, _intent, _payload), do: step_run
 
   defp maybe_put_eng_summary(step_run, :producer, payload) do
     case Verdict.eng_summary(payload) do
@@ -231,4 +303,14 @@ defmodule Fleet.Pilot.StepRunConsumer.StepRunBuild do
 
   defp put_unless_nil(map, _key, nil), do: map
   defp put_unless_nil(map, key, value), do: Map.put(map, key, value)
+
+  # Gitea caps a PR title at 255 characters; control characters never reach a title.
+  defp pr_title(title) when is_binary(title) do
+    case title |> String.replace(~r/[[:cntrl:]]+/u, " ") |> String.trim() do
+      "" -> nil
+      t -> String.slice(t, 0, 255)
+    end
+  end
+
+  defp pr_title(_), do: nil
 end

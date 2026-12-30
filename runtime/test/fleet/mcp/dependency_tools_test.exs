@@ -24,7 +24,17 @@ defmodule Fleet.MCP.DependencyToolsTest do
       Process.get(:write_result, {:ok, %{}})
     end
 
-    def issue_dependencies(_r, _n, _o), do: {:ok, []}
+    # The graph a case lays down: number => the tickets it depends on, with their state — or
+    # `{:error, _}` for a ticket whose dependencies the forge cannot list.
+    def issue_dependencies(_r, n, _o) do
+      send(self(), {:read, n})
+
+      case Map.get(Process.get(:graph, %{}), n, []) do
+        {:error, _} = err -> err
+        deps -> {:ok, deps}
+      end
+    end
+
     def issue_blocks(_r, _n, _o), do: {:ok, []}
 
     @impl true
@@ -89,6 +99,7 @@ defmodule Fleet.MCP.DependencyToolsTest do
     end
 
     test "lifting says the other risk: the last blocker gone makes the ticket closable now" do
+      Process.put(:graph, %{9 => [%{"number" => 4, "state" => "open"}]})
       result = call("dependency_remove", %{"number" => 9, "blocker" => 4}) |> decoded()
 
       assert_received {:removed, "fleet/demo", 9, 4}
@@ -122,14 +133,177 @@ defmodule Fleet.MCP.DependencyToolsTest do
       assert {:error, :forbidden_not_architect, _} =
                call("dependency_add", %{"number" => 9, "blocker" => 4})
 
+      assert {:error, :forbidden_not_architect, _} =
+               call("dependency_remove", %{"number" => 9, "blocker" => 4})
+
       refute_received {:added, _, _, _}
+      refute_received {:removed, _, _, _}
+    end
+
+    # A cycle is accepted by the forge, and every ticket on it then waits on the others for good.
+    test "an edge that would close a cycle is refused with the cycle, and nothing is written" do
+      Process.put(:graph, %{
+        4 => [%{"number" => 6, "state" => "open"}],
+        6 => [%{"number" => 9, "state" => "open"}]
+      })
+
+      assert {:error, {:dependency_cycle, "#9 → #4 → #6 → #9"}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      refute_received {:added, _, _, _}
+    end
+
+    test "a closed ticket blocks nothing: a chain through it is no cycle" do
+      Process.put(:graph, %{
+        4 => [%{"number" => 6, "state" => "closed"}],
+        6 => [%{"number" => 9, "state" => "open"}]
+      })
+
+      assert {:ok, _, _} = call("dependency_add", %{"number" => 9, "blocker" => 4})
+      assert_received {:added, "fleet/demo", 9, 4}
     end
 
     test "a forge that refuses the write propagates — never a success with no edge" do
       Process.put(:write_result, {:error, {:http, 500, "boom"}})
 
-      assert {:error, {:http, 500, _}, _} =
+      assert {:error, {:dependency_write_refused, _, 500}, _} =
                call("dependency_add", %{"number" => 9, "blocker" => 4})
+    end
+  end
+
+  # Gitea 1.26.1 answers an empty HTTP 500 to a duplicate edge, a missing one and the direct
+  # inverse edge (`ErrDependencyExists`, `ErrDependencyNotExists`, `ErrCircularDependency`).
+  # Seen on als-app #249: the edges were already where `supersedes` had put them.
+  describe "the edge is already as asked" do
+    test "adding an edge already there is a success that says so, and writes nothing" do
+      Process.put(:graph, %{249 => [%{"number" => 250, "state" => "open"}]})
+
+      result = call("dependency_add", %{"number" => 249, "blocker" => 250}) |> decoded()
+
+      assert result["edge"] == "already_present"
+      assert result["issue"] == 249
+      assert result["blocker"] == 250
+      assert result["portee"] =~ "Rien n'a été écrit"
+      refute_received {:added, _, _, _}
+    end
+
+    test "a CLOSED blocker already on the ticket is an edge already there too" do
+      Process.put(:graph, %{249 => [%{"number" => 250, "state" => "closed"}]})
+
+      result = call("dependency_add", %{"number" => 249, "blocker" => 250}) |> decoded()
+
+      assert result["edge"] == "already_present"
+      refute_received {:added, _, _, _}
+    end
+
+    test "removing an edge already gone is a success that says so, and writes nothing" do
+      Process.put(:graph, %{249 => [%{"number" => 250, "state" => "open"}]})
+
+      result = call("dependency_remove", %{"number" => 249, "blocker" => 248}) |> decoded()
+
+      assert result["edge"] == "already_absent"
+      assert result["issue"] == 249
+      assert result["blocker"] == 248
+      assert result["portee"] =~ "Rien n'a été écrit"
+      refute_received {:removed, _, _, _}
+    end
+
+    test "the decision costs one read of the ticket's blockers" do
+      Process.put(:graph, %{249 => [%{"number" => 250, "state" => "open"}]})
+
+      call("dependency_remove", %{"number" => 249, "blocker" => 248})
+
+      assert_received {:read, 249}
+      refute_received {:read, _}
+    end
+  end
+
+  describe "the forge's other refusals, named" do
+    test "the direct inverse edge is a cycle even when that ticket is closed — nothing written" do
+      Process.put(:graph, %{4 => [%{"number" => 9, "state" => "closed"}]})
+
+      assert {:error, {:dependency_cycle, "#9 → #4 → #9"}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      refute_received {:added, _, _, _}
+    end
+
+    test "a longer cycle through open tickets is still found, the blocker read only once" do
+      Process.put(:graph, %{
+        4 => [%{"number" => 6, "state" => "open"}],
+        6 => [%{"number" => 9, "state" => "open"}]
+      })
+
+      assert {:error, {:dependency_cycle, "#9 → #4 → #6 → #9"}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      assert_received {:read, 9}
+      assert_received {:read, 4}
+      assert_received {:read, 6}
+      refute_received {:read, _}
+    end
+
+    test "a refused add names the edit, both tickets and the HTTP status — not the bare body" do
+      Process.put(:write_result, {:error, {:http, 500, %{"message" => "", "url" => "swagger"}}})
+
+      assert {:error, {:dependency_write_refused, label, 500} = why, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      assert label =~ "dependency_add"
+      assert label =~ "#9"
+      assert label =~ "#4"
+      refute inspect(why) =~ "swagger"
+    end
+
+    test "a refused remove names the edit, both tickets and the HTTP status" do
+      Process.put(:graph, %{9 => [%{"number" => 4, "state" => "open"}]})
+      Process.put(:write_result, {:error, {:http, 422, ""}})
+
+      assert {:error, {:dependency_write_refused, label, 422}, _} =
+               call("dependency_remove", %{"number" => 9, "blocker" => 4})
+
+      assert label =~ "dependency_remove"
+      assert label =~ "#9"
+      assert label =~ "#4"
+    end
+
+    test "a write that fails short of HTTP still names the edit" do
+      Process.put(:write_result, {:error, {:transport, :timeout}})
+
+      assert {:error, {:dependency_write_failed, label, {:transport, :timeout}}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      assert label =~ "#9"
+      assert label =~ "#4"
+    end
+  end
+
+  describe "the blockers cannot be read" do
+    test "add: a named error, and no write attempted blind" do
+      Process.put(:graph, %{9 => {:error, {:http, 500, ""}}})
+
+      assert {:error, {:dependencies_unreadable, 9, {:http, 500, _}}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      refute_received {:added, _, _, _}
+    end
+
+    test "remove: a named error, and no write attempted blind" do
+      Process.put(:graph, %{9 => {:error, {:transport, :econnrefused}}})
+
+      assert {:error, {:dependencies_unreadable, 9, {:transport, :econnrefused}}, _} =
+               call("dependency_remove", %{"number" => 9, "blocker" => 4})
+
+      refute_received {:removed, _, _, _}
+    end
+
+    test "add: the blocker's own blockers unreadable — refused, nothing written" do
+      Process.put(:graph, %{4 => {:error, {:http, 500, ""}}})
+
+      assert {:error, {:dependency_graph_unreadable, {:dependencies_unreadable, 4, _}}, _} =
+               call("dependency_add", %{"number" => 9, "blocker" => 4})
+
+      refute_received {:added, _, _, _}
     end
   end
 end

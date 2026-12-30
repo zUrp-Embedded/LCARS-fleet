@@ -237,7 +237,9 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.CiGateDispatchTest do
             _test_rerequested: [],
             _test_route: {:ok, {"g", "build"}},
             _test_ci: :pending
-          ]
+          ],
+          # nothing behind the pending status: no run queued or running for this head
+          runs_for_sha_fun: fn _repo, _sha, _f, _o -> {:ok, []} end
         )
 
       assert {:skipped, {:merge_blocked_escalated, 6}} =

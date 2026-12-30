@@ -1,6 +1,7 @@
 defmodule Fleet.Forge.ClientCloseIssueKindTest do
   @moduledoc """
-  Closure requires an explicit delivered/retired kind so closed alone is not read as delivered.
+  Closure requires an explicit delivered/retired/explored kind so closed alone is not read as
+  delivered.
   These tests cover argument refusal and distinct label values, not successful closure stamping.
   """
   use ExUnit.Case, async: true
@@ -40,6 +41,12 @@ defmodule Fleet.Forge.ClientCloseIssueKindTest do
 
     test "`retired` exists so that 'not delivered' is a FACT, not an absence" do
       assert Fleet.Labels.stage_retired() == "retired"
+    end
+
+    test "`explored` is a third value of the family, distinct from both" do
+      assert Fleet.Labels.stage_explored() == "explored"
+      assert Fleet.Labels.stage_explored() != Fleet.Labels.stage_merged()
+      assert Fleet.Labels.stage_explored() != Fleet.Labels.stage_retired()
     end
   end
 end

@@ -1,13 +1,8 @@
-# SOURCE: deploy/docker/runner-compose.yml
-# AUTHOR: DrDree
-# STARDATE: 2026-09-12
-# STATUS: le runner CI de la forge jetable — un projet compose à lui, enrôlé par forge-runner.sh
+# le runner CI de la forge jetable — un projet compose à lui, enrôlé par forge-runner.sh
 #
 # Un job de CI exécute du code arbitraire : dans son propre projet compose, le runner se détruit
-# et se repose sans toucher à l'instance ni à la forge.
-#
-#   POST /api/v1/admin/actions/runners/registration-token   (site-admin) rend le jeton du premier démarrage
-#   LCARS_FORGE_URL=<forge> LCARS_RUNNER_TOKEN=<jeton> docker compose -f deploy/docker/runner-compose.yml -p <projet>-runner up -d
+# et se repose sans toucher à l'instance ni à la forge. Il se pose par forge-runner.sh, avec
+# runner-network.yml : le jeton d'enregistrement entre dans le volume data avant le premier démarrage.
 
 name: lcars-runner
 
@@ -16,29 +11,256 @@ services:
     # variante dind rootless : aucun job n'atteint le daemon de la machine (le socket de l'hôte n'est
     # monté nulle part) ; `privileged` est exigé par la variante, le daemon interne tourne sans root ;
     # `apparmor=rootlesskit` : le profil par défaut d'Ubuntu bloque les changements d'espace de noms du daemon embarqué
-    image: gitea/runner:latest-dind-rootless
+    #
+    # ÉPINGLÉE PAR DIGEST, la 6.0.0 éprouvée ici. Une étiquette mouvante sous `pull_policy: always`
+    # changeait de runner à chaque pose sans que personne ne le décide : le 2026-11-21, la pose suivante
+    # aurait tiré la 6.0.1, sortie la veille et jamais éprouvée. Un digest ne bouge pas : `missing` le
+    # tire une fois, une pose hors ligne le retrouve. Monter de version est un geste, éprouvé avant.
+    image: gitea/runner:6.0.0-dind-rootless@sha256:641dce3dae4313549748e807b467c8b5183211bc16fcead0012cb8aa0bdde076
+    pull_policy: missing
     privileged: true
     security_opt:
       - apparmor=rootlesskit
-    hostname: lcars-runner
+    hostname: "${LCARS_RUNNER_NAME:-lcars-runner}"
+    # 0 : aucune limite (compose ne rend pas la clé) ; le runner des images en porte une (PROV_RUNNER_IMAGES_CPUS)
+    cpus: ${LCARS_RUNNER_CPUS:-0}
+    # Le plafond de tâches (processus ET threads) du runner ENTIER : son daemon embarqué et chaque
+    # conteneur de job vivent sous son cgroup, la limite les compte tous. Pourquoi : chaque tâche de la
+    # VM, conteneurs compris, prend un PID dans l'espace de noms racine de la VM WSL, borné à 32 768
+    # (`pid_max`) ; plein, plus aucun `fork` de la VM ne passe (systemd, l'init de WSL, la CI) et
+    # l'instance s'éteint (2026-11-21 : 24 092 tâches, dont 10 900 et 12 324 dans deux runners — des
+    # zombies de jobs sans init, voir `--init` plus bas). Plafonné, c'est le runner fautif qui voit ses
+    # `fork` échouer (EAGAIN), ses jobs rougissent, la VM reste debout.
+    # Le calcul : 4 runners au plus sur la VM — les trois de la forge (lcars-runner, lcars-runner-images,
+    # lcars-runner-lcars, runner-lcars.md) et un runner de banc (`forge-runner.sh --bench`, même compose)
+    # quand un banc tourne sur la même VM — à 6 144 chacun font 24 576, et laissent 8 192 (un quart) au
+    # reste de la VM, qui puise dans la même réserve : ~730 threads noyau, les pods et LCARS_dev, les
+    # daemons ; le 2026-11-21 vers 16:06, ce reste comptait ~870 tâches (24 092 − 10 900 − 12 324,
+    # relevés à une minute près). 6 144 par runner, c'est ~3 000 par job du runner du code (capacité 2) et 6 144 pour l'unique
+    # job de la CI de LCARS : sous init, les zombies sont ramassés et seules les tâches vivantes comptent.
+    # En dur, pas par variable : aucun runner ne doit pouvoir s'en passer. Un runner de plus sur la VM
+    # refait ce calcul. (Le plafond de mémoire, lui, dépend de la machine : une variable porte sa valeur
+    # calculée, exigée, juste en dessous.)
+    pids_limit: 6144
+    # Le plafond de MÉMOIRE du runner entier, swap compris : `memswap_limit` = `mem_limit`, le runner ne
+    # swappe pas. Son daemon embarqué et chaque conteneur de job vivent sous son cgroup, le plafond les
+    # compte tous. Pourquoi : sans plafond, un job prend toute la VM ; mémoire et swap pleins, le noyau
+    # fait un OOM GLOBAL, qui tue n'importe quel processus de la VM — la forge, le runtime, un pod
+    # (2026-12-01 : un binaire de test d'asterion à 18,7 puis 19,7 Gio dans lcars-runner-act-1, deux OOM
+    # globaux). Plafonné, c'est dans le cgroup du runner que le noyau tue : le job rougit, le runner
+    # reste en service, la VM reste debout.
+    # Le calcul (`runner_plafond_memoire`, deploy/lib/provision-lib.sh) part de la mémoire de la machine
+    # dont le daemon pose le runner (`docker info`), relue à chaque pose : une valeur gravée pour une
+    # machine serait fausse sur une autre. Un QUART en réserve au reste de la VM (forge, runtime, pods,
+    # daemons : ~7 Gio sur 23,2 le 2026-12-02, dont la forge 1,6 et les `claude` ~5), qui garde aussi
+    # TOUT le swap (11 Gio ici) puisque les runners n'en prennent pas ; les TROIS QUARTS restants
+    # partagés entre DEUX runners : 3/8 de la mémoire par runner, au Mio inférieur (8,7 Gio sur 23,2 Gio).
+    # La garantie, et sa borne : DEUX runners à leur plafond au même instant tiennent dans les trois
+    # quarts — un runner fautif, seul ou à côté d'un runner chargé, ne fait pas d'OOM global. TROIS ou
+    # QUATRE runners à leur plafond au même instant (les trois de la forge, et le runner d'un banc
+    # quand un banc tourne sur la VM) dépassent les trois quarts : ce cas n'est pas couvert. Les PID se
+    # partagent en quatre, la mémoire ne le peut pas : la CI de LCARS (deux jobs à la fois,
+    # runner-lcars.md : ~2,1 Go de mémoire anonyme par job au pic mesuré, runner-processus.md) ne tient
+    # pas dans le quart des trois quarts (4,3 Gio sur cette VM). Le runner d'un banc a le même plafond que les autres et compte dans
+    # la garantie comme eux : un banc ne réserve rien de plus.
+    # LCARS_RUNNER_MEMORY porte la valeur calculée (forge-runner.sh), sans défaut : un runner rendu
+    # sans elle est refusé par compose. Pas de surcharge : forge-runner.sh la recalcule à chaque pose.
+    mem_limit: "${LCARS_RUNNER_MEMORY:?LCARS_RUNNER_MEMORY absent — le plafond de mémoire du runner, calculé et posé par forge-runner.sh}"
+    memswap_limit: "${LCARS_RUNNER_MEMORY:?LCARS_RUNNER_MEMORY absent — le plafond de mémoire du runner, calculé et posé par forge-runner.sh}"
     environment:
-      # pas de défaut : une adresse fausse ferait un runner qui tourne et ne sert rien
-      GITEA_INSTANCE_URL: "${LCARS_FORGE_URL:?LCARS_FORGE_URL requis — l'adresse de la forge (ex. http://192.0.2.10)}"
-      GITEA_RUNNER_REGISTRATION_TOKEN: "${LCARS_RUNNER_TOKEN:-}"
+      GITEA_INSTANCE_URL: "${LCARS_FORGE_URL:-}"
+      # l'image lit le jeton dans ce fichier au premier démarrage, jamais dans son environnement
+      GITEA_RUNNER_REGISTRATION_TOKEN_FILE: "${LCARS_RUNNER_TOKEN_FILE:-}"
       GITEA_RUNNER_NAME: "${LCARS_RUNNER_NAME:-lcars-runner}"
-      GITEA_RUNNER_LABELS: "${LCARS_RUNNER_LABELS:-shell:docker://alpine:3.20,dood:docker://docker:cli,ubuntu-latest:docker://catthehacker/ubuntu:act-latest}"
+      GITEA_RUNNER_LABELS: "${LCARS_RUNNER_LABELS:-${PROV_RUNNER_LABELS:?PROV_RUNNER_LABELS absent — les constantes de l'installeur, par --env-file}}"
+      # le run.sh de l'image passe ce fichier au daemon (`--config`) ; ce qu'il ne nomme pas garde le
+      # défaut de l'image
+      CONFIG_FILE: /etc/lcars-runner/config.yaml
       DOCKER_HOST: "unix:///var/run/user/1000/docker.sock"
       DOCKERD_ROOTLESS_ROOTLESSKIT_NET: "slirp4netns"
       DOCKERD_ROOTLESS_ROOTLESSKIT_MTU: "65520"
     volumes:
       - data:/data
+      # le home du runner : le cache des jobs (`actions/cache`, `.cache/actcache`) et les actions
+      # téléchargées (`.cache/act`) survivent à la recréation du conteneur. Monté sur le HOME, qui
+      # existe dans l'image : docker peuple le volume avec son propriétaire (rootless). Un point de
+      # montage absent de l'image (`.cache/…`) naîtrait à root, et le runner n'y écrirait plus rien.
+      - home:/home/rootless
       # le magasin du daemon interne, nommé : anonyme, un `down -v` l'emporterait avec les images semées
       - dind:/home/rootless/.local/share/docker
     # le troisième volume déclaré par l'image est le magasin du dind rootful, vide ici
     tmpfs:
       - /var/lib/docker
+    configs:
+      - source: runner
+        target: /etc/lcars-runner/config.yaml
+      - source: apt-proxy
+        target: /etc/lcars-runner/apt-proxy.conf
+      # apt l'EXÉCUTE (Proxy-Auto-Detect) : sans le bit x, chaque `apt-get update` d'un job échouerait
+      - source: apt-proxy-detect
+        target: /etc/lcars-runner/apt-proxy-detect
+        mode: 0555
     restart: unless-stopped
+
+configs:
+  # Le contenu vit ici, interpolé par compose : aucun fichier de l'hôte à poser ni à garder en phase.
+  #
+  # Le cache des jobs : chaque conteneur de job démarre NEUF, et ce qu'il télécharge (paquets apt et
+  # leurs index, wheels pip, paquets npm) mourait avec lui — 163 Mo re-tirés à chaque run d'un job
+  # `apt-get install` (banc 2005, 2026-10-14). Le premier run remplit, les suivants ne tirent plus rien,
+  # sans toucher une ligne des workflows. Tout vit dans le magasin `dind` — un ré-enrôlement (`down -v`)
+  # le vide, le run suivant re-remplit.
+  #
+  # pip et npm : des volumes du daemon INTERNE, montés dans chaque job ; leurs caches tiennent deux
+  # écrivains à la fois. apt NON : un dossier apt partagé tue le second job simultané sur son verrou
+  # (`Could not get lock …/lists/lock`). apt passe donc par un PROXY, apt-cacher-ng dans le daemon embarqué
+  # (forge-runner.sh), que chaque job joint par `lcars-apt-cache` — deux jobs à la fois servis, et cache
+  # chaud, ~0 Mo tiré d'Internet par run (banc 2005, 2026-10-17).
+  #
+  # Buildroot (cyclops, images RPi, 2026-10-15) : ses sources (~1 Go par image) et son ccache. Il n'a
+  # pas de dossier de téléchargement par défaut hors de l'arbre du job — `BR2_DL_DIR` dans
+  # l'environnement prime sur le defconfig : posé ici, un workflow buildroot est servi sans le savoir.
+  # Le ccache est à son défaut (`$(HOME)/.buildroot-ccache`), pris dès que le defconfig l'active.
+  # Comme les autres caches, ils vivent sous /root. Un job dont l'image tourne sous un autre
+  # utilisateur (l'image `buildroot/base`, `br-user`) ÉCHOUE sur BR2_DL_DIR, que la variable rend
+  # obligatoire et qu'il ne peut pas créer : il redéfinit BR2_DL_DIR dans son environnement.
+  #
+  # Rust (cyclops, 2026-10-21) : rustup avec ses toolchains, et les sources que cargo télécharge
+  # (`registry/`, `git/`) — chaque job les réinstallait, jusqu'à 24 min par job. Montés sur les chemins
+  # par défaut, AUCUNE variable ne les désigne : une image qui porte son propre CARGO_HOME (`rust:*`) le
+  # garde. Une image qui livre une toolchain SOUS /root/.rustup est masquée par le volume dès qu'une
+  # autre l'a rempli. Le RESTE de ~/.cargo n'est PAS partagé : `config.toml`, `credentials.toml` et
+  # `bin/` d'un projet partiraient chez tous les autres — un `>> ~/.cargo/config.toml` répété rendait
+  # tout Rust rouge, un `cargo login` laissait son jeton au job suivant. Le prix : rustup (dans bin/) se
+  # réinstalle à chaque job. Banc beta, 2026-10-22, octets reçus par un job de cyclops : à froid 541 Mo,
+  # à chaud 158 Mo en 4 s — 74 Mo quand le workflow coupe l'auto-mise à jour de rustup
+  # (`rustup toolchain install --no-self-update`) ; tout ~/.cargo partagé, il en tirait 2.
+  # rustup ne verrouille rien : deux jobs qui installent ou METTENT À JOUR la même toolchain au même
+  # instant, l'un meurt (`detected conflict`, 2 paires à froid sur 2), et une mise à jour sur place
+  # change le compilateur sous un job qui compile. D'où deux règles : un workflow épingle sa version
+  # (`rust-toolchain.toml` daté, jamais `stable` ni `nightly`, qui se mettent à jour d'eux-mêmes), et
+  # une version nouvelle s'amorce par UN job avant le parallèle. Pas de `Swatinem/rust-cache` sur ce
+  # runner : il élague un ~/.cargo qu'il croit à lui seul. Purger : `docker exec <runner> docker
+  # volume rm lcars-ci-rustup lcars-ci-cargo-registry lcars-ci-cargo-git`, runner au repos.
+  #
+  # uv (als-app, 2026-11-03 : 11 min de « bootstrapping uv » par job sur un lien à ~18 Ko/s) : son
+  # cache, sur son chemin par défaut sous root (`~/.cache/uv`), AUCUNE variable ne le désigne — comme
+  # Rust, un workflow qui pose son propre UV_CACHE_DIR le garde, et se prive du volume. uv verrouille
+  # son cache : deux jobs à la fois y écrivent sans se gêner. Le cache n'est pas sur le système de
+  # fichiers du job : uv copie au lieu de lier (`UV_LINK_MODE=copy` le fait sans avertir).
+  #
+  # Go (ci-banc, 2026-11-26) : le cache de compilation, sur le GOCACHE par défaut sous root
+  # (`~/.cache/go-build`), AUCUNE variable ne le désigne — un workflow qui pose son propre GOCACHE le
+  # garde, et se prive du volume. Sans lui, `go test` recompilait la bibliothèque standard à chaque
+  # job : 133 Mo écrits, 3 à 14 s (run 6580 de ci-banc) ; avec un cache rempli, 3,3 Mo. Le cache est
+  # indexé par contenu (une entrée est nommée par l'empreinte de ce qui la produit) : deux jobs à la
+  # fois sur un cache vide sont verts, `gocacheverify=1` conforme (run 6401). Pas de `go clean -cache`
+  # dans un workflow : il viderait le cache sous le job voisin.
+  #
+  # Un répertoire libre, `LCARS_CI_CACHE_DIR` : ce qu'un projet réinstallerait sinon à chaque job (un
+  # outil, un interpréteur géré, des archives), sans changer le runner — il ne connaît pas les projets.
+  # Partagé par deux jobs à la fois, il n'est sûr que par sa règle d'usage (runner-caches.md) : un
+  # sous-répertoire par projet, ce qui est immuable par version, rien de modifiable sans clé de
+  # contenu et verrou. Hors de /root, pour qu'un chemin le nomme sans dépendre du HOME du job ; créé
+  # par docker à root, il n'est inscriptible que par root, comme les autres caches.
+  #
+  # Ces caches sont COMMUNS à tous les projets que le runner sert, comme son daemon : le label `dood`
+  # donne son socket aux jobs, qui pouvaient déjà tout y lire et y écrire. Un runner est un seul
+  # domaine de confiance ; un projet qui ne doit pas partager avec les autres a son runner, enregistré
+  # sur son seul dépôt (`forge-runner.sh --repo`).
+  #
+  # `--init`, EN TÊTE et en dur, pour chaque job de chaque runner : le runner fait du conteneur de job
+  # un `sleep 10800` en PID 1 (gitea/runner 5.4.1 comme 6.0.0), et `sleep` ne ramasse aucun orphelin.
+  # Un job long en empilait des milliers de zombies (`git`, `sh`, `bwrap`… ~10 900 dans le runner de
+  # LCARS le 2026-11-21), chacun gardant son PID dans l'espace racine de la VM, jusqu'à la remplir
+  # (`pids_limit` plus haut). Avec `--init`, le PID 1 est `docker-init` (tini, fourni par le dind), qui
+  # les ramasse. Aucun job n'est voulu sans init : ce n'est pas une option par runner, et les options
+  # d'un runner s'AJOUTENT à la suite. Vérifier un job : runner-processus.md.
+  #
+  # `LCARS_RUNNER_JOB_OPTIONS` : des options de job propres à UN runner (forge-runner.sh --job-options),
+  # vides pour le runner du code. Un workflow ne peut pas les demander — le runner retire ses
+  # `--security-opt` (« not allowed when privileged mode is disabled », sonde sur beta, 2026-10-19) —,
+  # seule la config du runner les porte, pour CHAQUE job qu'il sert.
+  #
+  # `LCARS_RUNNER_JOB_PRIVILEGED` : les jobs de UN runner en `privileged` (forge-runner.sh
+  # --job-privileged), `false` pour le runner du code. Le runner de la CI de LCARS le pose
+  # (deploy/docker/runner-lcars.md) : enregistré sur ce seul dépôt, il ne sert que ses jobs. Une option
+  # ne le remplace pas : le runner fusionne `options` en sautant les valeurs vides, et
+  # `--security-opt systempaths=unconfined` n'est QUE des listes vides — le job garde le masque de /proc
+  # et un /proc/sys en lecture seule (run 2687 de fleet/lcars-fleet sur beta, 2026-10-23 : 99 tests rouges).
+  runner:
+    content: |
+      runner:
+        capacity: ${PROV_RUNNER_CAPACITY:?PROV_RUNNER_CAPACITY absent — les constantes de l'installeur, par --env-file}
+        timeout: ${PROV_RUNNER_JOB_TIMEOUT:?PROV_RUNNER_JOB_TIMEOUT absent — les constantes de l'installeur, par --env-file}
+      container:
+        privileged: ${LCARS_RUNNER_JOB_PRIVILEGED:-false}
+        options: >-
+          --init
+          --add-host lcars-apt-cache:host-gateway
+          --volume lcars-ci-pip:/root/.cache/pip
+          --volume lcars-ci-npm:/root/.npm
+          --volume lcars-ci-buildroot-dl:/root/.buildroot-dl
+          --volume lcars-ci-buildroot-ccache:/root/.buildroot-ccache
+          --env BR2_DL_DIR=/root/.buildroot-dl
+          --volume lcars-ci-rustup:/root/.rustup
+          --volume lcars-ci-cargo-registry:/root/.cargo/registry
+          --volume lcars-ci-cargo-git:/root/.cargo/git
+          --volume lcars-ci-uv:/root/.cache/uv
+          --volume lcars-ci-go-build:/root/.cache/go-build
+          --volume lcars-ci-cache:/var/cache/lcars-ci
+          --env LCARS_CI_CACHE_DIR=/var/cache/lcars-ci
+          --volume /etc/lcars-runner/apt-proxy.conf:/etc/apt/apt.conf.d/01lcars-proxy:ro
+          --volume /etc/lcars-runner/apt-proxy-detect:/etc/apt/lcars-proxy-detect:ro
+          ${LCARS_RUNNER_JOB_OPTIONS:-}
+        valid_volumes:
+          - lcars-ci-pip
+          - lcars-ci-npm
+          - lcars-ci-buildroot-dl
+          - lcars-ci-buildroot-ccache
+          - lcars-ci-rustup
+          - lcars-ci-cargo-registry
+          - lcars-ci-cargo-git
+          - lcars-ci-uv
+          - lcars-ci-go-build
+          - lcars-ci-cache
+          - /etc/lcars-runner/apt-proxy.conf
+          - /etc/lcars-runner/apt-proxy-detect
+  # L'apt de chaque job passe par le cache QUAND IL RÉPOND : apt demande à `lcars-proxy-detect`, par
+  # hôte, par où passer — le cache, ou en direct s'il ne répond pas (absent pendant la pose du runner,
+  # arrêté, retiré). Un cache mort coûte des octets, jamais un job (banc 2005 : 26 sources lues en 7 s,
+  # cache mort). Un cache qui répond en ERREUR, ce script ne le voit pas — il n'ouvre qu'une connexion :
+  # la garde du cache (apt-cache-guard.sh) le relance, ou l'arrête et ce script envoie alors en direct
+  # (runner-caches.md). https va toujours en direct : `Acquire::https::Proxy` hérite sinon du proxy http, et
+  # apt-cacher-ng refuse le tunnel — les trois dépôts https de catthehacker/ubuntu:act-latest (PPA git,
+  # git-lfs, Microsoft), l'image du gate de LCARS, tombaient en « Err » (mesuré). `By-Hash "no"` : apt-cacher-ng 3.7.4 (Ubuntu 24.04) laisse
+  # sans réponse l'un de deux clients qui demandent au même instant la même liste de
+  # security.ubuntu.com par empreinte — l'`apt-get update` du second attend sans fin (5 paires sur 6
+  # bloquées, banc 2005) ; par nom, 8 jobs sur 8. Le prix : une liste demandée par son nom, le cache peut
+  # la resservir après que l'amont l'a remplacée — « File has unexpected size » ou « Hash Sum mismatch »
+  # à chaque run, pas seulement pendant une synchro du miroir (nuit du 23 au 24/11, retirée du cache à la
+  # main). La garde du cache le paie : à chaque contrôle elle confronte les listes rangées à l'InRelease
+  # de l'amont et retire celles qu'il n'annonce plus (apt-cache-guard.sh) ; un `update` lancé après sa
+  # borne les reprend à l'amont, par le cache (runner-caches.md). `Retries` rejoue un échec réseau passager.
+  apt-proxy:
+    content: |
+      Acquire::http::Proxy-Auto-Detect "/etc/apt/lcars-proxy-detect";
+      Acquire::https::Proxy "DIRECT";
+      Acquire::By-Hash "no";
+      Acquire::Retries "3";
+  # `$$` : compose interpole ce contenu, le script reçoit `$`
+  apt-proxy-detect:
+    content: |
+      #!/bin/bash
+      # apt demande par où passer pour l'hôte de $$1 : le cache des jobs s'il répond, sinon en direct
+      case "$$1" in https:*) echo DIRECT; exit 0 ;; esac
+      if timeout 2 bash -c 'exec 3<>/dev/tcp/lcars-apt-cache/3142' 2>/dev/null; then
+        echo http://lcars-apt-cache:3142
+      else
+        echo DIRECT
+      fi
 
 volumes:
   data:
+  home:
   dind:

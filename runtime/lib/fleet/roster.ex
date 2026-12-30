@@ -5,38 +5,55 @@ defmodule Fleet.Roster do
     exports: []
 
   @moduledoc """
-  Reads catalogue forge-role names and projects provisioning data without starting a fleet.
-  CapProfile owns metadata.forge_identity (absent defaults true) and forge-login derivation.
-  Derivation avoids hand-maintained role lists drifting, as eng_doc/scribe did with
-  role_token_unavailable, and supports catalogues beyond the bundled one.
+  Reads the forge-role logins a catalogue declares and projects provisioning data without
+  starting a fleet. CapProfile owns metadata.forge_identity (absent defaults true) and
+  forge-login derivation. Derivation avoids hand-maintained role lists drifting, as
+  eng_doc/scribe did with role_token_unavailable, and supports catalogues beyond the bundled one.
 
   The catalogue selects names; the tofu recipe retains account permissions, org/team layout
   and restrictions on hooks/imports. This module emits data, never a recipe granting authority.
+
+  Every reader swaps the global :lcars_fleet/:catalogue_root for its duration and restores it
+  after: global application state, not isolated from concurrent readers/writers.
   """
 
   @doc """
-  Forge-identity role names of the catalogue at `root`, sorted.
+  Forge LOGINS of the catalogue at `root`'s roles (`<catalogue>_<role>`, `system_<role>`), sorted.
 
-  Temporarily changes :lcars_fleet/:catalogue_root and restores it in after.
-  This is global application state, not isolated from concurrent readers/writers.
+  These are the account names a human login must never take: the human converger compares
+  against them, so a bare role name here would let `fleet_engineer` through as a human.
+  A root declaring no catalogue name is an error, never the merged system roles alone.
+  Login projection errors can raise despite the error-return spec; report/1 catches them.
   """
-  @spec list(Path.t()) :: {:ok, [String.t()]} | {:error, term()}
-  def list(root) when is_binary(root) do
-    prev = Application.fetch_env(:lcars_fleet, :catalogue_root)
-    Application.put_env(:lcars_fleet, :catalogue_root, root)
-
-    try do
-      # Require a catalogue name first: merged system roles alone could mask a missing root.
-      with {:ok, _name} <- catalogue_name() do
-        Fleet.CapProfile.forge_identity_roles()
+  @spec logins(Path.t()) :: {:ok, [String.t()]} | {:error, term()}
+  def logins(root) when is_binary(root) do
+    with_root(root, fn ->
+      with {:ok, cat} <- catalogue_name(),
+           {:ok, roles} <- Fleet.CapProfile.forge_identity_roles(),
+           {:ok, login_of} <- login_projection(cat) do
+        {:ok, roles |> Enum.map(login_of) |> Enum.sort()}
       end
-    after
-      restore(prev)
-    end
+    end)
   end
 
   @doc """
-  Forge recipe inputs from root, using the same temporary global-root swap as list/1.
+  What `lcars tool roles` prints for `root`: `{:ok, logins}` (never empty), or `{:error, line}`
+  with the stderr diagnostic. A raised projection is an error too, so the caller never prints
+  half a roster: the human converger reads a missing login as a human it may admit.
+  """
+  @spec report(Path.t()) :: {:ok, [String.t(), ...]} | {:error, String.t()}
+  def report(root) when is_binary(root) do
+    case logins(root) do
+      {:ok, []} -> {:error, "catalogue #{root}: no role login declared"}
+      {:ok, logins} -> {:ok, logins}
+      {:error, reason} -> {:error, "catalogue #{root}: roster unreadable (#{inspect(reason)})"}
+    end
+  rescue
+    e -> {:error, "catalogue #{root}: roster unreadable (#{Exception.message(e)})"}
+  end
+
+  @doc """
+  Forge recipe inputs from root.
 
       %{"roles" => [...], "system_roles" => [...],
         "writers" => [...], "judges" => [...], "externals" => [...],
@@ -48,60 +65,65 @@ defmodule Fleet.Roster do
   Login projection errors can raise despite the error-return spec.
   """
   @spec tfvars(Path.t()) :: {:ok, map()} | {:error, term()}
-  def tfvars(root) when is_binary(root) do
+  def tfvars(root) when is_binary(root), do: with_root(root, &read_tfvars/0)
+
+  defp read_tfvars do
+    with {:ok, roster} <- Fleet.CapProfile.forge_roster(),
+         {:ok, cat} <- catalogue_name(),
+         {:ok, login_of} <- login_projection(cat) do
+      names = Map.new(roster, fn r -> {login_of.(r.name), r.name} end)
+
+      {system_logins, business_logins} =
+        roster
+        |> Enum.map(&login_of.(&1.name))
+        |> Enum.split_with(&String.starts_with?(&1, "system_"))
+
+      {:ok,
+       %{
+         # Instance-wide system accounts must not be recreated for each catalogue enrollment.
+         "roles" => business_logins,
+         "system_roles" => system_logins,
+         "writers" =>
+           roster |> Enum.reject(&(&1.seat? or &1.judge?)) |> Enum.map(&login_of.(&1.name)),
+         "judges" =>
+           roster
+           |> Enum.filter(&(&1.judge? and not &1.seat?))
+           |> Enum.map(&login_of.(&1.name)),
+         "externals" => roster |> Enum.filter(& &1.seat?) |> Enum.map(&login_of.(&1.name)),
+         # Lets DEFAULT_SHOW_FULL_NAME display the role while API/URLs retain the login prefix.
+         "role_names" => names,
+         "org" => cat,
+         # Keep the recipe's owner account aligned with commit identity and default push account.
+         "system_account" => Fleet.Credentials.ForgeIdentity.system_identity().name
+       }}
+    end
+  end
+
+  defp with_root(root, fun) do
     prev = Application.fetch_env(:lcars_fleet, :catalogue_root)
     Application.put_env(:lcars_fleet, :catalogue_root, root)
 
     try do
-      with {:ok, roster} <- Fleet.CapProfile.forge_roster(),
-           {:ok, cat} <- catalogue_name(),
-           {:ok, login_of} <- login_projection() do
-        names = Map.new(roster, fn r -> {login_of.(r.name), r.name} end)
-
-        {system_logins, business_logins} =
-          roster
-          |> Enum.map(&login_of.(&1.name))
-          |> Enum.split_with(&String.starts_with?(&1, "system_"))
-
-        {:ok,
-         %{
-           # Instance-wide system accounts must not be recreated for each catalogue enrollment.
-           "roles" => business_logins,
-           "system_roles" => system_logins,
-           "writers" =>
-             roster |> Enum.reject(&(&1.seat? or &1.judge?)) |> Enum.map(&login_of.(&1.name)),
-           "judges" =>
-             roster
-             |> Enum.filter(&(&1.judge? and not &1.seat?))
-             |> Enum.map(&login_of.(&1.name)),
-           "externals" => roster |> Enum.filter(& &1.seat?) |> Enum.map(&login_of.(&1.name)),
-           # Lets DEFAULT_SHOW_FULL_NAME display the role while API/URLs retain the login prefix.
-           "role_names" => names,
-           "org" => cat,
-           # Keep the recipe's owner account aligned with commit identity and default push account.
-           "system_account" => Fleet.Credentials.ForgeIdentity.system_identity().name
-         }}
-      end
+      fun.()
     after
       restore(prev)
     end
   end
 
-  # Share CapProfile.forge_login with runtime readers: tier prefix survives profile overrides
-  # (architect remains system_architect). That authority checks role syntax and login length.
-  defp login_projection do
-    with {:ok, _} <- catalogue_name() do
-      {:ok,
-       fn role ->
-         case Fleet.CapProfile.forge_login(role) do
-           {:ok, login} ->
-             login
+  # The logins of THIS root's catalogue, installed or not (an enrolment runs before the install):
+  # the tier prefix survives profile overrides (architect remains system_architect), and a role
+  # another catalogue also declares is this one's. CapProfile checks role syntax and login length.
+  defp login_projection(cat) do
+    {:ok,
+     fn role ->
+       case Fleet.CapProfile.forge_login_in(cat, role) do
+         {:ok, login} ->
+           login
 
-           {:error, reason} ->
-             raise "Fleet.Roster: no forge login for #{role}: #{inspect(reason)}"
-         end
-       end}
-    end
+         {:error, reason} ->
+           raise "Fleet.Roster: no forge login for #{role}: #{inspect(reason)}"
+       end
+     end}
   end
 
   defp catalogue_name do
@@ -142,31 +164,24 @@ defmodule Fleet.Roster do
   end
 
   @doc """
-  Prints one role per line and halts 0; returned errors or an empty roster halt 1 on stderr.
+  Prints report/1: one role LOGIN per line and halt 0, or its diagnostic on stderr and halt 1.
 
       bin/lcars_fleet eval 'Fleet.Roster.eval_main("/cat")'
 
-  Stdout is captured as role names by shell provisioning; diagnostics there could become accounts.
+  Stdout is read by the human converger as the reserved logins: diagnostics there would become
+  reserved names, and names missing from it would be admitted as humans.
   """
   @spec eval_main(Path.t()) :: no_return()
   def eval_main(root) when is_binary(root) do
     Fleet.ReleaseDoor.claim_stdout!()
 
-    case list(root) do
-      {:ok, []} ->
-        IO.puts(
-          :stderr,
-          "catalogue #{root}: no role declares a forge identity — nothing to enroll"
-        )
-
-        System.halt(1)
-
-      {:ok, roles} ->
-        for role <- roles, do: IO.puts(role)
+    case report(root) do
+      {:ok, logins} ->
+        for login <- logins, do: IO.puts(login)
         System.halt(0)
 
-      {:error, reason} ->
-        IO.puts(:stderr, "catalogue #{root}: roster unreadable (#{inspect(reason)})")
+      {:error, line} ->
+        IO.puts(:stderr, line)
         System.halt(1)
     end
   end

@@ -15,6 +15,8 @@ defmodule Fleet.API do
       Fleet.Spawner,
       Fleet.Admiral,
       Fleet.Credentials,
+      # The human's control socket lists the probes and deposits their orders (`lcars probe`).
+      Fleet.Probe,
       Plug,
       Plug.Builder,
       Plug.Conn,

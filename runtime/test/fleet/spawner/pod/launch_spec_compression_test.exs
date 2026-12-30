@@ -1,7 +1,9 @@
 defmodule Fleet.Spawner.Pod.LaunchSpecCompressionTest do
   @moduledoc """
   Verify the compression verdict’s AND policy: either profile or fleet may disable it.
-  This is a policy-function test; production launch does not currently consume the verdict.
+  This is a policy-function test: what the card and the fleet ALLOW. Whether a pod is compressed
+  also needs the engineer role and the administrator's activation of its project
+  (`Fleet.Spawner.Pod.OutputCompressionTest`).
   """
   # Serial: these tests change node-global application settings.
   use ExUnit.Case, async: false

@@ -101,12 +101,25 @@ events:
 
   # --- GitHub/GitLab publish (async, source :mcp) ---
   # The `project_publish` MCP tool starts an OFF-turn Task (Task.Supervisor) that runs the host-side
-  # publish rail; these are the lossy observability signals of that Task (emitted via safe_emit, so a
+  # publication (`lcars publish run`); these are the lossy observability signals of that Task (emitted via safe_emit, so a
   # missing subscriber never crashes the producer). UNROUTED (`[]`): outcomes, not routing inputs.
   # `Spawner.PublishConsumer` reads `done`/`failed` for the requesting pod.
   project_publish.started: []
   project_publish.done: []
   project_publish.failed: []
+
+  # --- Upstream contribution (async, source :mcp) ---
+  # The `project_contribute` MCP tool starts the same kind of OFF-turn Task, running the host-side
+  # `lcars contribute run`. UNROUTED (`[]`): outcomes, not routing inputs. `Spawner.PublishConsumer`
+  # reads all of them for the requesting pod; `essai` is a dry run, nothing pushed nor created.
+  # `sas` is the gesture's own end: the commit waits in a sas on our forge, nothing has left. The
+  # send follows the captain's yes (`MCP.SasWarden`): `done` (sent, the external url), `failed`
+  # (the send failed, the sas is kept and the send retried), `refused` (the sas was closed).
+  project_contribute.sas: []
+  project_contribute.done: []
+  project_contribute.essai: []
+  project_contribute.failed: []
+  project_contribute.refused: []
 
   # --- Boot lifecycle (source :admiral, `BootOrchestrator`) ---
   fleet.boot_complete: []
@@ -154,6 +167,23 @@ events:
   # where THIS event itself is lost.
   deliverable.publish_lost: []
 
+  # --- Workshop (source :project — `Project.WorktreeSync` merging the forge's head into a face) ---
+  # workshop.deposited: emitted by `Project.WorkshopDeposits` for each deposit commit the merge
+  # brings (`Deposit-Via:` trailer, a file under `ready-room/`) — the human's through the deck and
+  # another project's through `ready_room_send` alike. Consumed by `Pilot.ArchFeed`: a line of the
+  # architect's journal and an `info` wake. Payload: repo, path, via, by, commit.
+  workshop.deposited: []
+
+  # --- Code face (source :project — `Project.WorktreeSync` aligning `/home/projects/<name>`) ---
+  # code_face.frozen / code_face.thawed: emitted by `Project.WorktreeSync` on ENTERING and LEAVING
+  # the « face figée » state (the code face's alignment refused: dirty, or status unreadable) —
+  # never at the ticks in between, which retry silently. Consumed by `Pilot.ArchFeed`: a line of
+  # the project architect's journal; the entry also wakes it (`info`). Payload: repo, face; frozen
+  # adds cause ("dirty" | "status_unreadable"), dirty (porcelain entries, at most 10),
+  # dirty_count, behind (commits the face lacks, nil when unknown).
+  code_face.frozen: []
+  code_face.thawed: []
+
   # --- TaskQueue lifecycle (source :task_queue, `TaskQueue.Server`) ---
   # `work_item.completed` is the LOAD-BEARING one (`Broadcast.required/3`): the broker does not
   # commit an item whose completion did not broadcast. The others are lossy observability.
@@ -169,3 +199,8 @@ events:
   # --- Pilot step transitions (source :pilot) — every lock release is a step crossed,
   # emitted at the unlock gesture (StepRunCompleter.unlock), consumed by the arch feed ---
   step.unlocked: []
+  # pr.reassigned: emitted by `Pilot.Poller.ReviewVisibility` when a ticket in review has its fleet
+  # PR outside the human-scoped listing, WITHOUT assignee, and the poller assigns it to its human.
+  # Consumed by `Pilot.ArchFeed`: a line of the architect's journal, no wake. Payload: repo,
+  # number (the ticket), pr, human.
+  pr.reassigned: []

@@ -240,4 +240,112 @@ defmodule Fleet.Project.Onboard.CloseOpenTest do
     refute_received {:issue_closed, _, _}
     assert_received {:arch_ensured, "fleet/pong"}
   end
+
+  # ⚖ capitaine, 2026-10-04 : un architecte laissé par un redémarrage de la fleet reprend sa
+  # conversation (même session, `--resume`) ; `fresh` lui en donne un neuf dans tous les cas —
+  # l'ancienne passe à l'archive des transcripts, copiée AVANT que rien ne soit retiré du pod.
+  describe "open with fresh: a NEW architect, the old conversation archived" do
+    defmodule FreshSpawner do
+      def kill_pod(pod_id) do
+        step({:killed, pod_id})
+        Process.get(:kill_result, :ok)
+      end
+
+      def archive_sessions(pod_id, opts) do
+        result = Fleet.Spawner.archive_sessions(pod_id, opts)
+        step({:archived, pod_id})
+        result
+      end
+
+      def step(event), do: Process.put(:steps, Process.get(:steps, []) ++ [event])
+    end
+
+    defmodule Tmux do
+      def alive?(_pod_id), do: Process.get(:tmux_alive, false)
+    end
+
+    defp transcript(tmp) do
+      pod_id = Fleet.Project.Architect.pod_id_for("fleet/pong")
+      path = Path.join([tmp, "pods", "pod_#{pod_id}", ".claude", "projects", "-home-pong"])
+      File.mkdir_p!(path)
+      file = Path.join(path, "1badcafe-1001-4dad-babe-0006dec0de0d.jsonl")
+      File.write!(file, ~s({"type":"user"}\n))
+      {pod_id, file}
+    end
+
+    defp fresh_opts(o, tmp, archive_root \\ nil) do
+      Keyword.merge(o,
+        fresh: true,
+        spawner: FreshSpawner,
+        pod_tmux: Tmux,
+        pod_dir_root: Path.join(tmp, "pods"),
+        transcript_archive_root: archive_root || Path.join(tmp, "transcripts"),
+        ensure_architect: fn repo, _o ->
+          FreshSpawner.step(:ensured)
+          send(self(), {:arch_ensured, repo})
+          {:ok, "arch-stub"}
+        end
+      )
+    end
+
+    test "stopped, THEN archived (copied, then removed from the pod), THEN a new one ensured",
+         %{o: o, tmp_dir: tmp} do
+      {pod_id, file} = transcript(tmp)
+
+      assert {:ok, %{fresh: %{archived_in: dest}}} =
+               ProjectOnboard.open("fleet/pong", fresh_opts(o, tmp))
+
+      assert Process.get(:steps) == [{:killed, pod_id}, {:archived, pod_id}, :ensured]
+      refute File.exists?(file)
+      assert dest =~ Path.join(tmp, "transcripts/pod_#{pod_id}-")
+      assert File.read!(Path.join(dest, Path.basename(file))) == ~s({"type":"user"}\n)
+    end
+
+    test "an architect that would not stop: refused, transcript untouched, nobody ensured",
+         %{o: o, tmp_dir: tmp} do
+      {_pod_id, file} = transcript(tmp)
+      Process.put(:kill_result, {:error, :busy})
+
+      assert {:error, {:fresh_architect, :architect_not_stopped}} =
+               ProjectOnboard.open("fleet/pong", fresh_opts(o, tmp))
+
+      assert File.exists?(file)
+      refute_received {:arch_ensured, _}
+    end
+
+    test "a tmux session that outlived the kill (an orphan): refused, nothing touched",
+         %{o: o, tmp_dir: tmp} do
+      {pod_id, file} = transcript(tmp)
+      Process.put(:tmux_alive, true)
+
+      assert {:error, {:fresh_architect, {:pod_still_running, ^pod_id}}} =
+               ProjectOnboard.open("fleet/pong", fresh_opts(o, tmp))
+
+      assert File.exists?(file)
+      refute_received {:arch_ensured, _}
+    end
+
+    test "an archive that cannot be written: refused, the live transcript is NOT removed",
+         %{o: o, tmp_dir: tmp} do
+      {_pod_id, file} = transcript(tmp)
+      blocker = Path.join(tmp, "not-a-dir")
+      File.write!(blocker, "")
+
+      assert {:error, {:fresh_architect, _}} =
+               ProjectOnboard.open("fleet/pong", fresh_opts(o, tmp, blocker))
+
+      assert File.exists?(file)
+      refute_received {:arch_ensured, _}
+    end
+
+    test "without fresh: nothing is stopped nor archived", %{o: o, tmp_dir: tmp} do
+      {_pod_id, file} = transcript(tmp)
+      o = o |> fresh_opts(tmp) |> Keyword.delete(:fresh)
+
+      assert {:ok, result} = ProjectOnboard.open("fleet/pong", o)
+      refute Map.has_key?(result, :fresh)
+      assert File.exists?(file)
+      assert Process.get(:steps) == [:ensured]
+    end
+  end
 end

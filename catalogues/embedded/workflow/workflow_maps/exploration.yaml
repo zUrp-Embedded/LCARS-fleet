@@ -1,0 +1,69 @@
+# La carte EXPLORATION : essayer une idée — un PoC de l'engineer, sans juge — sans que rien n'en
+# atteigne `main`.
+#
+# RIEN N'ATTEINT `main`, PAR CONSTRUCTION : `delivery: branch`. Le commit de l'engineer est publié
+# sur la branche de livraison du ticket, partie de `main`, et AUCUNE PR n'est ouverte : il n'y a ni
+# merge à refuser, ni protection de la forge à franchir. Une PR ouverte « jamais fusionnée » a été
+# refusée (capitaine, 14/11) : elle laisserait un chemin de merge.
+#
+# LE PLANCHER EST LE MÊME QUE POUR TOUTE CARTE : la publication passe par la porte de livraison
+# habituelle (identité, secrets, quarantaine, consignes du harnais, `.lcars.json`). Un essai ne
+# salit pas le dépôt. `.gitea/workflows/` reste permis : un PoC peut y publier son artefact.
+#
+# CHOISIE AU TICKET, JAMAIS PAR UN PROJET : `choice_only: true` (`scope: ticket` en dérive). Un
+# architecte la nomme à `issue_create` (`card: exploration`, destination code).
+#
+# SANS SCOPER, SANS JURY, SANS CI EXIGÉE : le lecteur d'une exploration est l'architecte, qui en
+# tire — ou non — un ticket `code` ordinaire, et c'est CE ticket qui passe le rail complet. L'engineer
+# prouve son PoC par `ci_trial` ; sur cette carte, les artefacts du CI complet de la branche restent
+# sur la page du run (rétention de la forge), pour qu'un binaire construit puisse être pris.
+#
+# LA SEULE PORTE est mécanique : la note de résultat déclarée en `outputs` doit exister et ne pas
+# être vide dans le commit livré (`Fleet.Workflow.StepOutputs`). ⚠ La porte voit le TRAVAIL LIVRÉ,
+# pas ce que la livraison a ajouté (« Files can predate this step ») : la note se nomme d'après son
+# ticket, et `main` n'en porte aucune — une exploration n'y est jamais fusionnée.
+#
+# LA CLÔTURE est une exploration aboutie, ni un merge ni un abandon : le ticket se ferme sous
+# `stage/explored`, `issue_status` le lit `explored` et donne la branche, qui survit à la clôture
+# (seul le retrait d'un ticket supprime ses branches de livraison).
+
+kind: WorkflowMap
+metadata:
+  name: exploration
+  description: "Exploration : un PoC de l'engineer, sans juge, livré sur la branche du ticket (partie de `main`), conservée, SANS PR — rien n'atteint `main`. La porte du système exige une note de résultat non vide (`explorations/issue-<n>.md`) dans le commit livré ; le ticket se ferme en exploration aboutie (`issue_status` : `explored`, avec la branche). Choisie au ticket par l'architecte (`card: exploration`, destination code), jamais déclarée par un projet."
+  presentation: "EXPLORATION : essayer une idée sans rien changer à `main`. L'engineer travaille sur le dépôt entier, prouve son PoC par `ci_trial`, et le système publie son commit sur la branche du ticket (`lcars/issue-<n>-engineer`, partie de `main`) par la même porte de livraison que toute carte — identité, secrets, consignes du harnais, `.lcars.json` refusés ; `.gitea/workflows/` permis, pour qu'un PoC publie son artefact. AUCUNE PR, AUCUN MERGE : `main` reste intact par construction. PAS DE SCOPER, PAS DE JURY, PAS DE CI EXIGÉE : le lecteur, c'est toi. LA NOTE DE RÉSULTAT est exigée : ton brief demande à l'engineer de livrer `explorations/issue-<n>.md` (<n> = le numéro du ticket) — ce qui a été essayé, ce qui marche, ce qui ne marche pas, et où est l'artefact ; absente ou vide, l'engineer reprend, deux fois au plus, puis le ticket te revient. Les artefacts du CI complet de la branche restent sur la page du run (7 jours, rétention de la forge) : un binaire construit pour être flashé n'est pas perdu. LA CLÔTURE : `issue_status` rend `explored` et la branche, qui est conservée. Ce n'est PAS une livraison : ne chaîne pas un ticket `code` dessus comme sur un `merged`. L'idée qui en sort part dans le pipe normal, par un ticket `code`. Se choisit au ticket (`card: exploration` avec une destination code), jamais par un projet."
+  # Atteinte seulement par le choix d'un architecte : `scope: ticket` en dérive, et la publication
+  # refuse `delivery: branch` sur une carte qui ne l'est pas.
+  choice_only: true
+
+spec:
+  # Pas de PR : la livraison s'arrête sur la branche du ticket (`Fleet.Workflow.Loader`,
+  # `branch_delivery?/1`), et la clôture la conserve.
+  delivery: branch
+  # Jury VIDE délibéré : il n'y a pas de PR à juger. Le plancher mécanique de la livraison tient
+  # seul, plus la porte `outputs` de l'étape.
+  jury: []
+  # Aucune CI exigée : aucune PR n'attend un statut. L'engineer joue la CI par `ci_trial`.
+  ci: ignore
+  # Budget anti-emballement : une note absente ou vide relance l'engineer, deux fois au plus, puis
+  # l'architecte.
+  max_rework_rounds: 2
+  steps:
+
+    # --- Étape unique (racine ET terminale) : le PoC, sur la face code ---
+    build:
+      role: engineer
+      needs: []
+      inputs:
+        - ticket.body               # le brief de l'architecte : l'idée, ce qu'il faut prouver
+      outputs:
+        # LE CONTRAT de la note, lu par la porte du moteur et par l'architecte. `{n}` est résolu
+        # en GLOB (`*`) : le moteur ne lie pas le numéro, le brief le nomme.
+        - explorations/issue-{n}.md
+      gate:
+        # Une règle `terminal` en échec rend un REWORK borné (`Fleet.Workflow.Gates`), jamais une
+        # escalade gatekeeper. Les deux clés sont des FAITS SYSTÈME (`Fleet.Workflow.StepOutputs`) :
+        # ce que l'engineer déclarerait sous le même nom dans son résultat est ignoré.
+        type: terminal
+        rules:
+          - "outputs_exist AND outputs_non_empty"

@@ -3,31 +3,67 @@
 // courante), bascule de theme, et pied de provenance. Aucune page ne redefinit tout ca :
 // c'est la difference entre un site et cinq fichiers qui se ressemblent.
 import { u, base } from '../lib/href.js';
-const { title, pages, current, sections = [] } = Astro.props;
+const { title, current, sections = [] } = Astro.props;
+
+// ─── LE RAIL, DANS LES DEUX LANGUES ──────────────────────────────────────────────────────────────
+//
+// Le site est bilingue : les pages de PRESENTATION existent en francais et en anglais, les pages de
+// REFERENCE en francais seul (generees depuis des sources francaises, trop de volume pour leur
+// usage). Le rail tient donc des CHEMINS DU SITE, pas des liens : `fr` et `en` sont la meme page
+// dans les deux langues, et c'est cette paire qui fait le lien de bascule. Une entree de PAGES sans
+// sa jumelle anglaise, ou de MANUAL avec une, casse le build (garde plus bas).
+//
 // Deux groupes, et la separation encode ce qu'elle separe : au-dessus on presente, en dessous
 // on reference. Une page de manuel n'a pas le meme lecteur qu'une page de presentation — celui-ci
 // arrive avec une question precise, il ne se laisse pas derouler.
+//
+// Les URL francaises sont publiees et le deck les sert sous `/doc/` : elles ne bougent pas. Les
+// anglaises vivent sous `/en/`, avec des noms anglais.
 const PAGES = [
-  { href: u('/'),                 label: 'Ce que c’est' },
-  { href: u('/mecaniques/'),      label: 'Comment ça marche' },
-  { href: u('/equipage/'),        label: 'L’équipage' },
-  { href: u('/travailler-avec/'), label: 'Travailler avec' },
-  { href: u('/mettre-en-route/'), label: 'Mettre en route' }
+  { fr: '/',                 en: '/en/',                 label: { fr: 'Ce que c’est',      en: 'What it is' } },
+  { fr: '/mecaniques/',      en: '/en/how-it-works/',    label: { fr: 'Comment ça marche', en: 'How it works' } },
+  { fr: '/equipage/',        en: '/en/crew/',            label: { fr: 'L’équipage',        en: 'The crew' } },
+  { fr: '/travailler-avec/', en: '/en/working-with/',    label: { fr: 'Travailler avec',   en: 'Working with it' } },
+  { fr: '/mettre-en-route/', en: '/en/getting-started/', label: { fr: 'Mettre en route',   en: 'Getting started' } }
 ];
+// En francais seul : depuis une page anglaise, le LIBELLE le dit, avant le clic.
 const MANUAL = [
-  { href: u('/manuel/'),     label: 'La console' },
-  { href: u('/outils/'),     label: 'Les outils' },
-  { href: u('/catalogues/'), label: 'Les catalogues' }
+  { fr: '/manuel/',     label: { fr: 'La console',     en: 'The console (in French)' } },
+  { fr: '/outils/',     label: { fr: 'Les outils',     en: 'The tools (in French)' } },
+  { fr: '/catalogues/', label: { fr: 'Les catalogues', en: 'The catalogues (in French)' } }
 ];
-const nav = pages ?? PAGES;
 
-// LA GARDE, et elle vaut mieux qu'une consigne : elle refuse le build. Un `href="/quelque-chose"`
-// ecrit en dur est juste a la racine et faux sous une base, en SILENCE — la page s'affiche et ses
-// liens partent ailleurs. Les composer par `u()` est la seule forme qui tienne pour les deux
-// sorties, donc on verifie que c'est bien ce qui est arrive.
-for (const p of [...nav, ...MANUAL]) {
-  if (!p.href.startsWith(base)) {
-    throw new Error(`Site.astro: lien interne hors base (${p.href}) — passer par u() de lib/href.js`);
+// Les libelles du gabarit lui-meme, par langue.
+const T = {
+  fr: { home: '/', site: 'Le site', manual: 'Manuel', here: 'Cette page', theme: 'thème',
+        themeAria: 'Basculer le thème', other: 'English', otherAria: 'Read this page in English',
+        footRead: 'cartes, sièges et verdicts', footFrom: 'lus dans le catalogue de ce commit' },
+  en: { home: '/en/', site: 'The site', manual: 'Manual', here: 'This page', theme: 'theme',
+        themeAria: 'Toggle the theme', other: 'Français', otherAria: 'Lire cette page en français',
+        footRead: 'cards, seats and verdicts', footFrom: 'read from this commit’s catalogue' }
+};
+
+// LA FORME DU RAIL, verifiee : une page de presentation a ses deux langues, une page de reference
+// n'en a qu'une, et chaque chemin est dans l'espace de sa langue. Un chemin anglais hors de `/en/`
+// ou un francais dedans ferait deriver la langue d'une page de son URL.
+for (const p of PAGES) {
+  if (typeof p.fr !== 'string' || typeof p.en !== 'string') {
+    throw new Error(`Site.astro: page de presentation sans ses deux langues (${p.fr ?? p.en}) — PAGES porte fr ET en`);
+  }
+}
+for (const p of MANUAL) {
+  if (p.en !== undefined) throw new Error(`Site.astro: page de reference avec une version anglaise (${p.fr}) — la ranger dans PAGES`);
+}
+for (const p of [...PAGES, ...MANUAL]) {
+  for (const [lang, path] of [['fr', p.fr], ['en', p.en]]) {
+    if (path === undefined) continue;
+    if (!path.startsWith('/') || !path.endsWith('/')) {
+      throw new Error(`Site.astro: chemin de rail mal forme (${path}) — un chemin du site, de la forme /machin/`);
+    }
+    if ((lang === 'en') !== path.startsWith('/en/')) {
+      throw new Error(`Site.astro: chemin ${lang} hors de l'espace de sa langue (${path})`);
+    }
+    if (!p.label?.[lang]) throw new Error(`Site.astro: entree de rail sans libelle ${lang} (${path})`);
   }
 }
 
@@ -45,16 +81,20 @@ for (const p of [...nav, ...MANUAL]) {
 // l'a pas vu. Il aurait donc laisse passer exactement ce qu'il existe pour empecher : une page
 // publiee et absente de toute navigation. Un garde partiel est pire qu'un garde absent, parce qu'on
 // s'y fie. (Un nom prefixe `_` n'est PAS route : c'est ainsi que le README de ce dossier y vit.)
-const ROUTES = Object.keys(import.meta.glob('../pages/*.{astro,md,mdx,html}'))
-  .map((f) => f.split('/').pop().replace(/\.(astro|md|mdx|html)$/, ''))
-  // Le `_` est la regle d'ASTRO, pas la notre : un nom prefixe n'est pas route. Ce garde doit la
-  // refleter exactement, sinon il reclame une entree de rail pour un fichier qui ne sera jamais
-  // servi — c'est ce qui est arrive au `_README.md` de `src/pages/`, une minute apres l'avoir ecrit.
-  .filter((n) => !n.startsWith('_'))
-  .map((n) => (n === 'index' ? u('/') : u(`/${n}/`)));
-const DECLARED = new Set([...PAGES, ...MANUAL].map((p) => p.href));
-const orphan = ROUTES.filter((r) => !DECLARED.has(r));
-const ghost = [...DECLARED].filter((d) => !ROUTES.includes(d));
+// ⚠ ET TOUS LES DOSSIERS : `**`, pas `*`. Les pages anglaises vivent sous `pages/en/` ; un glob qui
+// ne descend pas les laisserait toutes hors garde, sans un mot.
+const ROUTES = Object.keys(import.meta.glob('../pages/**/*.{astro,md,mdx,html}'))
+  .map((f) => f.replace(/^\.\.\/pages\//, '').replace(/\.(astro|md|mdx|html)$/, '').split('/'))
+  // Le `_` est la regle d'ASTRO, pas la notre : un fichier OU UN DOSSIER prefixe n'est pas route. Ce
+  // garde doit la refleter exactement, sinon il reclame une entree de rail pour un fichier qui ne
+  // sera jamais servi — c'est ce qui est arrive au `_README.md` de `src/pages/`, une minute apres
+  // l'avoir ecrit.
+  .filter((segs) => !segs.some((s) => s.startsWith('_')))
+  .map((segs) => (segs[segs.length - 1] === 'index' ? segs.slice(0, -1) : segs))
+  .map((segs) => (segs.length ? `/${segs.join('/')}/` : '/'));
+const DECLARED = [...PAGES, ...MANUAL].flatMap((p) => [p.fr, p.en]).filter((x) => x !== undefined);
+const orphan = ROUTES.filter((r) => !DECLARED.includes(r));
+const ghost = DECLARED.filter((d) => !ROUTES.includes(d));
 if (orphan.length || ghost.length) {
   throw new Error(
     'Site.astro: le rail et les pages ont diverge — ' +
@@ -62,13 +102,44 @@ if (orphan.length || ghost.length) {
     (ghost.length ? `entree(s) de rail sans page : ${ghost.join(', ')}.` : '')
   );
 }
+
+// ─── LA PAGE COURANTE, SA LANGUE, SA JUMELLE ─────────────────────────────────────────────────────
+//
+// Lues dans l'URL que le build sert, jamais declarees par la page : une page anglaise qui
+// recopierait le `current` d'une autre ferait basculer le lecteur vers la mauvaise page, en silence.
+// Le `current` qu'une page passe reste verifie contre cette URL.
+const routeOf = (pathname) => {
+  let p = pathname.replace(/index\.html$/, '').replace(/\.html$/, '/');
+  if (!p.endsWith('/')) p += '/';
+  return p.startsWith(base) ? '/' + p.slice(base.length) : p;
+};
+const route = routeOf(Astro.url.pathname);
+if (current !== undefined && current !== route) {
+  throw new Error(`Site.astro: la page servie a ${route} se declare ${current} — corriger son \`current\``);
+}
+const entry = [...PAGES, ...MANUAL].find((p) => p.fr === route || p.en === route);
+if (!entry) throw new Error(`Site.astro: page servie hors rail (${route})`);
+const lang = entry.en === route ? 'en' : 'fr';
+const twin = lang === 'en' ? entry.fr : entry.en;
+const otherLang = lang === 'en' ? 'fr' : 'en';
+const t = T[lang];
+
+// Le rail tel qu'il s'affiche : des liens COMPOSES par `u()`, ici et nulle part ailleurs. Un
+// `href="/quelque-chose"` ecrit en dur est juste a la racine et faux sous une base, en SILENCE — la
+// page s'affiche et ses liens partent ailleurs. Une page de presentation pointe vers sa langue ; une
+// page de reference n'existe qu'en francais, donc elle est la meme cible depuis les deux langues.
+const link = (p, path) => ({ path, href: u(path), label: p.label[lang] });
+const nav = PAGES.map((p) => link(p, p[lang]));
+const manual = MANUAL.map((p) => link(p, p.fr));
 ---
 <!doctype html>
-<html lang="fr">
+<html lang={lang}>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>{title}</title>
+  {twin && <link rel="alternate" hreflang={lang} href={u(route)} />}
+  {twin && <link rel="alternate" hreflang={otherLang} href={u(twin)} />}
   <link rel="icon" href={u('/favicon/favicon.svg')} type="image/svg+xml" />
   <link rel="stylesheet" href={u('/styles/lcars.css')} />
   <script is:inline>
@@ -80,20 +151,23 @@ if (orphan.length || ghost.length) {
 <body>
   <div class="shell">
     <nav class="rail" aria-label="Navigation">
-      <a class="brand" href={u('/')}>LCARS</a>
-      <p class="grp">Le site</p>
+      <a class="brand" href={u(t.home)}>LCARS</a>
+      {twin && (
+        <a class="lang" href={u(twin)} hreflang={otherLang} lang={otherLang} aria-label={t.otherAria}>{t.other}</a>
+      )}
+      <p class="grp">{t.site}</p>
       {nav.map((p) => (
-        <a href={p.href} aria-current={p.href === current ? 'page' : undefined}>{p.label}</a>
+        <a href={p.href} aria-current={p.path === route ? 'page' : undefined}>{p.label}</a>
       ))}
-      <p class="grp">Manuel</p>
-      {MANUAL.map((p) => (
-        <a href={p.href} aria-current={p.href === current ? 'page' : undefined}>{p.label}</a>
+      <p class="grp">{t.manual}</p>
+      {manual.map((p) => (
+        <a href={p.href} hreflang={lang === 'fr' ? undefined : 'fr'} aria-current={p.path === route ? 'page' : undefined}>{p.label}</a>
       ))}
-      {sections.length > 0 && <p class="grp">Cette page</p>}
+      {sections.length > 0 && <p class="grp">{t.here}</p>}
       {sections.map((s, i) => (
         <a href={`#${s.id}`}><span class="n">{String(i + 1).padStart(2, '0')}</span>{s.label}</a>
       ))}
-      <button class="themer" type="button" id="themer" aria-label="Basculer le thème">thème</button>
+      <button class="themer" type="button" id="themer" aria-label={t.themeAria}>{t.theme}</button>
     </nav>
 
     <main><slot /></main>
@@ -102,7 +176,7 @@ if (orphan.length || ghost.length) {
       <span>LCARS &mdash; <b>Lightweight Contained Agent Resilient System</b></span>
       <span>build <b>{__COMMIT__}</b></span>
       <span><b>{__BUILT__}</b></span>
-      <span>cartes, sièges et verdicts <b>lus dans le catalogue de ce commit</b></span>
+      <span>{t.footRead} <b>{t.footFrom}</b></span>
     </footer>
   </div>
   <script is:inline>

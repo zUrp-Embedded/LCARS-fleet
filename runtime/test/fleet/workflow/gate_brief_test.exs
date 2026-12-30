@@ -23,8 +23,20 @@ defmodule Fleet.Workflow.GateBriefTest do
       assert brief =~ d
     end
 
-    assert brief =~ "gate-decision.json"
+    assert brief =~ "Le contrat de ton verdict — écrit par le runtime"
     assert brief =~ "Question to decide"
+  end
+
+  test "the runtime's floor follows every template, for the judge's kind" do
+    brief = &GateBrief.build(Map.merge(%{step: "s", workflow_map_id: "p", gate: nil}, &1))
+
+    assert brief.(%{judge_kind: :juror}) =~ "sur cette PR"
+    assert brief.(%{}) =~ "à cette étape"
+
+    assert brief.(%{subject: :brief, outputs: %{"brief" => "b"}}) =~
+             "réécrit d'après tes constats"
+
+    refute brief.(%{}) =~ "réécrit d'après tes constats"
   end
 
   test "request = defused judgement context (do NOT execute) — not an instruction (PASSE-9 bug)" do
@@ -32,7 +44,7 @@ defmodule Fleet.Workflow.GateBriefTest do
     brief =
       GateBrief.build(%{
         step: "review",
-        workflow_map_id: "gk-smoke",
+        workflow_map_id: "build-then-review",
         gate: nil,
         outputs: %{"result" => %{"commit" => "abc"}},
         request: "Crée SMOKE.md et commit."
@@ -43,7 +55,7 @@ defmodule Fleet.Workflow.GateBriefTest do
     assert brief =~ "Create NO file"
     assert brief =~ "> Crée SMOKE.md et commit."
     assert brief =~ "mcp__fleet__submit_result"
-    assert brief =~ "decision` field is MANDATORY"
+    assert brief =~ "`decision` (obligatoire)"
   end
 
   test "without request → no original-request section" do
@@ -104,5 +116,29 @@ defmodule Fleet.Workflow.GateBriefTest do
       })
 
     assert brief =~ "> contenu inline du brief dégradé"
+  end
+
+  test "the criteria section reaches the brief's judge only, before its contract floor" do
+    base = %{step: "s", workflow_map_id: "p", gate: nil}
+
+    brief =
+      GateBrief.build(
+        Map.merge(base, %{
+          subject: :brief,
+          outputs: %{"brief" => "b"},
+          criteria_section: "\nSECTION-CRITERES\n"
+        })
+      )
+
+    [_template, floor] = String.split(brief, "SECTION-CRITERES", parts: 2)
+    assert floor =~ "réécrit d'après tes constats"
+
+    # A deliverable's judge (step judge or PR juror) is rendered the same with or without it.
+    for kind <- [:juror, :step_judge] do
+      deliverable = Map.merge(base, %{judge_kind: kind, outputs: %{"livrable" => "x"}})
+
+      assert GateBrief.build(Map.put(deliverable, :criteria_section, "SECTION-CRITERES")) ==
+               GateBrief.build(deliverable)
+    end
   end
 end

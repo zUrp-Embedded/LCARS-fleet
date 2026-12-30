@@ -835,6 +835,74 @@ defmodule Fleet.CapProfileTest do
     end
   end
 
+  # ⚖ capitaine, 2026-10-23 : l'arch du projet LCARS est le siege de la fleet — sur l'hote, toujours
+  # la, et en classe de kill 0 comme starfleet, sans prendre son emplacement de role.
+  describe "as_system_seat/1 — le siege de la fleet, derive au lancement" do
+    test "host, host_native, classe de kill 0 ; le role, son emplacement et sa capacite restent" do
+      arch = kc_prof(13, "forever", "project")
+      arch = %{arch | metadata: Map.put(arch.metadata, "containment", "bwrap")}
+      seat = Fleet.CapProfile.as_system_seat(arch)
+
+      assert Fleet.CapProfile.containment(seat) == "none"
+      refute Fleet.CapProfile.bwrap?(seat)
+      assert get_in(seat.spec, ["invocation", "host_native"]) == true
+      assert Fleet.CapProfile.system_seat?(seat)
+      assert Fleet.CapProfile.kill_class(seat) == 0
+      assert Fleet.CapProfile.kill_class(arch) == 1
+      assert Fleet.CapProfile.role_index(seat) == 13
+      assert Fleet.CapProfile.name(seat) == Fleet.CapProfile.name(arch)
+      refute Fleet.CapProfile.system_seat?(arch)
+    end
+
+    # ⚖ capitaine, 2026-10-24 : un siege derriere un mur ne sert a rien — il a la main (sudo, jetons
+    # de l'autorite), l'interdit `push` de l'architecte tombe pour lui seul ; la base reste.
+    test "le siege peut pousser ; force-push et reset --hard restent refuses ; l'architecte reste sans push" do
+      arch = kc_prof(13, "forever", "project")
+      arch = put_in(arch.spec["scope"], %{"git_ops_denied" => ["push", "tag -d"]})
+      seat = Fleet.CapProfile.as_system_seat(arch)
+
+      assert get_in(seat.spec, ["scope", "git_ops_denied"]) == ["tag -d"]
+      assert get_in(arch.spec, ["scope", "git_ops_denied"]) == ["push", "tag -d"]
+
+      denied =
+        get_in(Fleet.CapProfile.with_resolved_disallowed_tools(seat).spec, [
+          "scope",
+          "disallowedTools"
+        ])
+
+      refute "Bash(git push:*)" in denied
+      assert "Bash(git push --force:*)" in denied
+      assert "Bash(git reset --hard:*)" in denied
+
+      arch_denied =
+        get_in(Fleet.CapProfile.with_resolved_disallowed_tools(arch).spec, [
+          "scope",
+          "disallowedTools"
+        ])
+
+      assert "Bash(git push:*)" in arch_denied
+    end
+
+    test "le siege tourne en bypassPermissions ; l'architecte garde le mode de son profil" do
+      arch = kc_prof(13, "forever", "project")
+      seat = Fleet.CapProfile.as_system_seat(arch)
+
+      assert get_in(seat.spec, ["invocation", "permission_mode"]) == "bypassPermissions"
+      refute get_in(arch.spec, ["invocation", "permission_mode"]) == "bypassPermissions"
+      assert get_in(seat.spec, ["invocation", "lifetime_scope"]) == "forever"
+    end
+
+    test "un profil sans scope reste sans scope" do
+      seat = Fleet.CapProfile.as_system_seat(kc_prof(13, "forever", "project"))
+      assert get_in(seat.spec, ["scope", "git_ops_denied"]) in [nil, []]
+    end
+
+    test "le siege tient les invariants du profil (G24-12 : host_native ⇒ containment none)" do
+      seat = Fleet.CapProfile.as_system_seat(kc_prof(13, "forever", "project"))
+      refute :g24_12 in Fleet.CapProfile.Invariants.violations(seat)
+    end
+  end
+
   describe "kill_class/1 — le <X> du nibble : LA MISSION, plus le cycle de vie" do
     test "role_index 0 → 0 (l'accueil), quel que soit le reste" do
       assert Fleet.CapProfile.kill_class(kc_prof(0, "forever")) == 0

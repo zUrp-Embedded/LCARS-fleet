@@ -76,6 +76,21 @@ defmodule Fleet.TaskQueue do
   def submit_result(server, pod_id, result) when is_binary(pod_id) and is_map(result),
     do: GenServer.call(server, {:submit_result, pod_id, result})
 
+  @doc """
+  Counts a submission refused before completion on the pod's pulled item, which stays active.
+  Returns the item's refusal count; same correlation and pull errors as submit_result/2.
+  """
+  @spec refuse_submission(String.t(), map()) ::
+          {:ok, pos_integer()}
+          | {:error, :no_active_work_item | :work_item_not_pulled | :work_item_id_mismatch}
+  def refuse_submission(pod_id, result), do: refuse_submission(@server, pod_id, result)
+
+  @spec refuse_submission(GenServer.server(), String.t(), map()) ::
+          {:ok, pos_integer()}
+          | {:error, :no_active_work_item | :work_item_not_pulled | :work_item_id_mismatch}
+  def refuse_submission(server, pod_id, result) when is_binary(pod_id) and is_map(result),
+    do: GenServer.call(server, {:refuse_submission, pod_id, result})
+
   @doc "Lists pending work items."
   @spec list_pending() :: [WorkItem.t()]
   def list_pending, do: list_pending(@server)

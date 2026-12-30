@@ -57,6 +57,15 @@ defmodule Fleet.Forge.ClientPaginationTest do
     assert requests == 1
   end
 
+  test "the endpoint that IGNORES page with exactly 50 comments: still ONE request, nothing twice" do
+    # Shaped like page 1 of a Gitea 1.26.1 timeline (50 items, total 50): comments trust the total.
+    all = Enum.map(1..50, &item/1)
+    {{:ok, got}, requests} = run(fn _page -> all end, 50)
+
+    assert Enum.map(got, & &1["id"]) == Enum.to_list(1..50)
+    assert requests == 1
+  end
+
   test "honest paging: the total stops as soon as it is reached, with no probing page" do
     # 100 items, 50 per page. The heuristic needed a THIRD request to see a short page; the total
     # makes the second one final.

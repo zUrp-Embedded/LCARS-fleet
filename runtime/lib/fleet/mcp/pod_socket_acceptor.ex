@@ -7,7 +7,12 @@ defmodule Fleet.MCP.PodSocketAcceptor do
 
   Owns one listening socket and hands connections to supervised Tasks, allowing slow calls
   on one connection without serializing all connections. Per-pod and shared pool limits
-  bound accepted workers; the idle deadline applies between frames, not during tool execution.
+  bound accepted workers; a connection refused by either gets one error frame naming the limit,
+  then is closed. The idle deadline applies between frames, not during tool execution.
+
+  The listen queue holds connections the acceptor has not taken yet, and is sized from the per-pod
+  limit: a pod opening as many connections as it may hold reaches central even while the acceptor
+  is late. Beyond the queue the kernel refuses the connect itself, and no frame names the cause.
 
   Newline-framed JSON-RPC serves tools/list and tools/call; the stdio bridge handles initialize.
   Calls check base/threaded tool names, then the available input schema, then the handler's
@@ -24,15 +29,6 @@ defmodule Fleet.MCP.PodSocketAcceptor do
 
   alias Fleet.MCP.PodTools
 
-  # Line buffer must contain a complete JSON-RPC frame; fragmented lines are invalid JSON.
-  @socket_opts [
-    :binary,
-    {:packet, :line},
-    {:active, false},
-    {:reuseaddr, true},
-    {:buffer, 1_048_576}
-  ]
-
   # Compile-time limits: runtime put_env does not change these attributes. The idle timeout
   # releases mute connections; the per-pod cap below reserves room in the shared Task pool.
   @idle_timeout_ms Application.compile_env(:lcars_fleet, :mcp_socket_idle_timeout_ms, 300_000)
@@ -40,6 +36,22 @@ defmodule Fleet.MCP.PodSocketAcceptor do
   @conn_sup Fleet.MCP.ConnectionTaskSupervisor
 
   @max_conns_per_pod Application.compile_env(:lcars_fleet, :mcp_max_conns_per_pod, 8)
+
+  # A full AF_UNIX queue does not make a client with a connect timeout wait: Linux answers EAGAIN
+  # at once (gen_tcp's default queue is 5, below the cap). Derived from the cap, so raising the cap
+  # raises the queue; a multiple of it, so a burst beyond the cap is accepted too and reads the
+  # refusal that names the cap. The kernel bounds the value by net.core.somaxconn.
+  @listen_backlog 16 * @max_conns_per_pod
+
+  # Line buffer must contain a complete JSON-RPC frame; fragmented lines are invalid JSON.
+  @socket_opts [
+    :binary,
+    {:packet, :line},
+    {:active, false},
+    {:reuseaddr, true},
+    {:buffer, 1_048_576},
+    {:backlog, @listen_backlog}
+  ]
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -104,7 +116,11 @@ defmodule Fleet.MCP.PodSocketAcceptor do
               "fleet-wide Task pool is NOT consumed by this pod's excess"
           )
 
-          :gen_tcp.close(sock)
+          refuse(sock, per_pod_cap_message(), %{
+            "reason" => "per_pod_connection_cap",
+            "cap" => @max_conns_per_pod
+          })
+
           {:noreply, state, {:continue, :accept}}
         else
           {:noreply, spawn_conn(sock, state), {:continue, :accept}}
@@ -128,6 +144,39 @@ defmodule Fleet.MCP.PodSocketAcceptor do
   end
 
   defp live_conns(%{conns: conns}), do: map_size(conns)
+
+  @doc """
+  The number of connections one pod is served at once; the next one is refused with a named error.
+  """
+  @spec max_conns_per_pod() :: pos_integer()
+  def max_conns_per_pod, do: @max_conns_per_pod
+
+  defp per_pod_cap_message do
+    "central refused the connection: per-pod connection cap reached (#{@max_conns_per_pod} " <>
+      "concurrent connections already served for this pod) — retry when a call in flight returns"
+  end
+
+  # A refused connection gets ONE error frame naming the cause, then is closed: the client reads
+  # why instead of a bare closed socket. The request is not read (no id to echo: `id` is null),
+  # so a mute client cannot hold the accept loop. The frame is a few hundred bytes into an empty
+  # send buffer, and a failed send changes nothing — the socket is closed either way.
+  defp refuse(sock, message, data) do
+    _ =
+      :gen_tcp.send(
+        sock,
+        encode(%{
+          "jsonrpc" => "2.0",
+          "id" => nil,
+          "error" => %{
+            "code" => -32_000,
+            "message" => message,
+            "data" => data
+          }
+        })
+      )
+
+    :gen_tcp.close(sock)
+  end
 
   # Non-blocking drain of monitored connection exits only.
   defp reap_down(state) do
@@ -161,7 +210,12 @@ defmodule Fleet.MCP.PodSocketAcceptor do
             "fleet-wide connection pool saturated"
         )
 
-        :gen_tcp.close(sock)
+        refuse(
+          sock,
+          "central refused the connection: fleet-wide connection pool saturated — retry later",
+          %{"reason" => "fleet_connection_pool_saturated"}
+        )
+
         state
     end
   end
@@ -364,13 +418,26 @@ defmodule Fleet.MCP.PodSocketAcceptor do
   # Durable repeat safety remains the handler's responsibility.
   @single_flight_effects [:mutation, :unknown]
 
+  # A duplicate whose single-flight wait ran out while its identical call is still in flight. Only a
+  # tool whose handler holds a durable memory of its effect in flight may run for it, told so in its
+  # state (`single_flight: :waiter_expired`) so it resumes that effect and never starts one:
+  # `run_probe` waits on the run `Fleet.MCP.ProbeRuns` remembers. Every other tool answers that an
+  # identical call is in progress — running its handler a second time is the double effect
+  # single-flight exists to prevent.
+  @resumes_in_flight ["run_probe"]
+
   # SOC-RES-001: tool crashes become MCP error results instead of dropped connections.
   defp safe_handle_tool_call(tool, tool_args, pod_id) do
     handle = fn -> tool_handler().handle_tool_call(tool, tool_args, %{pod_id: pod_id}) end
 
     if PodTools.tool_effect(tool) in @single_flight_effects do
       key = {pod_id, tool, :crypto.hash(:sha256, :erlang.term_to_binary(tool_args))}
-      Fleet.MCP.Idempotency.run(key, handle, succeeded?: &match?({:ok, _, _}, &1))
+
+      Fleet.MCP.Idempotency.run(key, handle,
+        succeeded?: &match?({:ok, _, _}, &1),
+        wait_ms: Application.get_env(:lcars_fleet, :mcp_single_flight_wait_ms),
+        on_busy: fn -> on_wait_expired(tool, tool_args, pod_id) end
+      )
     else
       handle.()
     end
@@ -380,12 +447,37 @@ defmodule Fleet.MCP.PodSocketAcceptor do
     kind, reason -> {:error, {:tool_crashed, tool, {kind, reason}}, %{pod_id: pod_id}}
   end
 
+  defp on_wait_expired(tool, tool_args, pod_id) when tool in @resumes_in_flight do
+    state = %{pod_id: pod_id, single_flight: :waiter_expired}
+    tool_handler().handle_tool_call(tool, tool_args, state)
+  end
+
+  defp on_wait_expired(tool, _tool_args, pod_id),
+    do: {:error, {:identical_call_in_flight, tool}, %{pod_id: pod_id}}
+
   # Injectable seam exercises the SOC-RES-001 crash boundary.
   defp tool_handler, do: Application.get_env(:lcars_fleet, :mcp_tool_handler, PodTools)
 
+  # Not a crash, and said so: the caller is to wait and call again, not to report a fault.
+  defp error_text({:identical_call_in_flight, tool}) do
+    "identical_call_in_flight: un appel `#{tool}` identique (même pod, mêmes arguments) est " <>
+      "encore en cours — ce n'est pas une panne, et cet appel-ci n'a rien exécuté. Rappelle à " <>
+      "l'identique : tant que l'appel en cours n'a pas fini, le rappel l'attend et partage " <>
+      "son résultat."
+  end
+
   defp error_text(reason), do: inspect(reason)
 
-  defp list_tools(threaded) do
+  defp list_tools(threaded), do: served_tools(threaded)
+
+  @doc """
+  The tool definitions `tools/list` serves to a pod whose threaded tools are `threaded`, on the
+  MCP wire (`name`, `description`, `inputSchema`). The spawner reads them through
+  `PodSocketSupervisor.served_tools/1` without a socket round trip: a line on the pod's socket
+  marks it connected (`handle_line/3`).
+  """
+  @spec served_tools([String.t()]) :: [map()]
+  def served_tools(threaded) when is_list(threaded) do
     allowed = PodTools.base_tool_names() ++ threaded
     PodTools.get_tools() |> Map.take(allowed) |> Map.values() |> Enum.map(&to_mcp_wire/1)
   end

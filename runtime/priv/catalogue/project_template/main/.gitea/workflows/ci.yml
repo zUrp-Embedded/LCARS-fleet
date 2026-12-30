@@ -1,14 +1,92 @@
 name: CI
 
-# Le rail CI de TOUT projet créé par la fleet — posé par le scaffold. Une seule source :
-# `priv/catalogue/project_template/main/`.
+# LA CI D'UN PROJET DE LA FLEET. Le scaffold de la fleet pose ce fichier, depuis le gabarit de ses
+# projets, avec le répertoire `scripts/ci/` : l'instrument que les steps appellent par leur
+# `shell:` (`scripts/ci/mesure.sh`), le socle et les recettes des chaînes d'outils
+# (`scripts/ci/socle.sh`, `scripts/ci/recettes/<chaîne>.sh`), et leur mode d'emploi,
+# `scripts/ci/README.md`, qui dit chaîne par chaîne ce que le projet colle ici et ce qu'il déclare.
+# Ce gabarit vient du `ci.yml` type de ci-banc, le banc où les recettes ont été mesurées ; rien ici
+# ne dépend de ci-banc au moment du run : aucun `uses:`, aucune URL, aucun sous-module vers lui.
+# Ce qui est entre une marque `# >>> projet : <partie>` et sa marque `# <<< projet : <partie>` est
+# au projet ; le reste est le gabarit, le même dans tout projet qui l'adopte : une mise à jour du
+# gabarit se recopie autour de ces marques sans rien fusionner.
 #
-# CE QU'IL FAIT : il prouve que la chaîne existe (un push atteint la forge, la forge dispatche, un
-# runner exécute, un verdict revient) ET il tourne dans une image qui SAIT faire tourner un vrai
-# harnais — node (donc `actions/checkout@v4`), python3, bash, git, les outils courants. Un projet
-# neuf n'a pas encore de suite : le step ci-dessous est un placeholder VERT. Le jour où le projet
-# sait ce qu'il est, il REMPLACE ce step par sa commande de test — DANS LE MÊME job, sur la même
-# image, sans rien reconfigurer.
+# CE QU'IL FAIT : il prouve que le rail existe (un push atteint la forge, la forge dispatche, un
+# runner exécute, un verdict revient) et il joue la suite du projet, le step « Suite », dans une
+# image qui porte node (donc `actions/checkout@v4`), python3, bash et git. Un projet neuf n'a pas
+# encore de suite : son job s'appelle `no-harness-yet`, et « Suite » n'y imprime qu'une ligne, verte.
+# Le jour où le projet sait ce qu'il est, il met dans le `run:` de « Suite » sa commande de test (la
+# section `## Test` de son CLAUDE.md, à l'identique), DANS LE MÊME job, et il GARDE son `if:` ; il
+# pose avant elle les steps des chaînes d'outils que sa suite demande, et il renomme le job (plus
+# bas, pourquoi).
+#
+# ⚠ LE CHEMIN COURT DE LA DOCUMENTATION : LE `if:` DE « SUITE » EN EST LA MOITIÉ. Le step
+# « Portée du diff » regarde ce que la branche change depuis sa merge-base avec `main` (pour
+# `pull_request` comme pour `workflow_dispatch`, l'essai `ci_trial` dont le vert DEVIENT la CI de
+# la PR). Le run quotidien de `main` (`schedule`) n'a pas de diff : la portée n'y rend rien. Si TOUS
+# les chemins changés sont de la documentation — les motifs `DOC_PATHS`, ceux de la borne doc du
+# catalogue, hors plancher (`.lcars.json`, `.gitea/`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude`) —,
+# il rend `doc_only=true` : « Suite » et les steps qui portent son `if:` sont SAUTÉS et le job sort
+# VERT, donc le statut `CI / *` exigé par la protection de `main` est rendu sans jouer la suite. Dans
+# le doute (base introuvable, histoire des commits que la forge n'a pas servie, diff illisible ou
+# vide, motif qu'il ne sait pas lire), il ne rend rien et la suite joue : un faux vert est pire que
+# du temps perdu.
+#
+# ⚠ UN COMMIT DÉJÀ VERT NE REJOUE PAS SA SUITE, QUEL QUE SOIT LE DÉCLENCHEUR : C'EST L'AUTRE MOITIÉ
+# DU `if:`. Le step « Déjà vert sur ce commit » lit, avec le jeton du job, les runs que la forge
+# connaît sur le commit testé (filtre `head_sha` : toute branche, tout déclencheur). Il ne rend
+# `already_green=true` que si le plus récent des AUTRES runs de ce `ci.yml` sur ce commit est
+# terminé en `success` — le run entier, pas un job —, de n'importe quel déclencheur (`pull_request`,
+# `workflow_dispatch`, `schedule`) : ce run reprend alors ce vert tel quel, sous son propre
+# déclencheur, et nomme dans son log le run repris (id, déclencheur, branche). Deux cas qu'il
+# épargne : l'essai `ci_trial` d'un producteur (un `workflow_dispatch` sur sa branche de livraison)
+# est vert, et le run `pull_request` de sa PR, sur la même tête, ne rejoue pas la suite ; `main`,
+# joué une fois par jour par `schedule:` sur sa pointe, ne rejoue pas un commit qui a déjà son vert,
+# et un jour sans fusion ne coûte rien. Seuls les runs de CE workflow comptent : un essai
+# `trial-*.yml` ou une sonde `probe-*.yml` vert ne prouve pas la suite. Un run ne se reprend jamais
+# lui-même. Le PLUS RÉCENT décide, et c'est voulu : un rouge, un annulé, un run en cours ou en file
+# plus récent que le vert l'emporte sur lui, et la suite joue. Aucun autre run de ce `ci.yml` sur
+# ce commit, une page qui ne porte pas tous les runs du commit, une API muette ou une réponse
+# illisible : il ne rend rien, et la suite joue.
+#
+# CE QU'UN VERT DE CE WORKFLOW GARANTIT, DONC : qu'un run de ce `ci.yml` a conclu en `success` sur
+# ce commit, et pas davantage. Un vert repris remonte, de run repris en run repris, à un run qui a
+# soit joué la suite, soit pris le chemin court de la doc (le diff de SA branche depuis sa
+# merge-base avec `main` n'était que de la documentation). Un vert, y compris celui de `main`, ne
+# dit donc plus à lui seul qu'une suite a passé sur ce commit : c'est le journal qui le dit — « Déjà
+# vert : » nomme le run repris, « Documentation seule » le saut de la doc, et un run qui n'imprime
+# ni l'un ni l'autre a joué sa suite. La fleet, qui prend le dernier run terminé de `main` pour son
+# verdict, lit ce vert-là.
+#
+# Ce qu'il NE FAUT PAS faire pour « optimiser » : un `paths-ignore:` sur `on:`, ou un `if:` sur le
+# JOB. Le workflow ou le job ne tournerait pas, aucun statut `CI / *` ne serait rendu (un job sauté
+# ne vote pas), et la PR resterait bloquée. Les motifs `DOC_PATHS` sont recopiés de la borne doc du
+# catalogue LCARS, au même sens (`*` ne franchit pas un `/` : `*.md` ne couvre que la racine) : ce
+# que la carte `doc` peut écrire, et rien d'autre.
+#
+# ⚠ LE CHECKOUT NE PREND QUE LE COMMIT TESTÉ ; L'HISTOIRE, C'EST LA PORTÉE QUI LA DEMANDE, SANS
+# FICHIERS. `fetch-depth: 0` reclonait tout le dépôt à chaque job — toutes les branches, chaque
+# version de chaque fichier — pour la seule merge-base de « Portée du diff » : le dépôt entier lu
+# par la forge et réécrit sur le disque des runners à chaque job. Le checkout est donc en
+# `fetch-depth: 1` (l'arbre et les fichiers du commit testé), et la portée rapatrie, sous
+# `pull_request` et `workflow_dispatch` seulement, l'histoire des COMMITS de HEAD et de `main` sans
+# arbres ni fichiers (`git fetch --filter=tree:0 --unshallow`) : la merge-base reste exacte,
+# calculée sur toute l'histoire, et le diff ne demande à la forge que les arbres de la base.
+# Mesuré par ci-banc (lignes `BANC-MESURE`, octets reçus) : ci-banc, checkout 134 682 en
+# `fetch-depth: 0` (run 6326) → 48 854, plus 16 675 dans la portée (run 6342) ; django (35 141
+# commits, `main` seule : 246,8 Mo en clone complet), 12,7 Mo pour le commit seul + 10,9 Mo pour
+# l'histoire des commits et les arbres d'une base (run 6342). Ne remets pas `fetch-depth: 0` : rien
+# n'en a plus besoin. Un step qui lit l'histoire (`git describe`, les tags, `git log -- <chemin>`)
+# la trouve sans arbres ni fichiers, et git va les chercher à la demande, objet par objet :
+# donne-lui son propre `git fetch`, dans un step mesuré. Tout `git fetch` écrit dans un step porte
+# `--no-recurse-submodules` : `actions/checkout` le pose sur les siens, git ne le pose pas sur un
+# fetch de step, et par défaut ce fetch cherche les commits de sous-module dans l'histoire reçue —
+# il lui faut pour cela les arbres que `tree:0` n'a pas apportés, qu'il recharge un par un. Mesuré
+# par lcars-fleet sur als-app (un `.gitmodules`) : le fetch de la portée reçoit 43 051 264 octets
+# en 2 600 appels à la forge et 1 min 55 s sans l'option, 950 186 octets avec. ci-banc n'a pas de
+# sous-module : ses runs ne le montrent pas, son `scripts/tests/portee.bats` le prouve sur une forge
+# qui en a un. L'option, et pas une configuration : elle l'emporte sur `fetch.recurseSubmodules`
+# et `submodule.recurse`.
 #
 # ⚠ POURQUOI `container:` ET PAS `runs-on: <label-gras>`. Le label `shell` est le contrat MINIMAL
 # que tout runner LCARS sert ; ce qu'il y a derrière n'est pas garanti (le déploiement de référence
@@ -19,49 +97,606 @@ name: CI
 #
 # ⚠ CE QUI A COÛTÉ TROIS JOURS, ET QUE CE FICHIER FERME. `actions/checkout@v4` est une action JS
 # node20 : elle EXIGE node dans l'image. Sur `alpine` nu (l'ancien défaut de ce rail) elle mourait
-# au step 0 — « rouge au checkout sur un code dont la suite passait » (mesuré 2026-08-03 ET 08-23).
-# `catthehacker/ubuntu:act-latest` est l'image de référence de gitea/act : elle porte node et les
-# langages courants. Le checkout marche, et un projet python/bash/go n'a RIEN à configurer.
+# au step 0 — « rouge au checkout sur un code dont la suite passait » (constaté par lcars-fleet le
+# 2026-08-03 et le 2026-08-23). `catthehacker/ubuntu:act-latest` est l'image de référence de
+# gitea/act : elle porte node, python3, bash et git, et le checkout y marche. Les versions de
+# l'image ne sont pas celles d'un projet : ce qu'il épingle, il le pose par les steps de ses chaînes.
 #
 # ⚠ SI CETTE CI TE BLOQUE, LE FIX SE CONSOMME IMMÉDIATEMENT. Le runner joue le `ci.yml` du commit
-# TESTÉ — la tête de ta branche, pour `push` comme pour `pull_request` (le merge-ref porte la
-# version du head). Corriger ce fichier DANS ta branche et repousser suffit : la PR se débloque
+# TESTÉ — la tête de ta branche pour `pull_request` (le merge-ref porte la version du head), la
+# pointe de `main` pour le run quotidien. Corriger ce fichier DANS ta branche et repousser suffit : la PR se débloque
 # elle-même. Il n'y a rien à merger d'abord, rien à sortir de la PR, et pas de chicken-egg.
 #
-# TU CHANGES D'IMAGE ? Mets le nom que tu veux sur `container:`. TU EN VEUX UNE PLUS PETITE pour un
-# projet mono-langage (ex. `python:3-slim`) ? Vérifie qu'elle porte node si tu gardes `checkout` —
-# sinon repli : `container:` sur une image qui l'a, ou `git clone` manuel avec le token du job.
+# ⚠ IL TE MANQUE UN OUTIL ? RIEN DE CE QUI EST EN CACHE NE SE RETÉLÉCHARGE, SAUF SI SA VERSION
+# CHANGE. Le runner monte dans chaque job, aux chemins par défaut, des volumes qu'il partage entre
+# projets et entre jobs simultanés : `~/.rustup`, `~/.cargo/registry`, `~/.cargo/git`,
+# `~/.cache/pip`, `~/.cache/uv`, `~/.npm`, `~/.cache/go-build` — et `$LCARS_CI_CACHE_DIR` pour tout
+# le reste. Un job :
+#   · n'installe rien sur un volume partagé : deux installations simultanées s'y écrasent, et rustup
+#     n'y verrouille rien. pip et npm y lisent et y rangent leurs archives (`~/.cache/pip`,
+#     `~/.npm`), sous des noms de contenu ;
+#   · RANGE ce qu'aucun volume ne porte sous `$LCARS_CI_CACHE_DIR/$GITHUB_REPOSITORY/<outil>/<version
+#     ou clé de contenu>/`, préparé dans un `mktemp -d` du même répertoire puis publié par `mv -T`,
+#     jamais modifié ensuite : téléchargé une fois par version, relu à chaque job d'après. Les
+#     recettes de `scripts/ci/recettes/` le font, sur leur socle (plus bas, LES CHAÎNES) ;
+#   · pose ses outils dans des steps qui portent le `if:` de « Suite » : rien ne s'installe sur un
+#     diff de documentation ni sur un commit déjà vert.
+#
+# CE QU'IL NE FAUT PLUS FAIRE, ET CE QUE ÇA COÛTAIT. Mesuré par ci-banc sur ce runner : la pratique
+# d'avant (runs 6325 froid, 6326 chaud) contre cette règle (runs 6336 froid, 6337 chaud) :
+#   · une action de setup (`dtolnay/rust-toolchain`, `actions/setup-*`) retélécharge à chaque job ce
+#     qu'elle ne trouve pas sur un volume : 22 Mo reçus à chaud pour une toolchain déjà sur
+#     `~/.rustup` (l'installeur rustup vit sous `~/.cargo/bin`, qui n'est pas un volume) ;
+#   · `apt-get update` puis `install` à chaque job : 35 Mo d'index reçus et 97 Mo écrits, à chaud
+#     comme à froid ;
+#   · `actions/cache@v4` sur un chemin qui est un volume (`~/.cache/pip`) archive le volume ENTIER en
+#     phase post (1,46 Go envoyés au froid) et le rapatrie à chaque run chaud (1,5 Go reçus) ; et son
+#     cache est cloisonné par branche (run 6328), donc chaque PR, branche neuve, repaie un froid.
+# Avec la règle et le checkout du commit seul, à chaud (run 6348 de ci-banc) : checkout 53 876
+# octets reçus, « Portée du diff » 20 955 (l'histoire des commits), soit 74 831 ; aucun autre step
+# ne reçoit plus de 9 565 octets (« Suite », pip qui vérifie ses paquets) ; le job reçoit 94 352
+# octets au lieu de 1,56 Go.
+#
+# ⚠ LES CHAÎNES : CE QU'UN PROJET POSE POUR SES OUTILS. Chaque chaîne d'outils est une RECETTE,
+# `scripts/ci/recettes/<chaîne>.sh`, éprouvée dans ci-banc (froid, chaud, course à deux jobs) —
+# Rust, bats, Elixir, Python, Go, Java avec Gradle (un build-logic en Kotlin DSL compris), apt pour
+# un jeu de paquets système, Node avec npm et Playwright, ESP-IDF —, qui ne s'appuie que sur le
+# SOCLE, `scripts/ci/socle.sh` (l'entrée immuable, `mv -T`, le perdant de la course qui lit
+# l'entrée du gagnant, le cache absent). Le socle et les recettes sont dans ce dépôt, et ils s'y
+# gardent tels quels. Un projet qui adopte une chaîne colle ses steps entre les marques
+# `projet : chaînes` (plus bas), ses lignes dans « Suite », et déclare ses versions et ses sommes
+# dans SES fichiers (`rust-toolchain.toml`, `.tool-versions`, `go.mod`, `.python-version`,
+# `.node-version`, `gradle-wrapper.properties`, ses verrous, `paquets-ci` pour un jeu apt, et un
+# `sommes-ci` à côté pour ce qu'aucun d'eux ne porte) : une recette à jour se recopie par-dessus la
+# sienne sans rien fusionner. Le mode d'emploi, `scripts/ci/README.md`, dit, chaîne par chaîne,
+# ses steps et leur ordre, ce qu'il déclare, ses lignes de « Suite », le volume, ce qu'il retire de
+# son `ci.yml` d'avant, et ce qu'il paie à froid et à chaud ; l'en-tête de chaque recette dit sa
+# méthode et les runs de ci-banc qui la prouvent. Pas d'action `setup-*`, pas d'`actions/cache`,
+# pas de composite action : `## Test` et la sonde appellent les mêmes outils sans passer par un
+# `uses:`. Le step « Garde des actions » rougit le job quand un workflow du dépôt en porte une.
+#
+# ⚠ UN SEUL RUN PAR BRANCHE : UN NOUVEAU RUN ANNULE CELUI QUI TOURNE ENCORE. Un run périmé (l'ancienne
+# tête d'une branche qu'on vient de repousser) ne garde pas le runner jusqu'au bout. La règle est
+# `concurrency:` ci-dessous, et Gitea 1.26 la tient (runs 6347 et 6348 de ci-banc, deux
+# `workflow_dispatch` sur la même branche) : le job de 6347 a démarré à 13:57:13Z, 6348 a été créé à
+# 13:57:17Z, et 6347 a été annulé dans la même seconde, au milieu de « Suite » (`conclusion:
+# cancelled`) ; 6348 est allé au bout, vert. L'annulation arrive à la CRÉATION du nouveau run, pas à
+# son démarrage. La clé est `<name: du workflow>-<déclencheur>-<branche>` : elle n'annule que CE
+# workflow (`github.workflow` est son `name:`, `CI`), sur la même branche (`head_ref` sous
+# `pull_request`, sinon `ref_name`), et du même déclencheur — un run d'un autre déclencheur rend un
+# autre statut (`CI / test (pull_request)` n'est pas `CI / test (workflow_dispatch)`) que le run qui
+# l'annulerait ne rendrait pas. La sonde `probe-test-relevance.yml` et les essais `trial-*.yml` ont
+# un autre `name:` et pas de `concurrency:` : ils ne sont jamais annulés par ce workflow (le run
+# 6346, l'essai qui lançait 6347 et 6348 sur une autre branche, est allé au bout). Un essai qui
+# recopie ce fichier change son `name:` (jamais `CI`) : il garde ainsi sa propre clé.
+#
+# ⚠ LA BORNE DE TEMPS COUPE : 20 MIN, SUR LE JOB. `timeout-minutes` du job ci-dessous. Sur ce runner
+# (act), elle coupe vraiment, à la borne : essayée à 1 min sur un step qui dort 240 s (run 6349 de
+# ci-banc), le job a démarré à 13:57:39Z et fini à 13:58:41Z, 62 s, rouge (« context deadline
+# exceeded ») ; la même borne posée sur le step coupe pareil (63 s). La coupure TUE le step : son
+# `trap` sur EXIT et TERM n'a pas joué, et ce qu'il préparait est resté sur le disque. Le job
+# suivant ne lit jamais ce reste : il prépare sa propre entrée et la publie (en tête de
+# `scripts/ci/socle.sh` ; `scripts/tests/outils.bats`, dans ci-banc, le prouve). Un step
+# `if: always()` qui suit joue encore. POURQUOI 20 MIN : le job le plus long que ce gabarit
+# connaisse est le premier d'un projet qui adopte toutes ses chaînes à la fois. Celui de ci-banc,
+# ses neuf chaînes froides ensemble sous une racine d'essai neuve, dure 509,5 s (run 6580 : 8 min
+# 30 s, dont 110,8 s pour « Suite », 89,1 s pour les dépendances de Gradle, 69,3 s pour IDF ; 5,75 Go
+# d'entrées préparées) ; à chaud, 105,1 s (run 6574). 20 min, c'est 2,4 fois ce froid et 11 fois ce
+# chaud : de la marge pour un runner chargé, et des heures de moins qu'un job qui ne finit pas. Un
+# projet dont la suite seule approche la borne la relève ; il ne la retire pas.
+#
+# Ce qu'un job construit se publie :
+#
+#     - uses: actions/upload-artifact@v4     # v4 : listé et téléchargeable par l'API
+#       with: { name: firmware, path: build/*.bin }
+#
+# Un artefact se récupère sur la page du run, ou par l'API :
+# GET /api/v1/repos/<owner>/<repo>/actions/artifacts, puis …/artifacts/<id>/zip.
+#
+# ⚠ ET SURTOUT PAS LE RAIL D'OUTILLAGE (`tool_request`). Ce rail-là sert les PODS, qui tournent
+# sandboxés SANS sortie réseau : un agent ne peut rien télécharger, d'où un geste privilégié
+# approuvé par un humain. La CI, elle, a du réseau — elle télécharge. Demander une convergence
+# privilégiée pour un outil de CI, c'est payer une approbation humaine pour trois lignes de YAML,
+# et poser sur la machine un outil dont le job n'aurait de toute façon rien vu.
+#
+# TU CHANGES QUAND MÊME D'IMAGE ? Mets le nom que tu veux sur `container:` (il est entre les marques
+# `projet : job`). Vérifie qu'elle porte bash, git, curl et python3, que les steps du gabarit
+# appellent, et node si tu gardes `checkout`. Sinon, un step avant le checkout (entre les marques
+# `projet : avant le checkout`) les pose depuis le cache sans les retélécharger : l'« Amorce »
+# pour une Debian ou une Ubuntu nue, sans node ni git (`debian:trixie`, `ubuntu:26.04`), qui y
+# installe par apt les paquets que le job déclare, le compilateur compris (le step à copier : en
+# tête de `scripts/ci/amorce.sh`) ; le « Node des actions » pour une image qui n'a que node en
+# moins (en tête de `scripts/ci/recettes/node.sh`). Une recette dont la clé lit l'image (apt,
+# Playwright, l'amorce) prépare une nouvelle entrée au premier job sur l'autre image.
 
+# Une branche de PR tourne UNE fois (pull_request). main tourne une fois par jour (schedule, la
+# nuit UTC), sur sa pointe, et pas sur chaque fusion. `workflow_dispatch` : l'essai CI d'un
+# producteur (`ci_trial`) lance ce workflow sur sa branche de livraison avant d'ouvrir la PR. Sous
+# chacun, le step « Déjà vert sur ce commit » saute la suite quand un autre run de ce workflow a
+# déjà rendu son vert sur le même commit (la règle : en tête).
 on:
-  push:
+  schedule:
+    - cron: "17 2 * * *"
   pull_request:
+  workflow_dispatch:
+
+# Un seul run de ce workflow par branche et par déclencheur : le nouveau annule celui qui tourne
+# encore (pourquoi cette clé, et la preuve : en tête).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   # LE NOM DU JOB EST LU PAR LA FLEET. Gitea compose le contexte du statut ainsi :
-  # `<workflow> / <job> (<déclencheur>)` → ici `CI / no-harness-yet (pull_request)`, sous le glob
-  # `CI / *` exigé par la protection de `main`. Le rail est vert, la première PR passe.
+  # `<workflow> / <job> (<déclencheur>)` → `CI / no-harness-yet (pull_request)` pour un projet
+  # neuf, sous le glob `CI / *` exigé par la protection de `main` : le rail est vert, la première PR
+  # passe. Le `name:` du workflow reste `CI`.
   #
-  # ⚠ CE VERT EST EXIGE DE TOUT LE MONDE, ET CE QU'IL VEUT DIRE DEPEND DE LA CARTE. La protection de
-# `main` exige un statut `CI / *` quelle que soit la carte du projet — c'est le mur qui empeche une
-# main humaine de passer a cote du rail, et il ne se negocie pas. Une carte qui declare n'avoir rien
-# a prouver (`ci: ignore` — PoC jetable, smoke technique, audit sans code) doit donc quand meme
-# PRODUIRE ce statut : ce job le produit, et la ligne `${CI_STANCE}` dit alors que ce vert est un
-# RECU et pas une preuve. Sur une carte qui a quelque chose a prouver, la meme ligne invite a poser
-# la vraie suite ici.
-#
-# `no-harness-yet` est le SIGNAL « ce projet n'a pas encore de vraie suite » : le brief remis au
+  # ⚠ CE VERT EST EXIGÉ DE TOUT LE MONDE, ET CE QU'IL VEUT DIRE DÉPEND DE LA CARTE. La protection de
+  # `main` exige un statut `CI / *` quelle que soit la carte du projet — c'est le mur qui empêche une
+  # main humaine de passer à côté du rail, et il ne se négocie pas. Une carte qui déclare n'avoir
+  # rien à prouver (`ci: ignore` — PoC jetable, smoke technique, audit sans code) doit donc quand
+  # même PRODUIRE ce statut : ce job le produit, et le step « Ce que ce vert veut dire » imprime ce
+  # qu'il vaut. Sa première ligne est la posture de la carte, que le scaffold de la fleet a écrite
+  # dans ce fichier selon la carte du projet : sous `ci: ignore`, ce vert est un REÇU et le projet
+  # n'y pose pas de suite ; sur une carte qui a quelque chose à prouver, elle invite à poser la vraie
+  # suite dans « Suite ». La suivante lit le nom du job : sous `no-harness-yet`, aucune suite n'a
+  # joué ; sous un autre nom, le vert est celui de la suite du projet.
+  #
+  # `no-harness-yet` est le SIGNAL « ce projet n'a pas encore de vraie suite » : le brief remis au
   # juge nomme les contextes qui ont tourné, donc « aucun harnais ici » devient une constatation
   # qu'il rend au lieu d'un fait invisible. Le renommer (ex. `test`) est exactement ce qu'un projet
-  # FAIT quand il pose sa suite — la disparition de ce nom est le signal, et elle est gratuite.
+  # FAIT quand il pose sa suite — la disparition de ce nom est le signal, et elle est gratuite. Le
+  # nom du job est entre les marques `projet : job`, plus bas.
+  #
+  # ═══ LA MESURE : CE QUE CHAQUE RUN IMPRIME, ET COMMENT LE LIRE ═══
+  #
+  # Ce job mesure ce qu'il coûte au runner. L'instrument est `scripts/ci/mesure.sh` (sa méthode et
+  # ses limites sont en tête du script) ; il a été calibré dans ci-banc, par son essai
+  # `trial-calibrage.yml`. Il n'enlève, ne remplace ni ne déplace aucun step :
+  #   · un `run:` est ENVELOPPÉ par son `shell:` (`bash scripts/ci/mesure.sh run <step> {0}`), qui
+  #     joue le script du step exactement comme `shell: bash` (`bash --noprofile --norc -eo
+  #     pipefail`) et rend son code de sortie ; le texte du `run:` ne change pas ;
+  #   · une action `uses:` ne s'enveloppe pas : un step « Mesure — <action> » qui la suit
+  #     imprime sa ligne par différence avec le point laissé par le step mesuré d'avant ;
+  #   · « Mesure — début », avant le checkout, pose le premier point (le script n'est pas encore
+  #     là : il tient en deux lignes), et « Mesure — job », `if: always()`, imprime la ligne du job
+  #     puis le BILAN : toutes les lignes du run réimprimées à la fin du journal, là où les lit qui
+  #     n'en a que la fin.
+  # Un step ajouté au job suit la même règle : un `run:` a pour `shell:` l'enveloppe, sous un
+  # `<step>` unique dans le job ; une action `uses:` est suivie de son step « Mesure — <action> »,
+  # avec le même `if:` qu'elle.
+  #
+  # LE FORMAT. Une ligne par step mesuré, et une pour le job, dans le journal du step :
+  #
+  #   BANC-MESURE v1 step=<step> type=<run|uses|job> <grandeur>_<unité>=<valeur> …
+  #
+  #   · `BANC-MESURE v1` est le préfixe fixe (après l'horodatage du journal, s'il y en a un). Les
+  #     lignes `BANC-MESURE v1 bilan debut lignes=<n>` et `… bilan fin` encadrent le bilan. Une
+  #     ligne de step y est réimprimée telle quelle : `step=` est unique dans un job, un lecteur
+  #     qui lit tout le journal garde une ligne par `step=`.
+  #   · `<step>`, ceux de ce job, dans l'ordre :
+  # >>> projet : steps mesurés
+  #     `checkout`, `garde-des-actions`, `portee-du-diff`, `deja-vert`, `posture`,
+  #     `documentation-seule`, `suite`, `job` ; un projet y ajoute, à leur place, ceux des steps
+  #     qu'il pose.
+  # <<< projet : steps mesurés
+  #   · Les grandeurs, chacune avec son unité dans son nom :
+  #       ecrits_octets     octets écrits sur le disque (`write_bytes`, pages salies ; tmpfs exclu)
+  #       annules_octets    dont annulés avant d'atteindre le disque (`cancelled_write_bytes`)
+  #       recus_octets      octets reçus par le réseau du job (`/proc/net/dev`, hors `lo`)
+  #       envoyes_octets    octets envoyés, idem
+  #       duree_ms          durée en millisecondes
+  #       code_sortie       le code de sortie du step (`run` seulement ; ce n'est pas une mesure)
+  #   · `<valeur>` est un entier, ou `non-mesurable` ; une ligne qui en porte un dit pourquoi
+  #     (`raison=…`) quand ce n'est pas la règle ci-dessous.
+  #   · `type=uses methode=difference` : ecrits et annulés sont `non-mesurable` (une action JS
+  #     écrit depuis un processus que rien n'enveloppe) ; reçus, envoyés et durée vont du point
+  #     du step mesuré d'avant au début du step de mesure, frais du moteur entre deux steps compris.
+  #   · UN STEP SAUTÉ PAR SON `if:` N'A PAS DE LIGNE (« Documentation seule » sur un diff de code ;
+  #     les steps des chaînes, « Suite » et les steps qui la suivent sous son `if:`, sur un diff de
+  #     doc ou un commit déjà vert ; tout ce qui suit un step rouge). La ligne `job` liste dans
+  #     `steps=` ceux qui en ont une.
+  #   · LA PHASE POST des actions (`Post` du checkout, et de toute action qui en a une) tourne après
+  #     le dernier step : aucun step ne peut la mesurer ni l'imprimer. Elle n'est dans aucune ligne.
+  #   · La ligne `job` : `ecrits_octets` est la somme des `run` (sans les `uses`, cf.
+  #     `ecrits_uses=non-mesurable`) ; `recus_octets`, `envoyes_octets` sont les compteurs du réseau
+  #     du job depuis sa création, à « Mesure — job » (checkout compris), dont
+  #     `recus_avant_steps_octets` avant le premier step ; `duree_ms` va de « Mesure — début » à
+  #     « Mesure — job » ; `attente_ms` (création du job → un runner le prend) et
+  #     `mise_en_place_ms` (pris → premier step : conteneur, actions) viennent de l'API des jobs
+  #     de la forge, ou sont `non-mesurable` avec leur `raison=` ; `instrument_*_octets`, ce que
+  #     l'instrument a écrit, reçu et envoyé lui-même, hors de tous les autres totaux ; `exclut=`
+  #     nomme ce que la ligne ne compte pas.
+  # >>> projet : job
+  # Ce projet n'a pas encore posé sa suite : le job porte le nom du signal.
   no-harness-yet:
-    runs-on: shell
     container: catthehacker/ubuntu:act-latest
+  # <<< projet : job
+    runs-on: shell
+    # La borne qui coupe vraiment sur ce runner (pourquoi cette valeur : en tête).
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - name: Le rail répond
+      # Le premier point de mesure, avant que le dépôt soit là.
+      - name: Mesure — début
+        shell: bash
         run: |
-          echo "CI: le push a atteint la forge, la forge a dispatché, le runner exécute."
-          echo "repo=${GITHUB_REPOSITORY} ref=${GITHUB_REF} sha=${GITHUB_SHA}"
-          echo "image: node/python3/bash/git disponibles ; checkout OK."
-          echo "⚠ Ce vert ne prouve RIEN du code."
+          # Une panne ici ne rougit pas le job : la ligne du job dira `raison=debut-absent`.
+          { d=/dev/shm/banc-mesure; t="${EPOCHREALTIME//[.,]/}"; mkdir -p "$d" &&
+            read -r rx tx < <(awk 'NR>2 { sub(/^ +/, ""); split($0, a, /[: ]+/); if (a[1] != "lo") { r += a[2]; s += a[10] } } END { print r+0, s+0 }' /proc/net/dev) &&
+            echo "$t $rx $tx" >"$d/debut" && echo "$t $rx $tx" >"$d/point"; } || echo "Mesure — début : premier point non posé."
+      # Un step qui doit précéder le checkout, entre les marques `projet : avant le checkout` :
+      # l'amorce d'une image sans node ni git (en tête de `scripts/ci/amorce.sh`), ou le node des
+      # actions d'une image qui n'a que node en moins (en tête de `scripts/ci/recettes/node.sh`).
+      # >>> projet : avant le checkout
+      # <<< projet : avant le checkout
+      # Le commit testé seul : son arbre et ses fichiers, sans histoire. La merge-base avec `main`
+      # n'a besoin que des commits : « Portée du diff » va les chercher, sans arbres ni fichiers,
+      # là où elle en a l'usage (pas sous `schedule`). Pourquoi pas `fetch-depth: 0` : en tête.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Mesure — checkout
+        shell: bash
+        run: bash scripts/ci/mesure.sh apres checkout
+      # Ni action de setup ni `actions/cache` dans les workflows du dépôt (pourquoi : en tête, CE
+      # QU'IL NE FAUT PLUS FAIRE). Sans `if:` : la garde lit les workflows, pas le diff, et elle
+      # joue sur un diff de documentation comme sur un diff de code.
+      - name: Garde des actions
+        shell: bash scripts/ci/mesure.sh run garde-des-actions {0}
+        run: |
+          # Ce script ne porte aucune expression d'Actions, pas même en commentaire : le moteur les
+          # interpole dans tout le texte du `run:`.
+          #
+          # Une ligne `uses:` d'un step (en tête de ligne ou après son `-`, jamais en commentaire)
+          # qui nomme `actions/cache`, une action `<qui>/setup-<outil>` ou `dtolnay/rust-toolchain`,
+          # à n'importe quelle version, rougit le job ; la ligne est nommée, fichier et numéro.
+          shopt -s nullglob
+          re="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*[\"']?([^\"'[:space:]#]+)"
+          refus=0
+          lus=0
+          for f in .gitea/workflows/*.yml .gitea/workflows/*.yaml; do
+            lus=$((lus + 1))
+            n=0
+            while IFS= read -r ligne || [ -n "$ligne" ]; do
+              n=$((n + 1))
+              [[ "$ligne" =~ $re ]] || continue
+              action="${BASH_REMATCH[2]}"
+              ref="${action%%@*}"
+              case "$ref" in
+                http://* | https://*) ref="${ref#*://}" ; ref="${ref#*/}" ;;
+              esac
+              ref="${ref,,}"
+              case "$ref" in
+                actions/cache | actions/cache/* | */setup-* | dtolnay/rust-toolchain | dtolnay/rust-toolchain/*) ;;
+                *) continue ;;
+              esac
+              echo "Garde des actions : ${f}:${n} — uses: ${action}"
+              refus=$((refus + 1))
+            done <"$f"
+          done
+
+          if [ "$lus" -eq 0 ]; then
+            echo "Garde des actions : aucun workflow lu sous .gitea/workflows/ — la garde ne mesure rien."
+            exit 1
+          fi
+          if [ "$refus" -gt 0 ]; then
+            echo "Garde des actions : ${refus} action(s) refusée(s) sur le runner partagé. Une action setup-* (ou dtolnay/rust-toolchain) retélécharge sa chaîne à chaque job ; actions/cache réarchive et réécrit son chemin à chaque branche."
+            echo "   À la place : la recette de la chaîne, scripts/ci/recettes/<chaîne>.sh, ses steps entre les marques « projet : chaînes » du ci.yml et ses lignes dans « Suite ». Le mode d'emploi, chaîne par chaîne : scripts/ci/README.md."
+            exit 1
+          fi
+          echo "Garde des actions : ${lus} workflow(s) lu(s), ni action de setup ni actions/cache."
+      # Ce que ce step écrit : d'ordinaire quelques centaines de Ko, plus une copie de l'arbre du
+      # checkout quand un commit de l'histoire rapatriée a l'arbre racine du commit testé (un commit
+      # vide, le revert d'un mutant, le merge d'une PR dans un `main` qui n'avait pas bougé), ou a
+      # pour parent le commit testé (un commit testé déjà ancêtre de `main`). Le pourquoi, la borne
+      # et les runs : `scripts/ci/README.md`, section 2.
+      - name: Portée du diff
+        id: scope
+        shell: bash scripts/ci/mesure.sh run portee-du-diff {0}
+        env:
+          DOC_PATHS: "README* *.md docs/**"
+        run: |
+          # Ce script ne porte aucune expression d'Actions, pas même en commentaire : le moteur les
+          # interpole dans tout le texte du `run:`. Ce qu'il lit arrive par l'environnement.
+          #
+          # Il ne rend `doc_only=true` qu'à la toute fin, quand chaque chemin changé est de la
+          # documentation. Toute autre sortie, y compris une panne de ce script, laisse la sortie
+          # vide, et le step de test, dont le `if:` lit `!= 'true'`, joue la suite.
+          {
+          set +e
+          set -f
+
+          suite() { echo "Portée : la suite joue — $*"; exit 0; }
+
+          event="${GITHUB_EVENT_NAME:-}"
+          case "$event" in
+            pull_request | workflow_dispatch) ;;
+            *) suite "déclencheur ${event:-absent} : pas de base connue" ;;
+          esac
+
+          # Le checkout n'a pris que le commit testé. L'histoire de HEAD et de `main` arrive ici,
+          # COMMITS SEULS (`--filter=tree:0`) : la merge-base n'a besoin de rien d'autre, et elle
+          # est exacte, calculée sur toute l'histoire des commits. Le diff lit ensuite les arbres
+          # de la base, que git rapatrie à la demande sans aucun contenu de fichier : ces octets
+          # sont reçus DANS ce step, et comptés dans sa ligne de mesure. Une forge qui ignore le
+          # filtre envoie l'histoire complète (verdict juste, rien d'épargné) ; une forge qui
+          # refuse laisse le clone superficiel, et la suite joue. `--no-recurse-submodules` sur
+          # chaque `git fetch` de ce step, et pas une configuration : l'option l'emporte sur
+          # `fetch.recurseSubmodules` et `submodule.recurse` (pourquoi : en tête).
+          shallow=$(git rev-parse --is-shallow-repository 2>/dev/null)
+          if [ "$shallow" = "true" ] ||
+            ! git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null; then
+            deepen=()
+            [ "$shallow" = "true" ] && deepen=(--unshallow)
+            echo "Portée : histoire des commits de HEAD et de main, sans arbres ni fichiers (filtre tree:0)."
+            err=$(LC_ALL=C git fetch -q --no-tags --no-recurse-submodules --filter=tree:0 "${deepen[@]}" \
+              origin "+refs/heads/main:refs/remotes/origin/main" 2>&1)
+            rc=$?
+            [ -z "$err" ] || printf '%s\n' "$err"
+            case "$err" in
+              *"filtering not recognized by server"*)
+                echo "Portée : la forge ignore le filtre — l'histoire complète est reçue, le verdict reste juste." ;;
+            esac
+            [ "$rc" -eq 0 ] || echo "Portée : la forge n'a pas servi l'histoire des commits (git fetch : ${rc})."
+          fi
+          if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != "false" ]; then
+            suite "clone resté superficiel ou illisible : aucune merge-base fiable"
+          fi
+
+          main=$(git rev-parse -q --verify "refs/remotes/origin/main^{commit}") ||
+            suite "branche main introuvable"
+          base=$(git merge-base "$main" HEAD) || suite "pas de merge-base avec main"
+
+          # Un motif comme une expression régulière sur le chemin entier, au sens de la borne doc :
+          # `**/` zéro ou plusieurs segments, `**` n'importe quoi, `*` et `?` jamais un `/`. Une
+          # classe `[...]` ou un `{...}` n'est pas lu ici : le motif rend la suite.
+          glob_re() {
+            local g="$1" re="" c
+            while [ -n "$g" ]; do
+              case "$g" in
+                '**/'*) re="${re}(.*/)?" ; g="${g#'**/'}" ;;
+                '**'*) re="${re}.*" ; g="${g#'**'}" ;;
+                '*'*) re="${re}[^/]*" ; g="${g#'*'}" ;;
+                '?'*) re="${re}[^/]" ; g="${g#'?'}" ;;
+                '['* | ']'* | '{'* | '}'*) return 1 ;;
+                *)
+                  c="${g:0:1}" ; g="${g:1}"
+                  case "$c" in
+                    '.' | '^' | '$' | '+' | '(' | ')' | '|' | '\') re="${re}\\${c}" ;;
+                    *) re="${re}${c}" ;;
+                  esac
+                  ;;
+              esac
+            done
+            printf '^%s$' "$re"
+          }
+
+          res=()
+          for g in $DOC_PATHS; do
+            r=$(glob_re "$g") || suite "motif ${g} non lu par ce script"
+            res+=("$r")
+          done
+          [ "${#res[@]}" -gt 0 ] || suite "aucun motif de documentation"
+
+          # Le plancher de la carte doc : jamais de la documentation, quels que soient les motifs.
+          floor() {
+            local p="$1"
+            [ "$p" = ".lcars.json" ] && return 0
+            [ "${p%%/*}" = ".gitea" ] && return 0
+            case "/${p}/" in */.claude/*) return 0 ;; esac
+            case "${p##*/}" in CLAUDE.md | CLAUDE.local.md) return 0 ;; esac
+            return 1
+          }
+
+          doc() {
+            local p="$1" r
+            floor "$p" && return 1
+            printf '%s' "$p" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+            for r in "${res[@]}"; do
+              [[ "$p" =~ $r ]] && return 0
+            done
+            return 1
+          }
+
+          # Les deux côtés d'un déplacement : `src/x.c` → `docs/x.md` liste aussi `src/x.c`.
+          list=$(mktemp) || suite "pas de fichier temporaire"
+          if ! git -c core.quotepath=off diff --no-renames --no-textconv --no-ext-diff \
+            --name-only -z "$base" HEAD -- >"$list"; then
+            suite "diff ${base}..HEAD illisible"
+          fi
+          [ -s "$list" ] || suite "diff ${base}..HEAD vide"
+
+          n=0
+          while IFS= read -r -d '' p; do
+            doc "$p" || suite "${p} n'est pas de la documentation"
+            n=$((n + 1))
+          done <"$list"
+          [ "$n" -gt 0 ] || suite "diff ${base}..HEAD sans chemin lu"
+
+          echo "Portée : documentation seule (${n} fichier(s) depuis ${base}) — la suite ne joue pas."
+          echo "doc_only=true" >>"$GITHUB_OUTPUT"
+          exit 0
+          }
+      # Un commit dont un autre run de ce `ci.yml` a déjà rendu le vert ne rejoue pas sa suite, quel
+      # que soit le déclencheur (la règle, et ce qu'un vert garantit : en tête). Le jeton est celui
+      # que la forge donne à tout job : aucun secret du dépôt.
+      - name: Déjà vert sur ce commit
+        id: green
+        shell: bash scripts/ci/mesure.sh run deja-vert {0}
+        env:
+          RUNS_API: ${{ github.api_url }}
+          RUNS_TOKEN: ${{ github.token }}
+        run: |
+          # Ce script ne porte aucune expression d'Actions, pas même en commentaire : ce qu'il lit
+          # arrive par l'environnement.
+          #
+          # Il ne rend `already_green=true` qu'à la toute fin, quand le plus récent des autres runs
+          # de ce `ci.yml` sur ce commit (toute branche, tout déclencheur) est terminé en `success`.
+          # Toute autre sortie, y compris une panne de ce script, laisse la sortie vide, et le step
+          # de test joue la suite.
+          {
+          set +e
+          set -f
+
+          suite() { echo "Déjà vert ? non — la suite joue : $*"; exit 0; }
+
+          sha="${GITHUB_SHA:-}"
+          case "$sha" in
+            "" | *[!0-9a-f]*) suite "commit du run illisible" ;;
+          esac
+          [ "${#sha}" -eq 40 ] || [ "${#sha}" -eq 64 ] || suite "commit du run illisible"
+          self="${GITHUB_RUN_ID:-}"
+          case "$self" in
+            "" | *[!0-9]*) suite "identifiant de ce run illisible" ;;
+          esac
+          repo="${GITHUB_REPOSITORY:-}"
+          case "$repo" in
+            */*) ;;
+            *) suite "dépôt de ce run illisible" ;;
+          esac
+          api="${RUNS_API:-${GITHUB_API_URL:-}}"
+          [ -n "$api" ] || suite "adresse de l'API de la forge inconnue"
+          [ -n "${RUNS_TOKEN:-}" ] || suite "pas de jeton du job"
+
+          # Les runs de ce commit, toute branche et tout déclencheur : le vert d'un essai est sur la
+          # branche du producteur, et un run `pull_request` n'a pas de branche de tête. Une page de
+          # 50, le plafond de la forge : un commit en a bien moins, et une page qui ne les porte pas
+          # tous fait jouer la suite.
+          page=$(mktemp) || suite "pas de fichier temporaire"
+          code=$(curl -sS --max-time 60 -o "$page" -w '%{http_code}' \
+            -H "Authorization: token ${RUNS_TOKEN}" -H "Accept: application/json" \
+            "${api%/}/repos/${repo}/actions/runs?head_sha=${sha}&limit=50&page=1")
+          [ "$code" = "200" ] || suite "lecture des runs de ce commit en échec (HTTP ${code:-aucun})"
+
+          # `green <run repris> <son déclencheur> <sa branche>`, ou `play <raison>`.
+          verdict=$(python3 -I - "$page" "$sha" "$self" <<'PY'
+          import json, os, re, sys
+
+          page, sha, me = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+
+          def play(why):
+              print("play " + why)
+              sys.exit(0)
+
+
+          def word(v):
+              return re.sub(r"[^A-Za-z0-9_./-]", "?", str(v))[:60]
+
+
+          try:
+              with open(page, encoding="utf-8") as f:
+                  body = json.load(f)
+          except (OSError, ValueError):
+              play("réponse des runs illisible")
+
+          runs = body.get("workflow_runs") if isinstance(body, dict) else None
+          if not isinstance(runs, list):
+              play("réponse sans liste de runs")
+
+          for r in runs:
+              if not isinstance(r, dict) or type(r.get("id")) is not int:
+                  play("un run sans identifiant lisible")
+
+          # Le plus récent des runs du commit n'est sûr d'être lu que si la page les porte tous.
+          total = body.get("total_count")
+          if not (type(total) is int and total <= len(runs)):
+              play("la page lue ne porte pas tous les runs de ce commit (%s annoncés)" % word(total))
+
+
+          def ci(r):
+              p = r.get("path")
+              return isinstance(p, str) and os.path.basename(p.split("@", 1)[0]) == "ci.yml"
+
+
+          # Le filtre de la forge est relu ici : un run d'un autre commit ne compte jamais.
+          mine = [r for r in runs if r["id"] != me and r.get("head_sha") == sha and ci(r)]
+          mine.sort(key=lambda r: r["id"], reverse=True)
+          if not mine:
+              play("aucun autre run de ci.yml sur ce commit")
+
+          last = mine[0]
+          if not (last.get("status") == "completed" and last.get("conclusion") == "success"):
+              play(
+                  "dernier autre run %d de ci.yml sur ce commit : %s, %s, %s"
+                  % (
+                      last["id"],
+                      word(last.get("event")),
+                      word(last.get("status")),
+                      word(last.get("conclusion")),
+                  )
+              )
+
+          print("green %d %s %s" % (last["id"], word(last.get("event")), word(last.get("head_branch") or "-")))
+          PY
+          ) || suite "verdict sur les runs illisible"
+
+          case "$verdict" in
+            "play "*) suite "${verdict#play }" ;;
+            "green "*) ;;
+            *) suite "verdict sur les runs illisible" ;;
+          esac
+          set -- $verdict
+          [ "$#" -eq 4 ] || suite "verdict sur les runs illisible"
+
+          echo "Déjà vert : ${sha} a son vert — run ${2} (${3}, branche ${4}) de ci.yml, success sur ce commit. Ce run (${GITHUB_EVENT_NAME:-déclencheur absent}) le reprend tel quel : la suite ne rejoue pas."
+          echo "already_green=true" >>"$GITHUB_OUTPUT"
+          exit 0
+          }
+      # Ce que ce vert veut dire, selon la carte (la ligne de posture que le scaffold de la fleet a
+      # écrite ici) et selon le nom du job (`no-harness-yet` tant que le projet n'a pas posé sa
+      # suite). Sans `if:` : les lignes sont imprimées sur un diff de documentation comme sur un
+      # diff de code, et elles ne partent pas avec « Suite », que le projet remplit.
+      - name: Ce que ce vert veut dire
+        shell: bash scripts/ci/mesure.sh run posture {0}
+        run: |
+          echo "Posture de la carte :"
           echo "   ${CI_STANCE}"
+          if [ "${GITHUB_JOB:-}" = "no-harness-yet" ]; then
+            echo "Ce job s'appelle no-harness-yet : ce projet n'a pas posé de suite, aucune n'a joué. Ce vert est un REÇU, pas une preuve."
+          else
+            echo "Ce job (${GITHUB_JOB:-sans nom}) joue la suite du projet dans « Suite », la commande de ## Test du CLAUDE.md."
+            echo "   Son vert dit que cette suite a passé dans ce run, sauf quand « Documentation seule » (un diff de doc) ou « Déjà vert sur ce commit » (le vert d'un autre run de ci.yml sur ce commit, repris tel quel) disent qu'elle n'y a pas joué."
+          fi
+      - name: Documentation seule
+        if: steps.scope.outputs.doc_only == 'true'
+        shell: bash scripts/ci/mesure.sh run documentation-seule {0}
+        run: |
+          echo "Ce diff ne change que de la documentation : la suite n'est pas jouée."
+          echo "⚠ Ce vert dit que le diff est de la doc. Il ne prouve RIEN du code, qui n'a pas changé."
+      # Les steps des chaînes d'outils du projet, entre les marques `projet : chaînes` : ce que
+      # l'image ne porte pas, posé comme le dit l'en-tête — rien de ce qui est en cache n'est
+      # retéléchargé. Chacun porte le `if:` de « Suite » (rien ne s'installe sur un diff de
+      # documentation ni sur un commit déjà vert) et l'enveloppe de mesure pour `shell:`. Leur
+      # ordre, chaîne par chaîne, et ce que chacun pose pour les steps suivants : le mode d'emploi,
+      # `scripts/ci/README.md`. La sonde `probe-test-relevance.yml` lit cette partie et en rejoue
+      # les recettes avant la suite : chaque `run:` y tient sur une ligne,
+      # `bash scripts/ci/recettes/<recette>.sh <arguments>`, sans `env:` de step.
+      # >>> projet : chaînes
+      # <<< projet : chaînes
+      # La suite du projet : la commande de `## Test` du CLAUDE.md, à l'identique, entre les marques
+      # `projet : suite`. Garde son `if:` : c'est lui qui la saute sur un diff de documentation ou
+      # sur un commit qu'un autre run de ce `ci.yml` a déjà rendu vert, et `!= 'true'` la joue quand
+      # ni la portée ni « Déjà vert » n'ont rien rendu. Une suite sort en 75 (prérequis indisponible, cf.
+      # `probe-test-relevance.yml`) quand un outil posé par un step précédent manque : un pod la
+      # joue sans ces steps. La sonde, elle, rejoue d'abord les recettes de la partie `chaînes`,
+      # dans leur ordre (la forme de step qu'elle y lit : `scripts/ci/README.md`).
+      - name: Suite
+        if: steps.scope.outputs.doc_only != 'true' && steps.green.outputs.already_green != 'true'
+        shell: bash scripts/ci/mesure.sh run suite {0}
+        # >>> projet : suite
+        run: |
+          echo "Pas encore de suite : ce projet n'a pas posé sa commande de test (## Test de son CLAUDE.md). Ce vert ne prouve rien du code."
+        # <<< projet : suite
+      # Les steps du projet qui suivent sa suite (une vérification d'après la suite, un build, un
+      # artefact), entre les marques `projet : après la suite`, avec le `if:` de « Suite ».
+      # >>> projet : après la suite
+      # <<< projet : après la suite
+      - name: Mesure — job
+        if: always()
+        shell: bash
+        env:
+          MESURE_API: ${{ github.api_url }}
+          MESURE_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/mesure.sh job

@@ -14,15 +14,48 @@ defmodule Fleet.MCP.ToolchainRequestTest do
   defmodule Writer do
     @behaviour Fleet.MCP.PodTools.Delegation.ForgeWriter
 
+    # As Gitea does: a branch cut from the base carries the base's files; one already there keeps
+    # its own.
     @impl true
     def create_branch(repo, branch, base, _opts) do
       send(self(), {:create_branch, repo, branch, base})
+
+      if Process.get({:file, branch}) == nil and Process.get({:file, base}) != nil,
+        do: Process.put({:file, branch}, Process.get({:file, base}))
+
       Process.get(:create_branch_result, {:ok, %{}})
     end
 
+    # The files the forge holds, per ref (`{:file, ref}` in the caller's process): absent by default.
+    @impl true
+    def get_file(_repo, _path, opts) do
+      send(self(), {:get_file, opts[:ref]})
+
+      case {Process.get(:get_file_result), Process.get({:file, opts[:ref]})} do
+        {{:error, _} = failed, _} -> failed
+        {nil, nil} -> {:error, :not_found}
+        {nil, file} -> {:ok, file}
+      end
+    end
+
+    # As Gitea answers: a write over a file already on the branch needs ITS blob sha, else 422.
     @impl true
     def put_file(repo, path, content, opts) do
       send(self(), {:put_file, repo, path, content, opts[:branch]})
+      send(self(), {:put_sha, opts[:sha]})
+
+      given = opts[:sha]
+
+      case Process.get({:file, opts[:branch]}) do
+        nil -> store(opts[:branch], content)
+        %{sha: ^given} -> store(opts[:branch], content)
+        _ -> {:error, {:http, 422, "repository file already exists [path: #{path}]"}}
+      end
+    end
+
+    defp store(branch, content) do
+      sha = "sha-" <> Integer.to_string(:erlang.phash2(content))
+      Process.put({:file, branch}, %{content: content, sha: sha})
       {:ok, %{}}
     end
 
@@ -142,13 +175,32 @@ defmodule Fleet.MCP.ToolchainRequestTest do
       pod = "architect-hello-#{System.unique_integer([:positive])}"
       {:ok, _} = Toolchain.request_toolchain(req(), pod)
 
-      expected = Fleet.Toolchain.branch_for_pod(pod)
+      expected = Fleet.Toolchain.branch_for_pod(pod, "python")
       assert_received {:create_branch, _repo, ^expected, _base}
-      assert String.starts_with?(expected, "lcars/toolchain-pod-")
+      assert String.starts_with?(expected, "tool_request-pod-")
 
       # Le préfixe SÉPARE : deux clés d'espaces de noms indépendants ne peuvent pas atterrir sur
       # une même branche et s'écraser l'une l'autre.
-      refute expected == Fleet.Toolchain.branch_for(pod)
+      refute expected == Fleet.Toolchain.branch_for(pod, "python")
+    end
+
+    # UNE branche, donc UNE PR, par demandeur et par ecosysteme : une demande corrigee avant le merge
+    # reecrit la sienne. Une branche par contenu ouvrait une PR de plus a chaque reformulation, et le
+    # ticket restait verrouille tant que la perimee n'etait pas fermee a la main.
+    test "une seconde demande du même pod, avant le merge, réécrit SA branche avec son sha" do
+      pod = "architect-encore-#{System.unique_integer([:positive])}"
+      branch = Fleet.Toolchain.branch_for_pod(pod, "python")
+      {:ok, _} = Toolchain.request_toolchain(req(), pod)
+      assert_received {:put_sha, nil}
+      %{sha: first_sha} = Process.get({:file, branch})
+
+      {:ok, _} =
+        Toolchain.request_toolchain(req(%{"apt" => %{"packages" => ["python3-venv"]}}), pod)
+
+      assert_received {:create_branch, _, ^branch, _}
+      assert_received {:create_branch, _, ^branch, _}
+      assert_received {:put_sha, ^first_sha}
+      assert Process.get({:file, branch}).content =~ "python3-venv"
     end
 
     test "AUCUN verrou, AUCUN commentaire — il n'y a pas de ticket à mettre en attente" do
@@ -212,6 +264,22 @@ defmodule Fleet.MCP.ToolchainRequestTest do
       refute_received {:put_file, _, _, _, _}
     end
 
+    # ⚠ UN REFUS NE LAISSE PLUS DE BRANCHE DERRIERE LUI. Mesure du 2026-09-19 sur le banc 2005 : la
+    # branche etait creee AVANT que l'adresse du work-item ne soit resolue, et un pod sans depot
+    # lie laissait un `tool_request-<id>` sans manifeste ni PR — les `lcars/toolchain-*` orphelines
+    # de LCARS-beta. L'adresse ne demande rien a la forge : la resoudre d'abord ne coute rien.
+    test "depot du pod NON lie : refus typé, et AUCUNE branche n'est creee" do
+      pod = "pod-sans-depot-#{System.unique_integer([:positive])}"
+      enqueue!(pod)
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "engineer"}} end)
+
+      assert {:error, :pod_repo_unbound} = Toolchain.request_toolchain(req(), pod)
+
+      refute_received {:create_branch, _, _, _}
+      refute_received {:put_file, _, _, _, _}
+      refute_received {:open_pr, _, _, _, _, _}
+    end
+
     test "la séquence est branche -> fichier -> PR, et le fichier va sur la BRANCHE" do
       pod = "pod-sequence-#{System.unique_integer([:positive])}"
       item = enqueue!(pod)
@@ -219,7 +287,7 @@ defmodule Fleet.MCP.ToolchainRequestTest do
       assert {:ok, %{"status" => "toolchain_requested", "pr" => 412}} =
                Toolchain.request_toolchain(req(), pod)
 
-      branch = Fleet.Toolchain.branch_for(item.id)
+      branch = Fleet.Toolchain.branch_for(item.id, "python")
       base = Fleet.Toolchain.branch()
 
       # These selective receives verify call arguments, not order. The manifest must target
@@ -257,6 +325,248 @@ defmodule Fleet.MCP.ToolchainRequestTest do
 
       {:ok, _} = Toolchain.request_toolchain(req(%{"ecosystem" => "rust"}), pod)
       assert_received {:put_file, _, "ops/toolchains.d/rust.yaml", _, _}
+    end
+  end
+
+  # Beta, 2026-10-03 : Ghidra merge sans `bin`, la demande corrigee recevait de la forge
+  # « 422 repository file already exists » — l'ecriture sans sha d'un fichier deja la. Toute
+  # correction d'une declaration mergee finissait en edition a la main.
+  describe "un outil DÉJÀ déclaré — la demande le met à jour" do
+    setup do
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ ->
+        {:ok, %{role: "architect", repo: "fleet/maelstrom"}}
+      end)
+
+      :ok
+    end
+
+    # The declaration merged earlier, as the rail rendered it, on the base (a request branch cut
+    # from it carries it, same blob, same sha — the writer double does as Gitea does).
+    defp merged!(packages, evidence \\ "ModuleNotFoundError: yaml") do
+      merged_doc!(
+        Fleet.Toolchain.render(
+          req(%{"apt" => %{"packages" => packages}, "evidence" => evidence}),
+          role: "engineer"
+        )
+      )
+    end
+
+    defp merged_doc!(old),
+      do: Process.put({:file, Fleet.Toolchain.branch()}, %{content: old, sha: "sha-ancienne"})
+
+    defp more(packages), do: req(%{"apt" => %{"packages" => packages}})
+
+    test "un outil déclaré, corrigé : écrit AVEC son sha (plus de 422), et la PR dit « Mise à jour »" do
+      pod = "architect-maj-#{System.unique_integer([:positive])}"
+      args = more(["python3-yaml", "python3-venv"])
+      branch = Fleet.Toolchain.branch_for_pod(pod, "python")
+      merged!(["python3-yaml"])
+
+      assert {:ok, %{"status" => "toolchain_requested", "pr" => 412}} =
+               Toolchain.request_toolchain(args, pod)
+
+      assert_received {:put_file, _, "ops/toolchains.d/python.yaml", content, ^branch}
+      assert content =~ "python3-venv"
+      assert_received {:put_sha, "sha-ancienne"}
+      assert_received {:open_pr, _, ^branch, _, _, body}
+      assert body =~ "Mise à jour"
+    end
+
+    test "un outil neuf : écrit sans sha, et la PR ne parle pas de mise à jour" do
+      pod = "architect-neuf-#{System.unique_integer([:positive])}"
+      {:ok, _} = Toolchain.request_toolchain(req(), pod)
+
+      assert_received {:put_sha, nil}
+      assert_received {:open_pr, _, _, _, _, body}
+      refute body =~ "Mise à jour"
+    end
+
+    test "le MÊME effet (seuls evidence et demandeur changent) : refus nommé, rien n'est créé" do
+      pod = "architect-pareil-#{System.unique_integer([:positive])}"
+      merged!(["python3-yaml"], "une autre erreur, collée par un autre pod")
+
+      assert {:error, {:toolchain_unchanged, why}} =
+               Toolchain.request_toolchain(more(["python3-yaml"]), pod)
+
+      assert why =~ "rien à"
+      refute_received {:create_branch, _, _, _}
+      refute_received {:put_file, _, _, _, _}
+      refute_received {:open_pr, _, _, _, _, _}
+    end
+
+    test "une demande qui RETIRE une entrée déclarée : refus qui nomme ce qui est déclaré" do
+      pod = "architect-retire-#{System.unique_integer([:positive])}"
+      merged!(["python3-dev", "python3-yaml"])
+
+      assert {:error, {:toolchain_removes, why}} =
+               Toolchain.request_toolchain(more(["python3-yaml"]), pod)
+
+      assert why =~ "apt.packages: python3-dev"
+      refute why =~ "apt.packages: python3-yaml"
+      # Le pod ne lit pas la forge : le refus lui rend la déclaration a reprendre ENTIERE.
+      assert why =~ "Déclaration actuelle"
+      assert why =~ "- python3-dev"
+      refute why =~ "ModuleNotFoundError"
+      refute_received {:create_branch, _, _, _}
+      refute_received {:put_file, _, _, _, _}
+    end
+
+    test "un retrait VOULU (`replace: true`) passe, et la PR le nomme en tête pour l'admin" do
+      pod = "architect-voulu-#{System.unique_integer([:positive])}"
+      merged!(["python3-dev", "python3-yaml"])
+
+      assert {:ok, %{"pr" => 412}} =
+               Toolchain.request_toolchain(Map.put(more(["python3-yaml"]), "replace", true), pod)
+
+      assert_received {:put_file, _, _, content, _}
+      refute content =~ "python3-dev"
+      refute content =~ "replace"
+      assert_received {:open_pr, _, _, _, _, body}
+      assert body =~ "RETIRE"
+      assert body =~ "`apt.packages: python3-dev`"
+    end
+
+    defp installer(extra) do
+      req()
+      |> Map.delete("apt")
+      |> Map.put(
+        "installer",
+        Map.merge(
+          %{
+            "name" => "idf",
+            "url" => "https://example.org/idf.sh",
+            "version" => "5.3",
+            "sha256" => String.duplicate("a", 64)
+          },
+          extra
+        )
+      )
+    end
+
+    # La forge rend le numero d'une PR deja ouverte sans en reecrire le corps : le retrait demande
+    # par-dessus une demande en attente n'apparaissait nulle part devant l'admin.
+    test "un retrait VOULU renvoyé par-dessus SA demande en attente : commenté sur la PR ouverte" do
+      pod = "architect-reecrit-#{System.unique_integer([:positive])}"
+      merged!(["python3-dev", "python3-yaml"])
+
+      {:ok, _} = Toolchain.request_toolchain(more(["python3-dev", "python3-yaml", "jq"]), pod)
+      refute_received {:post_comment, _, _, _}
+
+      {:ok, %{"pr" => 412}} =
+        Toolchain.request_toolchain(Map.put(more(["python3-yaml", "jq"]), "replace", true), pod)
+
+      assert_received {:post_comment, _ops, 412, comment}
+      assert comment =~ "réécrite"
+      assert comment =~ "`apt.packages: python3-dev`"
+    end
+
+    test "une demande neuve sur la base, sans demande en attente : aucun commentaire" do
+      pod = "architect-seul-#{System.unique_integer([:positive])}"
+      merged!(["python3-yaml"])
+      {:ok, _} = Toolchain.request_toolchain(more(["python3-yaml", "jq"]), pod)
+      refute_received {:post_comment, _, _, _}
+    end
+
+    test "un saut de ligne dans un champ lu par le convergeur : refus, rien n'est créé" do
+      pod = "architect-nl-#{System.unique_integer([:positive])}"
+      injected = installer(%{"version" => "1\nrequested_by: x\negress_hosts:\n  - evil.example"})
+
+      assert {:error, {:toolchain_form, why}} = Toolchain.request_toolchain(injected, pod)
+      assert why =~ "installer.version"
+      refute_received {:create_branch, _, _, _}
+
+      # L'evidence, elle, est du texte colle tel quel : ses sauts de ligne sont attendus.
+      assert {:ok, _} =
+               Toolchain.request_toolchain(Map.put(req(), "evidence", "a\n  b\n\tc"), pod)
+    end
+
+    test "un CHAMP déclaré omis (env_script) : refus — sans lui, le convergeur retirerait l'env.d" do
+      pod = "architect-champ-#{System.unique_integer([:positive])}"
+
+      merged_doc!(
+        Fleet.Toolchain.render(installer(%{"env_script" => "export.sh"}), role: "engineer")
+      )
+
+      assert {:error, {:toolchain_removes, why}} =
+               Toolchain.request_toolchain(installer(%{"version" => "5.4"}), pod)
+
+      assert why =~ "installer.env_script"
+      assert why =~ ~r/env_script: "?export\.sh/
+      refute_received {:create_branch, _, _, _}
+    end
+
+    test "une valeur qui CHANGE (url, sha256) est nommée en tête de la PR, pas noyée dans le diff" do
+      pod = "architect-url-#{System.unique_integer([:positive])}"
+      merged_doc!(Fleet.Toolchain.render(installer(%{}), role: "engineer"))
+
+      autre =
+        installer(%{
+          "url" => "https://example.org/autre.sh",
+          "sha256" => String.duplicate("b", 64)
+        })
+
+      assert {:ok, _} = Toolchain.request_toolchain(autre, pod)
+      assert_received {:open_pr, _, _, _, _, body}
+      assert body =~ "change"
+      assert body =~ "installer.url: https://example.org/idf.sh → https://example.org/autre.sh"
+      assert body =~ "installer.sha256:"
+    end
+
+    test "une demande qui se rend en un document illisible est refusée — à la création aussi" do
+      pod = "architect-illisible-#{System.unique_integer([:positive])}"
+
+      assert {:error, {:toolchain_form, why}} =
+               Toolchain.request_toolchain(installer(%{"version" => ~s(1"x)}), pod)
+
+      assert why =~ "illisible"
+      refute_received {:create_branch, _, _, _}
+      refute_received {:put_file, _, _, _, _}
+    end
+
+    test "une demande qui CHANGE de forme (apt -> installer) : refus qui ne fait pas tourner le pod" do
+      pod = "architect-forme-#{System.unique_integer([:positive])}"
+      merged!(["python3-yaml"])
+
+      assert {:error, {:toolchain_form_change, why}} =
+               Toolchain.request_toolchain(installer(%{}), pod)
+
+      assert why =~ "`apt`"
+      assert why =~ "`installer`"
+      assert why =~ "autre nom d'écosystème"
+      refute why =~ "ENTIÈRE"
+      refute_received {:create_branch, _, _, _}
+    end
+
+    test "le second appel de la même demande : sa branche, son fichier déjà écrit, pas de réécriture" do
+      pod = "architect-retry-#{System.unique_integer([:positive])}"
+      branch = Fleet.Toolchain.branch_for_pod(pod, "python")
+      same = Fleet.Toolchain.render(req(), role: "architect")
+      Process.put({:file, branch}, %{content: same, sha: "sha-branche"})
+      Process.put(:create_branch_result, {:error, :branch_exists})
+
+      assert {:ok, %{"pr" => 412}} = Toolchain.request_toolchain(req(), pod)
+      refute_received {:put_file, _, _, _, _}
+      assert_received {:open_pr, _, ^branch, _, _, _}
+    end
+
+    test "la lecture de la base échoue : la demande échoue, rien n'est créé" do
+      Process.put(:get_file_result, {:error, {:http, 500, "boom"}})
+      pod = "architect-down-#{System.unique_integer([:positive])}"
+
+      assert {:error, {:http, 500, _}} = Toolchain.request_toolchain(req(), pod)
+      refute_received {:create_branch, _, _, _}
+      refute_received {:put_file, _, _, _, _}
+    end
+
+    test "chemin work-item : la mise à jour le dit, et le marqueur du ticket reste" do
+      pod = "pod-maj-#{System.unique_integer([:positive])}"
+      enqueue!(pod)
+      merged!(["python3-yaml"])
+
+      assert {:ok, _} = Toolchain.request_toolchain(more(["python3-yaml", "python3-venv"]), pod)
+      assert_received {:open_pr, _, _, _, "[toolchain] python", body}
+      assert body =~ "Mise à jour"
+      assert {:ok, "fleet/maelstrom", 412} = Fleet.Toolchain.parse_workitem_marker(body)
     end
   end
 
@@ -319,6 +629,93 @@ defmodule Fleet.MCP.ToolchainRequestTest do
       enqueue!(pod)
       assert {:ok, %{"pr" => 412}} = Toolchain.request_toolchain(req(), pod)
       assert_received {:auto_merge_armed, _repo, 412}
+    end
+  end
+
+  # als-app, 2026-11-21 : rustup-init est un ELF ; la demande doit pouvoir le dire, et le manifeste
+  # écrit sur la forge le porter avec ses arguments.
+  describe "un installeur binaire — `run: binary` et ses `args`" do
+    defp rustup(extra \\ %{}) do
+      req()
+      |> Map.delete("apt")
+      |> Map.merge(%{"ecosystem" => "rust", "egress_hosts" => ["static.rust-lang.org"]})
+      |> Map.put(
+        "installer",
+        Map.merge(
+          %{
+            "name" => "rustup-init",
+            "url" =>
+              "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init",
+            "version" => "1.29.3",
+            "sha256" => String.duplicate("b", 64),
+            "run" => "binary",
+            "args" => ~w(-y --no-modify-path --profile minimal --default-toolchain 1.83.0),
+            "bin" => ["cargo/bin"],
+            "env_script" => "cargo/env"
+          },
+          extra
+        )
+      )
+    end
+
+    defp schema do
+      %{input_schema: schema} = Fleet.MCP.PodTools.get_tools()["toolchain_request"]
+      ExJsonSchema.Schema.resolve(schema)
+    end
+
+    # The wire validates the declared schema before any dispatch (additionalProperties: false).
+    test "le schéma déclaré accepte la forme, et refuse un argument qu'un shell lirait" do
+      assert :ok = ExJsonSchema.Validator.validate(schema(), rustup())
+
+      for bad <- ["$HOME", "a;b", "a b", "`id`"] do
+        assert {:error, _} =
+                 ExJsonSchema.Validator.validate(schema(), rustup(%{"args" => ["-y", bad]})),
+               "accepté : #{inspect(bad)}"
+      end
+
+      assert {:error, _} = ExJsonSchema.Validator.validate(schema(), rustup(%{"run" => "sh"}))
+    end
+
+    test "la description dit comment demander rustup — `cargo/`, celui que pose `CARGO_HOME`" do
+      tool = Fleet.MCP.PodTools.get_tools()["toolchain_request"]
+      %{input_schema: %{"properties" => %{"installer" => inst}}} = tool
+      text = to_string(tool[:description] || tool["description"]) <> inst["description"]
+      assert text =~ "run: binary"
+      assert text =~ "--no-modify-path"
+      assert text =~ "--default-toolchain"
+      assert text =~ "`bin: [cargo/bin]`"
+      assert text =~ "`env_script: cargo/env`"
+      # rustup lit son mode sur le nom sous lequel il est lancé (#352)
+      assert text =~ "it must be `rustup-init`"
+    end
+
+    test "le manifeste écrit sur la forge porte `run` et les arguments, dans l'ordre" do
+      pod = "architect-rustup-#{System.unique_integer([:positive])}"
+
+      assert {:ok, %{"status" => "toolchain_requested"}} =
+               Toolchain.request_toolchain(rustup(), pod)
+
+      assert_received {:put_file, _, "ops/toolchains.d/rust.yaml", content, _branch}
+      assert content =~ "  run: binary\n"
+
+      assert content =~
+               ~s(  args:\n    - "-y"\n    - "--no-modify-path"\n    - "--profile"\n)
+
+      assert content =~ ~s(    - minimal\n    - "--default-toolchain"\n    - "1.83.0"\n)
+    end
+
+    test "un argument refusé, ou des `args` sans `run: binary` : refus, rien n'est créé" do
+      pod = "architect-rustup-bad-#{System.unique_integer([:positive])}"
+
+      assert {:error, {:toolchain_form, why}} =
+               Toolchain.request_toolchain(rustup(%{"args" => ["-y", "$(id)"]}), pod)
+
+      assert why =~ "argument d'installeur refusé"
+
+      no_run = update_in(rustup(), ["installer"], &Map.delete(&1, "run"))
+      assert {:error, {:toolchain_form, why}} = Toolchain.request_toolchain(no_run, pod)
+      assert why =~ "sans `run: binary`"
+      refute_received {:create_branch, _, _, _}
     end
   end
 end

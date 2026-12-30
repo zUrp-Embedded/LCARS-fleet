@@ -4,13 +4,16 @@ defmodule Fleet.Pilot.Poller do
   dispatch to StepDispatcher. Discovery is followed by a local ops-directory guard
   and parked-marker check; finding a repository does not onboard it.
 
-  Issues and PRs are listed with assigned_by set to this fleet's human. Lease bounds
-  entry into new workflow runs per human and repository; PR processing advances
+  Issues and PRs are listed with assigned_by set to this fleet's human; a review ticket whose
+  fleet PR that listing misses has it repaired or escalated (ReviewVisibility), one whose fleet
+  PR was merged without the projection that follows is converged at a tick (MergedReview). Lease
+  bounds entry into new workflow runs per human and repository; PR processing advances
   existing runs outside that ceiling. Admission shares tally and wait-label handling.
   Reconciliation owns lock decisions; this process retains suspects across polls.
 
   Regular ticks take one pod snapshot, reconcile locks, keep registered architects,
-  offer awaits-arch work and recheck branch protection. Webhook hints ignore payload
+  offer awaits-arch work, recheck branch protection and ask each workshop face to
+  follow the forge (a deposit lands there without a merge). Webhook hints ignore payload
   and debounce into a separate dispatch poll; they neither start a recurring timer
   chain nor advance reconciliation observations. force_poll/1 performs a full tick.
 
@@ -21,11 +24,14 @@ defmodule Fleet.Pilot.Poller do
   are not rolled back when the previous process state is returned.
 
   Configuration: :human defaults to Human.current!(); organisation precedence is
-  nonempty :orgs, :org, :pilot_fleet_org, then installed catalogue names. :repo is
+  nonempty :orgs, :org, :pilot_fleet_org, then installed catalogue names, reread at
+  every cycle so a catalogue installed after boot is scanned without a restart. :repo is
   ignored at init and only used internally while iterating. :interval_ms defaults
   to 30_000; Backoff supplies jitter and delay. :start_tick? defaults true;
   :subscribe_gitea defaults false and is enabled by Pilot.Application.
   :forge_opts and the dependency seams in the state support transport and tests.
+  The application key :review_handoff_durable_ms is how long an interrupted review handoff keeps
+  failing before it goes to the architect (`Poller.ReviewVisibility`, its default when unset).
 
   Telemetry :poll measures individual repositories (plus discovery failures);
   :cycle measures discovery through the serial repository/global passes. Its served
@@ -48,8 +54,12 @@ defmodule Fleet.Pilot.Poller do
 
   alias Fleet.Pilot.Poller.Admission
 
+  alias Fleet.Pilot.Poller.MergedReview
+  alias Fleet.Pilot.Poller.ReviewVisibility
+
   # Forward issue-level awaits-arch to PR dispatch using the existing issue listing.
   @awaits_arch Fleet.Labels.awaits_arch()
+  @awaits_arch_redirect Fleet.Labels.awaits_arch_redirect()
 
   @default_interval_ms 30_000
 
@@ -92,6 +102,10 @@ defmodule Fleet.Pilot.Poller do
     protection_reconciler: nil,
     # Architect keeper seam; nil selects Project.Architect.ensure_alive/2.
     architect_keeper: nil,
+    # Workshop realignment seam; nil selects Project.WorktreeSync.refresh/2 (a cast per repo).
+    workshop_refresher: nil,
+    # Code-face retry seam; nil selects Project.WorktreeSync.refresh_code/1 (a cast per repo).
+    code_refresher: nil,
     # Per-repository monotonic stamps; restart makes checks due again.
     protection_rechecked: %{},
     # A scheduled accelerated poll coalesces subsequent webhook hints.
@@ -112,7 +126,10 @@ defmodule Fleet.Pilot.Poller do
     # not a minimum wall-clock age; force_poll can advance it immediately.
     orphan_lock_suspects: MapSet.new(),
     # Organisations returning HTTP 404, used to log absence/recovery transitions.
-    absent_orgs: MapSet.new()
+    absent_orgs: MapSet.new(),
+    # No explicit scope: `orgs` follows the installed catalogues, reread every cycle, so a
+    # catalogue installed while the fleet runs is discovered without a restart.
+    orgs_follow_catalogues: false
   ]
 
   # ============================================================
@@ -148,6 +165,7 @@ defmodule Fleet.Pilot.Poller do
     state = %__MODULE__{
       my_human: Keyword.get(opts, :human) || Fleet.Credentials.Human.current!(),
       orgs: resolve_orgs(opts),
+      orgs_follow_catalogues: follows_catalogues?(opts),
       interval_ms: Keyword.get(opts, :interval_ms, @default_interval_ms),
       forge_client_override: Keyword.get(opts, :forge_client),
       forge_opts: Keyword.get(opts, :forge_opts, []),
@@ -160,7 +178,9 @@ defmodule Fleet.Pilot.Poller do
       escalate_fun: Keyword.get(opts, :escalate_fun),
       substrate_present_fun: Keyword.get(opts, :substrate_present_fun),
       protection_reconciler: Keyword.get(opts, :protection_reconciler),
-      architect_keeper: Keyword.get(opts, :architect_keeper)
+      architect_keeper: Keyword.get(opts, :architect_keeper),
+      workshop_refresher: Keyword.get(opts, :workshop_refresher),
+      code_refresher: Keyword.get(opts, :code_refresher)
     }
 
     _ =
@@ -317,7 +337,26 @@ defmodule Fleet.Pilot.Poller do
     end
   end
 
+  defp follows_catalogues?(opts) do
+    not (is_list(Keyword.get(opts, :orgs)) and Keyword.get(opts, :orgs) != []) and
+      not is_binary(Keyword.get(opts, :org)) and
+      not is_binary(Application.get_env(:lcars_fleet, :pilot_fleet_org))
+  end
+
+  defp refresh_orgs(%{orgs_follow_catalogues: false} = state), do: state
+
+  defp refresh_orgs(state) do
+    orgs = Fleet.Catalogue.installed_names()
+
+    for org <- orgs -- state.orgs do
+      Logger.info("Poller: catalogue #{inspect(org)} installed — discovery now covers its org")
+    end
+
+    %{state | orgs: orgs}
+  end
+
   defp do_poll(state, mode) do
+    state = refresh_orgs(state)
     # Include discovery latency, particularly on failed discovery.
     started = System.monotonic_time()
     forge = step_forge_client(state)
@@ -350,6 +389,10 @@ defmodule Fleet.Pilot.Poller do
 
         # Reconcile protection against current policy beyond the one-time onboarding write.
         base = if mode == :tick, do: maybe_recheck_protection(base, repos), else: base
+
+        # A deposit lands on the forge's workshop face without a merge: nothing else brings it down.
+        # A code face refused at a merge (dirty) is retried here too, once cleaned.
+        :ok = refresh_faces(base, repos, mode)
 
         emit_cycle(started, mode, state.orgs, :ok, repos)
 
@@ -394,6 +437,22 @@ defmodule Fleet.Pilot.Poller do
       },
       %{status: status, mode: mode, orgs: orgs}
     )
+  end
+
+  # Casts only: WorktreeSync reads each forge head and touches a face only when it is behind, so
+  # the tick neither waits on git nor rewrites an architect's live tree (or the human's) for nothing.
+  defp refresh_faces(_state, _repos, :kick), do: :ok
+
+  defp refresh_faces(%__MODULE__{} = state, repos, :tick) do
+    refresh = state.workshop_refresher || (&Fleet.Project.WorktreeSync.refresh/2)
+    refresh_code = state.code_refresher || (&Fleet.Project.WorktreeSync.refresh_code/1)
+
+    for repo <- repos, onboarded?(repo) do
+      refresh.(repo, Fleet.Layout.workshop_branch())
+      refresh_code.(repo)
+    end
+
+    :ok
   end
 
   # Successful protection checks are throttled; returned errors retry next regular tick.
@@ -674,7 +733,19 @@ defmodule Fleet.Pilot.Poller do
   defp step_do_poll_live(state, mode, started, issues, pulls, repo_prior, pods) do
     forge = step_forge_client(state)
 
-    pr_issue_ids = pulls_issue_ids(pulls)
+    # A review ticket whose fleet PR this human-scoped listing misses has it repaired or escalated
+    # (ReviewVisibility); a PR found counts as listed for this pass, its processing is the next's.
+    listed_pr_issue_ids = pulls_issue_ids(pulls)
+
+    pr_issue_ids =
+      MapSet.union(
+        listed_pr_issue_ids,
+        ReviewVisibility.repair(issues, listed_pr_issue_ids, review_visibility_seams(state))
+      )
+
+    # A review ticket whose fleet PR was merged but never projected is converged (MergedReview);
+    # closed now, it leaves this pass's snapshot. A tick's work: a kick is a webhook hint.
+    issues = drop_converged(issues, mode, pr_issue_ids, state)
 
     # Reconcile before dispatch; this pass still holds the pre-reclaim issue snapshot.
     # Reconciliation owns decisions, while this process retains grace observations.
@@ -732,7 +803,18 @@ defmodule Fleet.Pilot.Poller do
     )
 
     # Item failures affect tally/telemetry, not the discovery backoff streak.
-    {tally, new_suspects, MapSet.new(awaits_arch_ids, &{state.repo, &1})}
+    {tally, new_suspects, awaits_entries(issues, state.repo)}
+  end
+
+  # The net's offers carry their kind, read from the same listing: a brief sent back by its judge
+  # is offered as a rewrite, every other wait as an arbitration.
+  defp awaits_entries(issues, repo) do
+    for i <- issues, n = i["number"], awaits_arch?(i), into: MapSet.new() do
+      kind =
+        if @awaits_arch_redirect in Payload.label_names(i), do: :brief_redirect, else: :escalation
+
+      {repo, n, kind}
+    end
   end
 
   # Discovery succeeded, but that does not prove the forge remains healthy.
@@ -849,6 +931,38 @@ defmodule Fleet.Pilot.Poller do
     case Fleet.Forge.Protocol.parse_feature_branch(Payload.head_ref(pr) || "") do
       {:ok, {n, _role}} -> n
       _ -> nil
+    end
+  end
+
+  defp drop_converged(issues, :kick, _pr_issue_ids, _state), do: issues
+
+  defp drop_converged(issues, :tick, pr_issue_ids, state) do
+    seams = %MergedReview.Seams{
+      forge: step_forge_client(state),
+      repo: state.repo,
+      forge_opts: state.forge_opts
+    }
+
+    converged = MergedReview.converge(issues, pr_issue_ids, seams)
+    Enum.reject(issues, &MapSet.member?(converged, &1["number"]))
+  end
+
+  # The jury a PR's handoff is completed against is the one its dispatch serves, read through the
+  # same options.
+  defp review_visibility_seams(state) do
+    dispatch_opts = step_dispatch_opts(state)
+
+    seams = %ReviewVisibility.Seams{
+      forge: step_forge_client(state),
+      repo: state.repo,
+      forge_opts: state.forge_opts,
+      human: state.my_human,
+      jury_of: &StepDispatcher.review_jury(&1, dispatch_opts)
+    }
+
+    case Application.get_env(:lcars_fleet, :review_handoff_durable_ms) do
+      ms when is_integer(ms) and ms >= 0 -> %{seams | durable_ms: ms}
+      _ -> seams
     end
   end
 

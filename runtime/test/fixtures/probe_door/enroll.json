@@ -1,0 +1,14 @@
+{
+  "check": {
+    "request": {"code": "0427"},
+    "response": {"state": "live"}
+  },
+  "redeem": {
+    "request": {"code": "0427", "name": "pi-bench"},
+    "response": {"token": "jeton-forge-pour-pi-bench", "fleet": "zoe", "name": "pi-bench"}
+  },
+  "void": {
+    "request": {"code": "0427"},
+    "response": {"state": "live"}
+  }
+}

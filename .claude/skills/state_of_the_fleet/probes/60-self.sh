@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/60-self.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 60 : le pod se confronte a sa propre declaration
+# actif — sonde 60 : le pod se confronte a sa propre declaration
 #
 # LA SEULE SONDE OU L'AGENT EST A LA FOIS L'INSTRUMENT ET LE SUJET.
 #

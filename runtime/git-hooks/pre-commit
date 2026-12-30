@@ -1,45 +1,25 @@
 #!/bin/bash
 #
-#       ______________________________________________________
-#      /          LCARS FLEET - FEDERATION DATABASE           \
-#     |   ________   __________________________________________\
-#     |  |  2026  |  | SOURCE: pre-commit
-#     |  |________|  | AUTHOR: LORDZURP
-#     |   ________   | SYSTEM: LCARS-FLEET v0.9
-#     |  |  v0.9  |  | STATUS: OPERATIONAL
-#     |  |________|  |__________________________________________
-#     |              \__________________________________________\
-#      \    "To boldly go where no code has gone before..."     /
-#       \______________________________________________________/
+# pre-commit — the documents' header, and no header on code. One rule for every repository, LCARS
+# included: a rule that breaks a project breaks LCARS the same way.
 #
-#     +-----------------------------------------------------------+
-#     | [ LCARS FLEET ] COMMAND INTERFACE    [ ACCESS GRANTED ]   |
-#     +-----------------------------------------------------------+
-#     | MODULE: PRE-COMMIT        | SUBSYSTEM: GIT-HOOKS / QA     |
-#     | LICENSE: AGPL-3           | STARDATE: 2026.247             |
-#     +-------------------------+---------------------------------+
+# A DOCUMENT (.md) carries a declarative header under its H1: **Date** (its creation), **Dernière
+# révision** (or **Last revised** under a runtime code path), **Statut**, **Référencé par**.
+#   Pass 1 sets **Dernière révision** / **Last revised** to the commit's date, and to that date ONLY:
+#          whatever followed it on the line (ticket numbers, « before, … ») is dropped.
+#   Pass 2 refuses a document without its **Date** line.
 #
-# pre-commit — date auto-update + GO-7 header enforcement
+# CODE carries NO header. Its date, its author and its history are git's, line by line (`git log`,
+# `git blame`), and the why of a change is its commit message. A header line that every change
+# rewrites — a date followed by ticket numbers, a `REVISED:` — puts two branches that touch the same
+# file in conflict even when their content composes: measured on cyclops PR #317 (2026-10-23), 9 of
+# its 11 conflicting files conflicted on that line alone. Pass 2 refuses a code file whose first
+# lines declare SOURCE / AUTHOR / STARDATE / DATE / REVISED. What a file does is said by its opening
+# comment or its module doc, in the present tense.
 #
-# Adapts to repo type via hook-config.sh:
-#   LCARS repo  → STARDATE update (2026.077 format) + LCARS header check
-#   Project repo → ISO date update + **Date** check
-#
-# GO-7: every versioned file with comment support must carry a declarative header.
-# Pass 1: auto-updates date stamps (STARDATE / **Dernière révision** / **Last revised**,
-#         incl. the **Last revised** footer inside Elixir @moduledoc) — accepted convenience.
-# Pass 2: checks header presence only — never auto-fixes missing headers. Two language
-#         regimes by path: runtime code paths (runtime/{lib,test,bin,etc}) use EN
-#         labels (**Last revised**); everything else keeps FR labels.
-#
-# NO RULE FOR `.ex`, and the reason belongs here. A `**Last revised**: <date>` footer required in
-# every @moduledoc would be a mark PASS 1 ABOVE PAINTS ITSELF: a wall checking for its own paint.
-# Measured (2026-08-06): 235 of 235 stamps equalled `git log -1 --format=%cs` for their file —
-# tautologically, since pass 1 rewrites them to $TODAY on the commit that lands them. Nothing else
-# reads the line; it declares not a property of the file but the fact that this hook ran.
-# It is NOT replaced: all 238 `.ex` under lib/ carry a @moduledoc, so any presence marker would be
-# green by construction — the wall `no_check_passes_on_nothing_test` exists to forbid. The Elixir
-# contract is held elsewhere and better: @moduledoc as SSoT, boundary compiling the architecture,
+# NO RULE FOR `.ex` DOCUMENTATION STAMPS. A `**Last revised**: <date>` footer required in every
+# @moduledoc would be a mark pass 1 paints itself: a wall checking for its own paint. The Elixir
+# contract is held elsewhere: @moduledoc as SSoT, boundary compiling the architecture,
 # `mix lcars.topology` refusing map divergence, the contract checks.
 #
 # Install: bash runtime/git-hooks/install-hooks.sh
@@ -51,17 +31,16 @@ STAGED=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
 
 # --- Evidence directories: a captured piece is worth the byte the agent read ---
 # A campaign corpus (a captured SP, a verbatim brief, a replay input) is valuable PRECISELY because
-# it is what the agent read. Inserting four lines of metadata at its top changes what a replay
-# replays: that is falsifying a piece of evidence, not bringing a file into compliance.
+# it is what the agent read. Rewriting its date, or refusing it for the header it carries, changes
+# what a replay replays: that is falsifying a piece of evidence, not bringing a file into compliance.
 #
 # A MARKER rather than a path list, and the reason is that the list cannot be written: a future
-# campaign is not predictable from inside this hook. Every campaign so far went in under
-# `--no-verify`, which does not skip GO-7 for the corpus — it skips EVERY check for EVERY file in
-# that commit. That silent blast radius is the real cost, not the missing header.
+# campaign is not predictable from inside this hook. A commit under `--no-verify` skips EVERY check
+# for EVERY file in that commit: that silent blast radius is what the marker avoids.
 #
-# It covers PASS 1 as well as pass 2, and that is the half a check-only exemption would miss:
-# pass 1 does `sed -i` on date stamps. Exempting the verdict while letting the auto-fix rewrite the
-# piece would protect the file from being refused and not from being altered.
+# It covers PASS 1 as well as pass 2: pass 1 rewrites date stamps. Exempting the verdict while
+# letting the date pass rewrite the piece would protect the file from being refused and not from
+# being altered.
 is_evidence_dir() {
     local d
     d=$(dirname "$1")
@@ -72,20 +51,7 @@ is_evidence_dir() {
     done
 }
 
-# --- Source hook-config.sh for repo type detection ---
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HOOK_CONFIG="$HOOK_DIR/hook-config.sh"
-if [ -f "$HOOK_CONFIG" ]; then
-    # shellcheck source=hook-config.sh
-    source "$HOOK_CONFIG"
-else
-    # shellcheck disable=SC2034  # repli du contrat de `hook-config.sh` : les deux variables
-    #   vont par paire, et `pre-push` (l.52) lit HOOK_REPO_TYPE.
-    HOOK_REPO_TYPE="project"
-    HOOK_DATE_FORMAT="iso"
-fi
-
-# --- Pass 1: Date bookkeeping (metadata update, not a fix) ---
+# --- Pass 1: the documents' revision date (metadata update, not a fix) ---
 #
 # ⚠ CE PASSAGE N'EMBARQUE PAS LE TRAVAIL QUE L'HUMAIN A DELIBEREMENT LAISSE HORS DE L'INDEX.
 # Un `sed -i` sur le fichier de l'ARBRE DE TRAVAIL puis `git add "$file"` le ferait — `git add`
@@ -135,42 +101,30 @@ restage_dated_blob() {
     rm -f "$tmp_old" "$tmp_new"
 }
 
-if [[ "$HOOK_DATE_FORMAT" == "stardate" ]]; then
-    STARDATE=$(date '+%Y.%j')
-    STARDATE_PATTERN="STARDATE: [0-9][0-9][0-9][0-9]\.[0-9][0-9][0-9]"
-    while IFS= read -r file; do
-        [[ -z "$file" || ! -f "$file" ]] && continue
-        is_evidence_dir "$file" && continue
-        restage_dated_blob "$file" "s/$STARDATE_PATTERN/STARDATE: ${STARDATE}/"
-    done <<< "$STAGED"
-else
-    TODAY=$(date '+%Y-%m-%d')
-    while IFS= read -r file; do
-        [[ -z "$file" || ! -f "$file" ]] && continue
-        is_evidence_dir "$file" && continue
-        ext="${file##*.}"
-        case "$ext" in
-            md)
-                # Les deux en-tetes sont exclusifs dans les faits ; les appliquer tous deux est
-                # sans effet sur un fichier qui n'en porte qu'un, et le `cmp` decide. Pas de test
-                # « quelle date porte-t-il » sur l'ARBRE DE TRAVAIL : un fichier dont l'index porte
-                # une vieille date mais l'arbre la bonne ne serait jamais mis a jour. La comparaison
-                # des BLOBS repond a la meme question, sur le bon objet.
-                restage_dated_blob "$file" \
-                    "s/^\(\*\*Dernière révision\*\* : \)[0-9-]*/\1${TODAY}/; s/^\(\*\*Last revised\*\*: \)[0-9-]*/\1${TODAY}/"
-                ;;
-        esac
-    done <<< "$STAGED"
-fi
+TODAY=$(date '+%Y-%m-%d')
+while IFS= read -r file; do
+    [[ -z "$file" || ! -f "$file" ]] && continue
+    is_evidence_dir "$file" && continue
+    case "${file##*.}" in
+        md)
+            # The whole rest of the line, not the date token alone: a revision line is a date, and
+            # what an agent appended to it (tickets, « before, … ») goes with the old date. Only a
+            # line that holds a date (a digit first): a template's `${YEAR}-…` is not one. Les deux
+            # en-tetes sont exclusifs dans les faits ; le `cmp` du blob decide.
+            restage_dated_blob "$file" \
+                "s/^\(\*\*Dernière révision\*\* : \)[0-9].*/\1${TODAY}/; s/^\(\*\*Last revised\*\*: \)[0-9].*/\1${TODAY}/"
+            ;;
+    esac
+done <<< "$STAGED"
 
-# --- Pass 2: GO-7 header check (block only — never auto-fix) ---
+# --- Pass 2: the documents' header present, the code's header absent (block only, never auto-fix) ---
 FAILED=()
 
-# GO-7 exemptions. EVERY clause below must match at least one tracked file. A clause that matches
-# nothing does not exempt anything — it MISLEADS: it reads as covering a class that the wall in fact
-# refuses, and it rots without a sound, because nothing fails when its subject moves or disappears.
-# Two deaths, two remedies: the subject MOVED (correct the pattern), or the
-# subject was REMOVED (delete the clause; an exemption never outlives its subject).
+# Header exemptions for DOCUMENTS. EVERY clause below must match at least one tracked file. A clause
+# that matches nothing does not exempt anything — it MISLEADS: it reads as covering a class that the
+# wall in fact refuses, and it rots without a sound, because nothing fails when its subject moves or
+# disappears. Two deaths, two remedies: the subject MOVED (correct the pattern), or the subject was
+# REMOVED (delete the clause; an exemption never outlives its subject).
 # For a tree that does not exist yet, the mechanism is the `.go7-exempt` MARKER above, which sits
 # next to what it exempts: a path list cannot be written ahead of the campaign it will exempt.
 # `tests/go7_exemptions_alive.bats` holds the property, and refuses an empty pattern set too.
@@ -188,25 +142,64 @@ is_ipc_exception() {
     [[ "$1" == *"project_template/"* ]] && return 0
     # LE PACKAGE SP — hors perimetre par doctrine (`runtime/CLAUDE.md`, §Langue) : « ce n'est ni
     # du code ni de la sortie, c'est un package de configuration [...] il ne se traduit pas, il se
-    # RE-ECRIT ». Un en-tete GO-7 y entrerait dans le contexte injecte a l'agent.
+    # RE-ECRIT ». Un en-tete y entrerait dans le contexte injecte a l'agent.
     #
     [[ "$1" == *"/sp_builder/"*.md ]] && return 0
     [[ "$1" == *"/subagent-templates/"*.md ]] && return 0
     [[ "$1" == *"/modop-bundles/"*"/sp.md" ]] && return 0
+    # LE PROMPT DE L'AGENT D'UNE PROBE, pour la meme raison : `probe/agent/system-prompt.md` est pose
+    # tel quel en `~/.lcars/system-prompt.md` et ajoute au prompt du vendor — un en-tete y entrerait
+    # dans le contexte injecte a l'agent. Son lignage est dit dans `probe/README.md`.
+    [[ "$1" == "probe/agent/"*.md ]] && return 0
+    # LES SEMENCES DU DEPOT DU SYSTEME (`forge-recipe/ops/`) : ce ne sont pas des documents de CE
+    # depot, ce sont les fichiers que la recette POUSSE sur la forge — le README que lit un humain
+    # sur `<org systeme>/_ops`, et celui qu'il lit avant de signer une demande d'outillage. Un
+    # en-tete de lignage LCARS y parlerait d'un depot que ce lecteur-la n'a pas sous les yeux.
+    [[ "$1" == *"/forge-recipe/ops/"*.md ]] && return 0
+    # LES PAGES PUBLIQUES DU DEPOT, et elles seules : le README racine, sa version francaise, et les
+    # pages de `9_Assets/` (le manuel, les certificats). Le visiteur de la forge et le site de l'org
+    # les lisent telles quelles. Un en-tete de lignage y vieillit (sa date de revision) et parle d'un
+    # fonctionnement que son lecteur n'a pas sous les yeux. `docs/*.md` et `CHANGELOG.md` portent le
+    # leur, et restent juges. Clauses de CHEMIN, pas de basename : une branche `README.md)` du `case`
+    # exempterait aussi chaque `runtime/**/README.md`, que la CI juge par ce meme predicat
+    # (`runtime/test/shell_gate.sh`), et ouvrirait ce mur sans bruit. Pas de marqueur `.go7-exempt`
+    # non plus : a la racine il exempterait tout le depot, dans `9_Assets/` aussi `zurp.yml`.
+    [[ "$1" == "README.md" ]] && return 0
+    [[ "$1" == "README.fr.md" ]] && return 0
+    [[ "$1" == "9_Assets/"*.md ]] && return 0
     return 1
 }
 
+# ⚠ `<<<` ET NON `echo | grep -q`. `grep -q` sort a la premiere correspondance ; un `echo` qui
+# n'a pas fini d'ecrire prend alors SIGPIPE, et sous `pipefail` (ce hook, et `shell_gate.sh` qui
+# extrait ce predicat) le tube rend l'echec de l'echo : un en-tete PRESENT lu comme absent, au
+# hasard de l'ordonnanceur (gate du 2026-10-04, `gate-brief-request-section.md`).
 check_md_header() {
     local h
     h=$(head -15 "$1" 2>/dev/null)
-    echo "$h" | grep -qF "**Date**" && return 0
-    echo "$h" | grep -qE "^\s+date:" && return 0
-    echo "$h" | grep -qE "<!--\s*Date\s*:" && return 0
+    grep -qF "**Date**" <<<"$h" && return 0
+    grep -qE "^\s+date:" <<<"$h" && return 0
+    grep -qE "<!--\s*Date\s*:" <<<"$h" && return 0
     return 1
 }
 
-check_source_header() {
-    head -20 "$1" 2>/dev/null | grep -qEi "SOURCE:|AUTHOR:|STARDATE:"
+# True when the file opens on a code header: a comment line, in its first 20, that declares a field
+# git holds. The characters between the comment mark and the field are not letters, so a boxed
+# banner (`#  |  2026  | SOURCE: x`) is one too. `head` d'abord, puis `grep` : l'ordre est celui de
+# la copie de `deploy/gate.sh`, que `deploy/tests/installer_gate.bats` compare a celle-ci
+# instruction par instruction.
+check_code_header() {
+    local h
+    h=$(head -20 "$1" 2>/dev/null)
+    grep -qE '^[[:space:]]*(#|//|--|;)[^A-Za-z]*(SOURCE|AUTHOR|STARDATE|DATE|Date|REVISED):' <<<"$h"
+}
+
+# A file is code by its extension, or, without one, by its shebang.
+is_code_file() {
+    case "${1##*.}" in
+        sh|bash|bats|py|c|h|cpp|hpp|rs|ex|exs|js|ts|yml|yaml|toml|tf|env|manifest) return 0 ;;
+    esac
+    [[ "$(basename "$1")" != *.* ]] && [[ "$(head -c 2 "$1" 2>/dev/null)" == "#!" ]]
 }
 
 # EN-label wall scope: the runtime's code tree. Deliberately NOT covered: fleet
@@ -221,44 +214,35 @@ is_runtime_code_path() {
 
 while IFS= read -r file; do
     [[ -z "$file" || ! -f "$file" ]] && continue
-    # Evidence directories opt out of GO-7 ENTIRELY, every extension: a captured script is as much
-    # a piece as a captured brief, and the source-header rule would falsify it the same way. The
-    # marker is the declaration, and it sits next to what it exempts rather than in this file.
+    # Evidence directories opt out ENTIRELY, every extension: a captured script is as much a piece
+    # as a captured brief, and refusing its header would falsify it the same way. The marker is the
+    # declaration, and it sits next to what it exempts rather than in this file.
     is_evidence_dir "$file" && continue
 
-    ext="${file##*.}"
-    [[ "$ext" == "$(basename "$file")" ]] && continue
-
-    case "$ext" in
-        md)
-            is_ipc_exception "$file" && continue
-            check_md_header "$file" || FAILED+=("$file  ← missing **Date** header")
-            # Language wall: runtime code paths carry EN labels (the doc lineage keeps FR)
-            if is_runtime_code_path "$file" && grep -q '^\*\*Dernière révision\*\*' "$file"; then
-                FAILED+=("$file  ← FR header label under a runtime code path — use **Last revised**: YYYY-MM-DD")
-            fi
-            ;;
-        sh|py|cpp|c|h|hpp)
-            [[ "$(basename "$file")" == "__init__.py" ]] && continue
-            check_source_header "$file" || FAILED+=("$file  ← missing source header (SOURCE:/AUTHOR:/STARDATE:)")
-            ;;
-        *)
-            ;;
-    esac
+    if [[ "${file##*.}" == "md" ]]; then
+        is_ipc_exception "$file" && continue
+        check_md_header "$file" || FAILED+=("$file  ← missing **Date** header")
+        # Language wall: runtime code paths carry EN labels (the doc lineage keeps FR)
+        if is_runtime_code_path "$file" && grep -q '^\*\*Dernière révision\*\*' "$file"; then
+            FAILED+=("$file  ← FR header label under a runtime code path — use **Last revised**: YYYY-MM-DD")
+        fi
+    elif is_code_file "$file"; then
+        check_code_header "$file" && FAILED+=("$file  ← code header (SOURCE:/AUTHOR:/STARDATE:/DATE:/REVISED:) — git holds them")
+    fi
 done <<< "$STAGED"
 
 if [[ ${#FAILED[@]} -gt 0 ]]; then
     echo ""
-    echo "⛔  [pre-commit] GO-7 violation — missing declarative header in:"
+    echo "⛔  [pre-commit] header rule — a document without its header, or code with one:"
     echo ""
     for f in "${FAILED[@]}"; do
         echo "  ✗  $f"
     done
     echo ""
-    echo "  .md (doc lineage)   → add after # Title:  **Date** : YYYY-MM-DD / **Dernière révision** : YYYY-MM-DD / **Statut** / **Référencé par**"
-    echo "  .md (runtime code)  → EN labels:          **Date** : YYYY-MM-DD / **Last revised**: YYYY-MM-DD / **Status** / **Referenced by**"
-    echo "  .ex (runtime lib)   → last line of @moduledoc:  **Last revised**: YYYY-MM-DD   (or @moduledoc false)"
-    echo "  source (.sh/.py/…)  → add LCARS STARDATE/AUTHOR/STATUS block at file top"
+    echo "  .md (doc lineage)   → after # Title:  **Date** : YYYY-MM-DD / **Dernière révision** : YYYY-MM-DD / **Statut** / **Référencé par**"
+    echo "  .md (runtime code)  → EN labels:      **Date** : YYYY-MM-DD / **Last revised**: YYYY-MM-DD / **Status** / **Referenced by**"
+    echo "  code                → NO header: drop the SOURCE/AUTHOR/DATE lines, keep what the file does as a plain comment;"
+    echo "                        the date and the author are git's, the why of a change is the commit message"
     echo ""
     echo "  Bypass (not recommended): git commit --no-verify"
     echo ""

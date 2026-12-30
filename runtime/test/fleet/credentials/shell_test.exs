@@ -18,6 +18,7 @@ defmodule Fleet.Credentials.ShellTest do
     test "malformed env (non-list OR non-string tuple) → {:error, {:bad_opt, {:env, _}}}" do
       assert {:error, {:bad_opt, {:env, _}}} = Shell.run("sh", ["-c", "true"], env: "PATH=/")
       assert {:error, {:bad_opt, {:env, _}}} = Shell.run("sh", ["-c", "true"], env: [{"K", 1}])
+      assert {:error, {:bad_opt, {:env, _}}} = Shell.run("sh", ["-c", "true"], env: [{"K", nil}])
     end
 
     test "non-string cd → {:error, {:bad_opt, {:cd, _}}}" do
@@ -136,6 +137,15 @@ defmodule Fleet.Credentials.ShellTest do
       assert String.trim(out) == "xyz"
     end
 
+    test "run/3 with a false value removes an inherited variable" do
+      assert is_binary(System.get_env("HOME"))
+
+      assert {:ok, {out, 0}} =
+               Shell.run("sh", ["-c", "echo ${HOME-removed}"], env: [{"HOME", false}])
+
+      assert String.trim(out) == "removed"
+    end
+
     @tag :tmp_dir
     test "a detached DESCENDANT is killed at timeout (process-GROUP, not just the top-level)", %{
       tmp_dir: tmp
@@ -175,8 +185,150 @@ defmodule Fleet.Credentials.ShellTest do
       on_exit(fn -> System.cmd("kill", ["-KILL", desc_pid], stderr_to_stdout: true) end)
     end
 
+    # The pids are written to a temporary file then renamed: the file is never seen empty. The
+    # sleeps end by themselves if a witness fails, so no cleanup signals a pid that may be reused.
+    @publish_pids ~S(echo "$$ $!" > "$PIDFILE.tmp"; mv "$PIDFILE.tmp" "$PIDFILE")
+
+    @tag :tmp_dir
+    test "the command and its descendant die with the process waiting for it (a pod killed during a clone)",
+         %{tmp_dir: tmp} do
+      # The 30-second deadline never fires here: only the death of the waiting process can end
+      # the command before it, so a surviving pid is an orphan, not a slow teardown. Only this
+      # host's setsid form runs here (exec in place or fork, see 6-031); in both, setsid(2) makes
+      # the guard the leader whose group the watcher names.
+      pid_file = Path.join(tmp, "pids")
+      waiter = spawn_waiter("sleep 30 & " <> @publish_pids <> "; wait", pid_file)
+
+      [command, descendant] = published_pids(pid_file)
+      Process.exit(waiter, :kill)
+
+      for pid <- [command, descendant] do
+        assert eventually_dead_os_pid?(pid, 80),
+               "pid #{pid} outlives the process that waited for it — an orphan keeps writing " <>
+                 "where the next pod will work. /proc state: #{inspect(OsProbe.state(pid))}"
+      end
+    end
+
+    @tag :tmp_dir
+    test "a descendant that still holds the output dies with the process waiting for it", %{
+      tmp_dir: tmp
+    } do
+      # The command has ended; its descendant keeps the port's output open, so the wait goes on.
+      pid_file = Path.join(tmp, "pids")
+      waiter = spawn_waiter("sleep 30 & " <> @publish_pids, pid_file)
+
+      [_command, descendant] = published_pids(pid_file)
+      Process.exit(waiter, :kill)
+
+      assert eventually_dead_os_pid?(descendant, 80),
+             "the descendant (pid #{descendant}) outlives the process that waited for it. " <>
+               "/proc state: #{inspect(OsProbe.state(descendant))}"
+    end
+
+    @tag :tmp_dir
+    test "a descendant left in the group after the command ended does not outlive the port", %{
+      tmp_dir: tmp
+    } do
+      pid_file = Path.join(tmp, "pids")
+
+      assert {:ok, {"", 0}} =
+               Shell.run(
+                 "/bin/sh",
+                 ["-c", "sleep 30 >/dev/null 2>&1 & " <> @publish_pids],
+                 timeout_ms: 5_000,
+                 env: [{"PIDFILE", pid_file}]
+               )
+
+      [_command, descendant] = published_pids(pid_file)
+
+      assert eventually_dead_os_pid?(descendant, 80),
+             "the descendant (pid #{descendant}) outlives a command that returned. " <>
+               "/proc state: #{inspect(OsProbe.state(descendant))}"
+    end
+
+    @tag :tmp_dir
+    test "a script's cleanup trap runs when the process waiting for it dies (TERM before KILL)",
+         %{tmp_dir: tmp} do
+      pid_file = Path.join(tmp, "pids")
+      cleaned = Path.join(tmp, "cleaned")
+
+      script =
+        ~S(trap 'echo done > "$CLEANED"' EXIT; sleep 30 & ) <> @publish_pids <> "; wait"
+
+      waiter =
+        spawn(fn ->
+          Shell.run("/bin/bash", ["-c", script],
+            timeout_ms: 30_000,
+            env: [{"PIDFILE", pid_file}, {"CLEANED", cleaned}]
+          )
+        end)
+
+      _ = published_pids(pid_file)
+      Process.exit(waiter, :kill)
+
+      assert eventually(fn -> File.exists?(cleaned) end, 80),
+             "the script was killed without TERM: its cleanup (temporary files, a half-made " <>
+               "swap) never ran"
+    end
+
+    @tag :tmp_dir
+    test "a script's cleanup trap runs when the deadline ends it (TERM before KILL)", %{
+      tmp_dir: tmp
+    } do
+      cleaned = Path.join(tmp, "cleaned")
+
+      assert {:error, {:timeout, 500}} =
+               Shell.run("/bin/bash", ["-c", ~S(trap 'echo done > "$CLEANED"' EXIT; sleep 30)],
+                 timeout_ms: 500,
+                 env: [{"CLEANED", cleaned}]
+               )
+
+      assert eventually(fn -> File.exists?(cleaned) end, 80),
+             "the deadline killed the script without TERM: its cleanup never ran"
+    end
+
+    @tag :tmp_dir
+    test "after a normal end nothing of the group remains, the guard's watcher included", %{
+      tmp_dir: tmp
+    } do
+      # Field 5 of /proc/self/stat is the process group: the guard's, which the command shares.
+      pgid_file = Path.join(tmp, "pgid")
+
+      assert {:ok, {"", 0}} =
+               Shell.run("/bin/sh", ["-c", ~S(cut -d' ' -f5 /proc/self/stat > "$PGIDFILE")],
+                 env: [{"PGIDFILE", pgid_file}]
+               )
+
+      pgid = pgid_file |> File.read!() |> String.trim()
+
+      assert eventually(fn -> group_members(pgid) == [] end, 80),
+             "processes of group #{pgid} outlive a command that returned: " <>
+               inspect(group_members(pgid))
+    end
+
+    test "the command does not inherit SIGINT or SIGQUIT ignored from the guard" do
+      assert {:ok, {out, 0}} = Shell.run("grep", ["SigIgn", "/proc/self/status"])
+      [_, mask] = String.split(String.trim(out), ~r/\s+/)
+      {ignored, ""} = Integer.parse(mask, 16)
+
+      # Bit n-1 stands for signal n: SIGINT is 2, SIGQUIT is 3.
+      assert Bitwise.band(ignored, 0b110) == 0,
+             "the command runs with SIGINT/SIGQUIT ignored (SigIgn #{mask})"
+    end
+
+    test "the command reads /dev/null, never the port's stdin" do
+      assert {:ok, {"", 0}} = Shell.run("cat", [], timeout_ms: 5_000)
+    end
+
+    test "a command killed by a signal keeps its 128+n status through the guard" do
+      # The output is the command's alone: no job report from the guard's shell joins it.
+      assert {:ok, {"err\n", 143}} =
+               Shell.run("sh", ["-c", "echo err >&2; kill -TERM $$"], timeout_ms: 5_000)
+    end
+
     test "6-031: apres `setsid`, le chef de groupe est os_pid OU son unique enfant — jamais ni l'un ni l'autre" do
-      # Driver behaviour varies: setsid may exec as leader or fork a child leader.
+      # Driver behaviour varies: setsid may exec as leader or fork a child leader. Either way
+      # what setsid runs leads its group: the guard's `kill -- -$$` names the whole group.
       # Assert the disjunction on this host rather than assuming os_pid is always the PGID.
       setsid = System.find_executable("setsid")
       assert setsid, "setsid absent : la precondition de run/3 n'est pas tenue ici"
@@ -309,4 +461,40 @@ defmodule Fleet.Credentials.ShellTest do
   # kill -0 also succeeds for zombies; OsProbe distinguishes them from running processes,
   # including containers whose PID 1 does not reap orphans.
   defp eventually_dead_os_pid?(pid, tries), do: OsProbe.eventually_dead?(pid, tries)
+
+  # A process that waits for a `/bin/sh -c script` with a deadline longer than any witness.
+  defp spawn_waiter(script, pid_file) do
+    spawn(fn ->
+      Shell.run("/bin/sh", ["-c", script], timeout_ms: 30_000, env: [{"PIDFILE", pid_file}])
+    end)
+  end
+
+  # Live members of a process group, zombies excluded. Linux stat fields after the last ')' are
+  # state, ppid, pgrp: the command name before it may hold spaces.
+  defp group_members(pgid) do
+    for pid <- File.ls!("/proc"),
+        Regex.match?(~r/^\d+$/, pid),
+        {:ok, stat} <- [File.read("/proc/#{pid}/stat")],
+        [state, _ppid, pgrp | _] = stat |> String.split(")") |> List.last() |> String.split(),
+        pgrp == pgid and state != "Z",
+        do: pid
+  end
+
+  defp published_pids(pid_file) do
+    assert eventually(fn -> File.exists?(pid_file) end, 100),
+           "the command should have started and published its pids"
+
+    pid_file |> File.read!() |> String.split()
+  end
+
+  defp eventually(check, tries) when tries > 0 do
+    if check.() do
+      true
+    else
+      Process.sleep(50)
+      eventually(check, tries - 1)
+    end
+  end
+
+  defp eventually(_check, _tries), do: false
 end

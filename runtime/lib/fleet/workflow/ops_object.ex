@@ -15,6 +15,7 @@ defmodule Fleet.Workflow.OpsObject do
 
   require Logger
 
+  alias Fleet.Credentials.{ForgeIdentity, RoleIdentity}
   alias Fleet.Workflow.Git
 
   # The ONLY site that knows where ops publishes (F-15). Callers say `push: :ops`.
@@ -22,14 +23,24 @@ defmodule Fleet.Workflow.OpsObject do
 
   @doc """
   Writes content at ref under work_dir and returns {:ok, sha, push_state}.
-  Paths are joined without containment checks. Materialization requires :label;
-  :author defaults to ForgeIdentity's system identity. Optional :push accepts :ops
-  (origin, ops) or {remote, refspec}.
+  Paths are joined without containment checks. Materialization requires :label.
+  Optional :push accepts :ops (origin, ops) or {remote, refspec}.
+
+  Two identities sign the commit. The committer is always the system
+  (ForgeIdentity.system_identity/0): the system alone writes and pushes ops. The author is who
+  wrote the content: `:author_role` (a `Fleet.CapProfile.role_ref/0`) names the role's forge
+  account, `{login, login@lcars.local}`, the identity the forge knows it by; otherwise `:author`
+  ({name, email}), otherwise the system. A role that does not resolve still archives, under the
+  system author, with a warning: an archive never fails over its author.
 
   :pushed means Git.push returned success; :local_only means a push error was
   returned, not proof that nothing reached the remote. :not_requested also covers
   an idempotent hit that skipped a requested push. Local file/Git errors propagate;
   invalid options can raise. This function does not verify remote reachability.
+
+  `push_on_hit: true` pushes on an idempotent hit too: a writer that retries an object whose
+  first push failed (`:local_only`) finds it committed already, and only the push is left to do
+  (`Fleet.Workflow.SessionCostWriter`, whose record counts as written once pushed).
   """
   @type push_state :: :pushed | :local_only | :not_requested
 
@@ -48,7 +59,7 @@ defmodule Fleet.Workflow.OpsObject do
         # Disk equality alone can describe a write left behind by a failed commit.
         # Verify bytes in history before citing a SHA. A hit skips publication.
         case committed_sha(work_dir, ref, content) do
-          {:ok, sha} -> {:ok, sha, :not_requested}
+          {:ok, sha} -> {:ok, sha, hit_push(work_dir, opts)}
           :not_committed -> materialize(work_dir, abs, ref, content, opts)
         end
 
@@ -56,6 +67,15 @@ defmodule Fleet.Workflow.OpsObject do
         materialize(work_dir, abs, ref, content, opts)
     end
   end
+
+  @doc """
+  The `:author_role` of a role of project `repo`: its forge key (`Fleet.Catalogue.role_key/2`),
+  as the forge signs that role's reviews. A non-binary role gives nil, which `commit_object/4`
+  treats as an unresolved author (system author, a warning) rather than a failed write.
+  """
+  @spec author_role(String.t() | nil, term()) :: Fleet.CapProfile.role_ref() | nil
+  def author_role(repo, role) when is_binary(role), do: Fleet.Catalogue.role_key(repo, role)
+  def author_role(_repo, _role), do: nil
 
   # Bounded post-timeout history readback.
   @readback_history_depth 50
@@ -113,21 +133,56 @@ defmodule Fleet.Workflow.OpsObject do
   end
 
   defp commit_opts(work_dir, ref, opts) do
-    # ForgeIdentity is the single source for default system author.
-    %{name: sys_name, email: sys_email} = Fleet.Credentials.ForgeIdentity.system_identity()
-    {name, email} = Keyword.get(opts, :author, {sys_name, sys_email})
+    # ForgeIdentity is the single source for the system identity, committer of every object.
+    %{name: sys_name, email: sys_email} = ForgeIdentity.system_identity()
+    {name, email} = author(ref, opts, {sys_name, sys_email})
     label = Keyword.fetch!(opts, :label)
 
     %{
       workspace: work_dir,
       author_name: name,
       author_email: email,
-      committer_name: name,
-      committer_email: email,
+      committer_name: sys_name,
+      committer_email: sys_email,
       message: "#{label}: #{ref}",
       # Stage this object; any unrelated pre-staged paths still join the commit.
       add_paths: [ref]
     }
+  end
+
+  defp author(ref, opts, system) do
+    case Keyword.fetch(opts, :author_role) do
+      {:ok, role_ref} -> role_author(ref, role_ref, system)
+      :error -> Keyword.get(opts, :author, system)
+    end
+  end
+
+  defp role_author(ref, role_ref, system) do
+    case login_of(role_ref) do
+      {:ok, login} when is_binary(login) and login != "" ->
+        {login, ForgeIdentity.forge_email(login)}
+
+      other ->
+        Logger.warning(
+          "OpsObject: author of #{ref} NOT resolved (role #{inspect(role_ref)}: " <>
+            "#{inspect(other)}) — archived under the system author"
+        )
+
+        system
+    end
+  end
+
+  # forge_login raises on a malformed role: rescued, since an author question never fails a write.
+  defp login_of(role_ref) do
+    RoleIdentity.login(role_ref)
+  rescue
+    e -> {:error, {:raised, Exception.message(e)}}
+  end
+
+  defp hit_push(work_dir, opts) do
+    if Keyword.get(opts, :push_on_hit, false),
+      do: maybe_push(work_dir, opts),
+      else: :not_requested
   end
 
   # Push errors keep local success; future publication depends on a later successful push.

@@ -99,4 +99,44 @@ defmodule Fleet.Forge.Client.Merge405Test do
 
     assert posts() == 3
   end
+
+  # cyclops, 2026-10-23: Gitea re-checks every open PR after a push to its base, and reads
+  # `mergeable: false` meanwhile; a PR tested right after a sister landed went to a conflict pass.
+  test "« not mergeable » that settles to mergeable within the delay is retried, not a block" do
+    defmodule Settling do
+      @moduledoc false
+      @behaviour Plug
+      @impl Plug
+      def init(o), do: o
+      @impl Plug
+      def call(conn, _) do
+        send(self(), {:hit, conn.method, conn.request_path})
+        reads = Process.get(:pr_reads, 0)
+
+        {status, body} =
+          case conn.method do
+            "POST" ->
+              {405, %{"message" => "Please try again later"}}
+
+            "GET" ->
+              Process.put(:pr_reads, reads + 1)
+              {200, %{"mergeable" => reads > 0, "state" => "open", "merged" => false}}
+          end
+
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.send_resp(status, JSON.encode!(body))
+      end
+    end
+
+    assert {:error, {:http, 405, _}} =
+             ForgeClient.merge_pr("fleet/p", 24,
+               base_url: "http://fake.test",
+               token: "t",
+               merge_retry_delay_ms: 0,
+               req_options: [plug: {Settling, nil}]
+             )
+
+    assert posts() == 3
+  end
 end

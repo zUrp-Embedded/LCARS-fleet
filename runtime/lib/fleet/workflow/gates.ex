@@ -8,6 +8,8 @@ defmodule Fleet.Workflow.Gates do
     returns `{:human_approval, reason}`; otherwise returns `:pass`.
   * Missing or nil `"gate"`: returns `:pass`. Other gate shapes return `{:fail, reason}`.
 
+  An unsatisfied rule fails with a reason that quotes every rule left unsatisfied, by its text.
+
   Rule semantics, including malformed-comparison fallback, belong to `Gates.Predicate`.
   Non-map steps are outside this contract. `Pilot.StepRunConsumer` owns dispatch,
   verdict waiting and rework; this evaluator neither spawns pods nor returns `:retry`.
@@ -32,15 +34,13 @@ defmodule Fleet.Workflow.Gates do
   # Check element types first to distinguish malformed cards from unsatisfied rules.
   defp eval_by_type(%{"gate" => %{"type" => "hard", "rules" => rules}}, outputs, _ctx)
        when is_list(rules) and rules != [] do
-    cond do
-      not Enum.all?(rules, &is_binary/1) ->
-        {:fail, "malformed hard gate: `rules` must be a list of strings (shape rejected)"}
-
-      Enum.all?(rules, &Predicate.eval?(&1, outputs)) ->
-        :pass
-
-      true ->
-        {:fail, "hard gate: unsatisfied string rule(s)"}
+    if Enum.all?(rules, &is_binary/1) do
+      case unsatisfied(rules, outputs) do
+        [] -> :pass
+        failed -> {:fail, "hard gate: " <> unsatisfied_reason(failed)}
+      end
+    else
+      {:fail, "malformed hard gate: `rules` must be a list of strings (shape rejected)"}
     end
   end
 
@@ -72,16 +72,26 @@ defmodule Fleet.Workflow.Gates do
 
   # Unsatisfied rules fail; approval is a distinct escalation, never self-approval.
   defp eval_terminal_string(rules, gate, outputs) do
-    cond do
-      not Enum.all?(rules, &Predicate.eval?(&1, outputs)) ->
-        {:fail, "terminal gate: unsatisfied string rule(s)"}
-
-      Map.get(gate, "human_approval_required", false) ->
-        {:human_approval,
-         "terminal gate: human_approval_required — human sign-off required (arch escalation)"}
-
-      true ->
-        :pass
+    case unsatisfied(rules, outputs) do
+      [] -> terminal_approval(gate)
+      failed -> {:fail, "terminal gate: " <> unsatisfied_reason(failed)}
     end
   end
+
+  defp terminal_approval(gate) do
+    if Map.get(gate, "human_approval_required", false) do
+      {:human_approval,
+       "terminal gate: human_approval_required — human sign-off required (arch escalation)"}
+    else
+      :pass
+    end
+  end
+
+  defp unsatisfied(rules, outputs), do: Enum.reject(rules, &Predicate.eval?(&1, outputs))
+
+  # The failed rules by their text: a producer bounced by a gate learns what it did not meet.
+  defp unsatisfied_reason([rule]), do: "unsatisfied string rule `#{rule}`"
+
+  defp unsatisfied_reason(rules),
+    do: "unsatisfied string rules " <> Enum.map_join(rules, ", ", &"`#{&1}`")
 end

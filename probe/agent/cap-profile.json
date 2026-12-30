@@ -1,0 +1,22 @@
+{
+  "api_version": "lcars/v2.5",
+  "kind": "CapabilityProfile",
+  "metadata": {"name": "probe"},
+  "spec": {
+    "invocation": {
+      "permission_mode": "bypassPermissions",
+      "remote_control": true,
+      "system_prompt_mode": "append"
+    },
+    "scope": {
+      "allowedTools": [
+        "mcp__probe__lire_depot",
+        "mcp__probe__forge_joignable",
+        "mcp__probe__mesure",
+        "mcp__probe__environnement"
+      ],
+      "disallowedTools": [],
+      "fleet_tools": false
+    }
+  }
+}

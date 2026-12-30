@@ -6,6 +6,7 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.ReworkBudgetDispatchTest do
   # Serial: DispatcherBench uses shared role-token files; parallel safety is not established here.
   use ExUnit.Case, async: false
 
+  alias Fleet.Forge.Protocol
   alias Fleet.Pilot.StepDispatcher
 
   import Fleet.Pilot.DispatcherBench
@@ -176,6 +177,134 @@ defmodule Fleet.Pilot.StepDispatcher.ReviewLifecycle.ReworkBudgetDispatchTest do
 
       assert {:ok, {:spawned, "lordzurp-lcars-test-engineer", "engineer"}} =
                StepDispatcher.dispatch_review(pr, opts)
+    end
+  end
+
+  # The thread of issue 42 as the forge lists it, served over HTTP to the real client (the bench's
+  # `_test_publish_forge`), the system account `lcars-bot`. Budget 2 (card "g"): six refusals on
+  # one base exhaust it.
+  defmodule ThreadPlug do
+    @moduledoc false
+    @behaviour Plug
+
+    @impl Plug
+    def init(thread), do: thread
+
+    @impl Plug
+    def call(conn, thread) do
+      conn
+      |> Plug.Conn.put_resp_header("content-type", "application/json")
+      |> Plug.Conn.send_resp(200, JSON.encode!(thread))
+    end
+  end
+
+  defp thread_forge(thread),
+    do: [
+      base_url: "http://bench.test",
+      token: "bench-token",
+      forge_bot_login: "lcars-bot",
+      req_options: [plug: {ThreadPlug, thread}]
+    ]
+
+  defp refused(base),
+    do: %{
+      "user" => %{"login" => "lcars-bot"},
+      "body" => "⚠ Publication du livrable REFUSÉE.\n\n" <> Protocol.publish_fail_marker(42, base)
+    }
+
+  defp published(sha),
+    do: %{
+      "user" => %{"login" => "lcars-bot"},
+      "body" => "✓ Livrable publié.\n\n" <> Protocol.publish_ok_marker(42, sha)
+    }
+
+  @base "daac6f93932a0000000000000000000000000000"
+  @head "c7a13694f0000000000000000000000000000000"
+
+  defp six_refusals, do: List.duplicate(refused(@base), 6)
+
+  defp review_red(thread) do
+    dispatch_opts(
+      forge_opts: [
+        _test_verdicts: %{"qualifier" => :changes_requested},
+        _test_route: {:ok, {"g", "build"}},
+        _test_rework_rounds: {:ok, 1},
+        _test_publish_forge: thread_forge(thread)
+      ]
+    )
+  end
+
+  defp ci_red(thread) do
+    dispatch_opts(
+      forge_opts: [
+        _test_verdicts: %{"qualifier" => :approved, "reviewer" => :approved},
+        _test_merge_result: {:error, {:http, 405, "policy"}},
+        _test_pull: %{
+          "number" => 6,
+          "state" => "open",
+          "draft" => false,
+          "mergeable" => true,
+          "head" => %{"sha" => "abcdef0123456789abcdef0123456789abcdef01"}
+        },
+        _test_rerequested: [],
+        _test_route: {:ok, {"g", "build"}},
+        _test_ci: :failure,
+        _test_ci_reworks: {:ok, 0},
+        _test_publish_forge: thread_forge(thread)
+      ]
+    )
+  end
+
+  defp ci_pr, do: pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}], "number" => 6})
+
+  describe "a publication that succeeded closes the publish-failure series (#514)" do
+    test "six refusals, then a publication: a review red reworks, no publish-brake escalation" do
+      pr = pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}]})
+      opts = review_red(six_refusals() ++ [published(@head)])
+
+      assert {:ok, {:spawned, "lordzurp-lcars-test-engineer", "engineer"}} =
+               StepDispatcher.dispatch_review(pr, opts)
+    end
+
+    test "six refusals, then a publication: a CI red reworks, no publish-brake escalation" do
+      opts = ci_red(six_refusals() ++ [published(@head)])
+
+      assert {:ok, _} = StepDispatcher.dispatch_review(ci_pr(), opts)
+
+      assert_received {:spawned, _issue, _opts}
+      assert_received {:ci_rework_marked, 42}
+    end
+
+    test "six refusals and no publication after them: the brake escalates as before" do
+      pr = pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}]})
+
+      assert {:skipped, {:publish_brake_escalated, 6}} =
+               StepDispatcher.dispatch_review(pr, review_red(six_refusals()))
+
+      refute_received {:spawned, _, _}
+
+      assert {:skipped, {:publish_brake_escalated, 6}} =
+               StepDispatcher.dispatch_review(ci_pr(), ci_red(six_refusals()))
+
+      refute_received {:spawned, _, _}
+    end
+
+    test "refusals after the last publication count, and beyond the budget they escalate" do
+      pr = pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}]})
+      thread = six_refusals() ++ [published(@head)] ++ List.duplicate(refused(@head), 3)
+
+      assert {:skipped, {:publish_brake_escalated, 6}} =
+               StepDispatcher.dispatch_review(pr, review_red(thread))
+
+      refute_received {:spawned, _, _}
+    end
+
+    test "a publish-ok marker another account posted does not close the series" do
+      pr = pr(%{"requested_reviewers" => [%{"login" => "Qualifier"}]})
+      forged = put_in(published(@head), ["user", "login"], "someone")
+
+      assert {:skipped, {:publish_brake_escalated, 6}} =
+               StepDispatcher.dispatch_review(pr, review_red(six_refusals() ++ [forged]))
     end
   end
 end

@@ -20,6 +20,8 @@ defmodule Fleet.Forge do
       Fleet.FindingsWire,
       Fleet.EnvParse,
       Fleet.Opts,
+      # A role's account depends on its project's catalogue, the repository's org.
+      Fleet.Catalogue,
       Fleet.Credentials,
       Fleet.Workflow,
       Fleet.Event,
@@ -39,7 +41,11 @@ defmodule Fleet.Forge do
       # Captured responses in test/fixtures/forge/ anchor those accessors and contract checks.
       Payload,
       # Shared spacing policy for callers writing to the forge.
-      WriteSpacing
+      WriteSpacing,
+      # A green ci_trial run of ci.yml standing for its commit's PR CI (the gate, the PR opening).
+      TrialProof,
+      # A ticket's trial branches, deleted when it closes or retires.
+      TrialBranches
     ]
 
   @finch_name Fleet.Forge.Finch

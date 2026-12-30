@@ -12,10 +12,13 @@ defmodule Fleet.Workflow.Provenance do
   other attributes change. Issue names use only seven SHA characters and can collide.
   """
 
+  alias Fleet.PodRepo.Fetch
   # Serialize cooperating brief and provenance writes to shared ops worktrees.
   alias Fleet.Workflow.OpsObjectSync
 
   @build_type "lcars-fleet-pipeline"
+  # Reading the subject's branch moves no object.
+  @subject_timeout_ms 30_000
 
   @type attrs :: %{
           required(:livrable_sha) => String.t(),
@@ -37,22 +40,27 @@ defmodule Fleet.Workflow.Provenance do
   when issue is an integer, otherwise the full livrable_sha, under provenance/.
 
   Requires a nonempty binary livrable_sha without /, backslash or ..; this is not
-  SHA validation. Optional :subject_workspace checks whether Git can resolve it
-  as a local commit, not ancestry, branch reachability or remote publication.
-  Nil skips that check. Other options pass through to OpsObject (author, push).
-  Returned file/Git/serialization errors propagate; malformed arguments can raise.
+  SHA validation. Options :subject_forge (the forge repository URL) and :subject_branch check,
+  together, that the subject is the head of that branch on the forge: the forge's branch is read
+  from an engine quarantine (`Fleet.PodRepo.Fetch.forge_branch_head/4`), never in the producer's
+  tree — `{:subject_unreachable, forge, branch}` when it is another commit or no branch,
+  `{:subject_unverifiable, reason}` when it cannot be read. Without :subject_forge the check is
+  skipped: a caller that attests a published commit passes both. Other options pass through to
+  OpsObject (author, push). Returned file/Git/serialization errors propagate; malformed arguments
+  can raise.
   """
   @spec emit(Path.t(), attrs(), keyword()) ::
           {:ok, %{path: String.t(), ref: String.t()}} | {:error, term()}
   def emit(work_dir, %{livrable_sha: livrable_sha} = attrs, opts \\ [])
       when is_binary(work_dir) and is_binary(livrable_sha) and livrable_sha != "" do
-    {subject_workspace, opts} = Keyword.pop(opts, :subject_workspace)
+    {subject_forge, opts} = Keyword.pop(opts, :subject_forge)
+    {subject_branch, opts} = Keyword.pop(opts, :subject_branch)
 
     # Refuse separators before Layout derives a filename; do not silently sanitize the anchor.
     if safe_path_segment?(livrable_sha) do
       ref = Fleet.Layout.provenance_ref(statement_name(livrable_sha, attrs))
 
-      with :ok <- subject_reachable(subject_workspace, livrable_sha),
+      with :ok <- subject_on_forge(subject_forge, subject_branch, livrable_sha),
            {:ok, json} <- encode(statement(attrs)),
            {:ok, _commit_sha, _push} <-
              OpsObjectSync.commit_object(
@@ -72,17 +80,23 @@ defmodule Fleet.Workflow.Provenance do
   # Path-SAFE segment for the provenance filename (BND-120): no separator, no traversal.
   defp safe_path_segment?(s), do: not String.contains?(s, ["/", "\\", ".."])
 
-  # Optional local commit resolution. Git nonzero exits also map to unreachable;
-  # this neither fetches the subject nor proves a publication happened.
-  defp subject_reachable(nil, _sha), do: :ok
+  # The subject was published when the branch it was pushed to points at it on the forge.
+  defp subject_on_forge(nil, _branch, _sha), do: :ok
 
-  defp subject_reachable(workspace, sha) when is_binary(workspace) do
-    case Fleet.Workflow.Git.commit_exists?(workspace, sha) do
-      {:ok, true} -> :ok
-      {:ok, false} -> {:error, {:subject_unreachable, workspace}}
+  defp subject_on_forge(forge_url, branch, sha) when is_binary(forge_url) and is_binary(branch) do
+    Fetch.scratch_root()
+    |> Fetch.with_quarantine(
+      &Fetch.forge_branch_head(&1, forge_url, branch, timeout_ms: @subject_timeout_ms)
+    )
+    |> case do
+      {:ok, ^sha} -> :ok
+      {:ok, _other_or_none} -> {:error, {:subject_unreachable, forge_url, branch}}
       {:error, reason} -> {:error, {:subject_unverifiable, reason}}
     end
   end
+
+  defp subject_on_forge(forge_url, branch, _sha),
+    do: {:error, {:subject_unverifiable, {:bad_opt, {:subject_branch, branch, forge_url}}}}
 
   @doc "The in-toto Statement (JSON-able map) — pure, no I/O (testable + reusable)."
   @spec statement(attrs()) :: map()
@@ -146,7 +160,7 @@ defmodule Fleet.Workflow.Provenance do
   @doc """
   Encodes statement/1 as pretty JSON with a trailing newline, without writing.
   The deliverable publisher can store these bytes in a Git object. Encoding failures
-  return :provenance_encode_failed; this path does not check local commit existence.
+  return :provenance_encode_failed; this path does not check the subject on the forge.
   """
   @spec statement_json(attrs()) :: {:ok, String.t()} | {:error, term()}
   def statement_json(%{livrable_sha: sha} = attrs) when is_binary(sha) and sha != "",

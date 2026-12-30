@@ -1,0 +1,104 @@
+---
+import Site from '../../layouts/Site.astro';
+import SectionHead from '../../components/SectionHead.astro';
+const sections = [{ id: 'poser', label: 'Setting up LCARS' }, { id: 'projet', label: 'Bringing in a project' }, { id: 'etendre', label: 'Extending the catalogue' }];
+---
+<Site title="LCARS — Getting started" current="/en/getting-started/" sections={sections}>
+
+    <header class="head">
+      <div class="elbow" aria-hidden="true"></div>
+      <div>
+        <div class="caps" aria-hidden="true"><i></i><i></i><i></i></div>
+        <p class="eyebrow">Getting started</p>
+        <h1>One command, your forge,<br>and <em>your repositories at home</em>.</h1>
+        <p class="lede">LCARS runs on your own machines, in a container or in the system, against a
+        forge that belongs to you. There is no LCARS service to subscribe to, no repository to
+        upload. One account is required elsewhere: your Anthropic account, because the agents are
+        <b>Claude Code</b> processes — they work on that account and consume its tokens. Nothing
+        goes to a third-party forge without a move from <b>you</b> — and this page ends on how to
+        add your own rules to the system.</p>
+        <p class="sig">the forge, you bring it, or the installer brings up a <b>disposable</b> one to
+        try things out · yours stays yours, with your accounts and your rights</p>
+      </div>
+    </header>
+
+    <section id="poser">
+      <SectionHead id="poser" title="Setting up LCARS" cap="three steps, in this order" />
+      <p class="intro">Installing takes one command, pulled from a published release. The real
+      move is the second one: choosing the forge — yours, by its address and a token, or a
+      disposable bench the installer brings up itself. Without a forge, LCARS starts and tells you
+      so plainly — it simulates nothing.</p>
+      <div class="ladder">
+        <div class="step"><div class="k" style="background:var(--amber)"><b>1</b><i>the installer</i></div>
+          <div class="t"><b>You run the installer</b>
+            <span>One command, two modes: in a container, or into the system
+            (<code>--workstation</code>). The installer measures the machine, shows what it is
+            going to install and stops before changing it. Inside: the engine, the consoles, and the
+            tools the agents need. In a container, you get in over SSH <b>as yourself</b> — the
+            agents work with your rights, never with more.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--blue)"><b>2</b><i>the forge</i></div>
+          <div class="t"><b>You plug in yours, or a bench</b>
+            <span>A URL and a token: LCARS connects to the forge you already run. To try things out,
+            <code>--bench</code> brings up a disposable Gitea forge next to it, with its CI runner
+            and its accounts, on your local network. Either way, your repositories live on a forge
+            of your own.</span></div></div>
+        <div class="step"><div class="k" style="background:var(--green)"><b>3</b><i>the proof</i></div>
+          <div class="t"><b>You ask for a diagnostic</b>
+            <span>One command probes the install and returns a state per point. It never says
+            “all is well” overall: it names what it measured, and what it <b>could not</b>
+            measure.</span></div></div>
+      </div>
+      <p class="note">Nothing is irreversible: the container is destroyed and rebuilt without
+      touching your forge, which lives next to it and keeps everything.</p>
+      <p class="note">Other machines on the local network — Linux, Mac, Windows — can become
+      <b>probes</b>: an agent runs there, driven by the architects. Each one enrols with a code
+      requested from LCARS, and a supervisor keeps its agent alive.</p>
+    </section>
+
+    <section id="projet">
+      <SectionHead id="projet" title="Bringing in a project" cap="new or existing, same door" />
+      <p class="intro">You ask the architect to take on a project. It creates what is needed on
+      the forge, prepares its branches — the code one, which leaves, and the workshop one, which
+      never leaves — and sets the protections that stop an agent from merging on its own. A
+      repository that already exists comes in through the same door, without rewriting its
+      history.</p>
+      <div class="two">
+        <div class="tile"><b>You choose the project's card</b>
+          <span>It is the only truly structuring choice, and it is yours: the architect shows you
+          the catalogue's cards, you take one. It decides who judges, whether CI blocks, and how
+          many times the work goes round again — and it is written into the project's
+          repository.</span></div>
+        <div class="tile b"><b>The rest is set up for you</b>
+          <span>Branches, protections, the agents' identities on the forge, the working
+          structure. You have no template to copy and no configuration file to write.</span></div>
+      </div>
+      <p class="note">The card applies to the project's tickets. It can be revised, with its
+      versioned justification, and the revision applies to the tickets to come. An exceptional
+      ticket can follow another card, but it is an explicit move — not a silent drift — and a card
+      with a smaller jury than the project's does not merge.</p>
+    </section>
+
+    <section id="etendre">
+      <SectionHead id="etendre" title="Extending the catalogue" cap="data, not code" />
+      <p class="intro">The policies and seats shipped cover the common case. The day they no
+      longer suffice, you do not have to modify the engine — because it knows neither. Everything
+      lives in a catalogue of readable files, which you can read before trusting and modify
+      without recompiling.</p>
+      <div class="two">
+        <div class="tile m"><b>Your policy</b>
+          <span>How many judges, which ones, in what order, how many rework rounds before
+          escalation. One file. The engine applies it as it is, without adding anything of its
+          own.</span></div>
+        <div class="tile g"><b>Your seat</b>
+          <span>A mandate, tools, a projected world. Adding a specialised judge — security,
+          performance, business compliance — means declaring a seat, not writing a plugin.</span></div>
+      </div>
+      <blockquote style="margin-top:18px">
+        <p class="q">“The engine knows no hard-coded policy.”</p>
+        <p class="a">It is the same property seen from two sides. For us: impossible to do a project
+        a favour without it showing in a file. For you: the guarantee that what you wrote will be
+        applied to the letter — a system that interpreted your rules would not be extensible, it
+        would be unpredictable.</p>
+      </blockquote>
+    </section>
+</Site>

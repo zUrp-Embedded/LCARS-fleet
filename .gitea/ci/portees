@@ -1,0 +1,116 @@
+# La carte des portées de la CI : pour un diff qui ne touche que les chemins d'une portée, les suites
+# que ce diff peut casser. Lue par .gitea/ci/portee.sh, qui en tire la portée d'un commit (calculer),
+# la tient contre l'arbre (controler) et la donne aux portes (suites, shell).
+#
+# Une carte est un raccourci, pas une garde : un chemin changé hors de toute portée, ou un diff qui
+# touche .gitea/ (cette carte comprise), un CLAUDE.md ou un .lcars.json, rejoue le gate complet. Et
+# chaque fusion sur main le rejoue aussi (le déclencheur push de .gitea/workflows/ci.yml).
+#
+# FORME — une déclaration par ligne, les mots séparés par des blancs, `#` ouvre un commentaire :
+#
+#   population <chemin>          un endroit où vivent les tests, leurs supports et les contrôles : là
+#                                que le contrôle cherche qui cite une portée (un dossier finit par /)
+#   portee <nom>                 ouvre une portée ; les lignes suivantes lui appartiennent
+#     chemin <chemin>            ce que la portée couvre : un dossier (finit par /) ou un fichier
+#     suite <suite>              ce qu'elle joue : un fichier de test, joué par l'exécutant de sa porte,
+#                                ou une étape nommée — shellcheck (le plancher sur les fichiers shell
+#                                des chemins de la portée), go7 et ruff (les pas de shell_gate.sh),
+#                                contrats (mix lcars.contracts.check)
+#     support <fichier>          un support de test qui lit la portée : qui le charge la lit aussi, et
+#                                doit y être rattaché à son tour
+#     controle <fichier> <motif> un contrôle qui lit la portée et que l'une de ses suites joue
+#     ignore <fichier> <motif>   un fichier qui cite un chemin de la portée sans la lire
+#
+# Le contrôle (portee.sh controler, joué à chaque run) rougit quand un fichier de la population cite
+# un chemin d'une portée — un de ses fichiers, un dossier situé à l'intérieur, ou un de ses supports —
+# sans y être rattaché, quand un test situé dans la portée n'en est pas une suite, et quand une entrée
+# de la carte ne désigne plus rien (un rattachement qui ne cite plus la portée est mort).
+#
+# Ce qu'il ne voit pas : un contrôle qui balaie tout l'arbre (la racine, runtime/) sans nommer la
+# portée. Ceux-là sont écrits ici à la main, chacun avec ce qu'il lit ; le filet push sur main
+# rattrape celui qu'on oublierait.
+
+population runtime/test/
+population runtime/git-hooks/
+population runtime/vendor/token_saver/lcars_tests/
+population .claude/skills/
+population deploy/tests/
+population deploy/gate.sh
+population runtime/mix.exs
+population runtime/pyproject.toml
+population runtime/lib/mix/
+population .gitea/ci/
+
+portee probe
+  chemin probe/
+  chemin probe.sh
+  chemin runtime/test/probe/
+
+  # le plancher shellcheck de shell_gate.sh, sur les fichiers shell de ces chemins
+  suite shellcheck
+  # GO-7 de shell_gate.sh lit tout runtime/, runtime/test/probe/ compris
+  suite go7
+  # le plancher ruff lit tout runtime/ (cd runtime && ruff check), les tests python de la probe compris
+  suite ruff
+  # layout.platform_root_single_source parcourt tout l'arbre, probe.sh et probe/ compris
+  # (single_source.ex, qui exempte /opt/lcars-probe pour la probe)
+  suite contrats
+
+  # les témoins de la probe
+  suite runtime/test/probe/launch_contract.bats
+  suite runtime/test/probe/probe_agent_files.bats
+  suite runtime/test/probe/probe_launch.bats
+  suite runtime/test/probe/probe_macos.bats
+  suite runtime/test/probe/probe_pose.bats
+  suite runtime/test/probe/probe_sh.bats
+  suite runtime/test/probe/probe_sh_macos.bats
+  suite runtime/test/probe/probe_superviseur_macos.bats
+  suite runtime/test/probe/probe_superviseur_pose.bats
+  suite runtime/test/probe/probe_superviseur_windows.bats
+  suite runtime/test/probe/probe_syncthing_pose.bats
+  suite runtime/test/probe/probe_windows.bats
+  suite runtime/test/probe/probe_enroll_test.py
+  suite runtime/test/probe/probe_environnement_test.py
+  suite runtime/test/probe/probe_miroir_comptes_test.py
+  suite runtime/test/probe/probe_outils_test.py
+  suite runtime/test/probe/probe_reprise_test.py
+  suite runtime/test/probe/probe_seat_key_test.py
+  suite runtime/test/probe/probe_seat_key_macos_test.py
+  suite runtime/test/probe/probe_superviseur_macos_test.py
+  suite runtime/test/probe/probe_superviseur_test.py
+  suite runtime/test/probe/probe_superviseur_depot_test.py
+  suite runtime/test/probe/probe_superviseur_windows_test.py
+  suite runtime/test/probe/probe_courrier_test.py
+  suite runtime/test/probe/probe_courrier_comptes_test.py
+  suite runtime/test/probe/probe_syncthing_test.py
+  suite runtime/test/probe/probe_syncthing_windows_test.py
+  # le témoin du vrai binaire de Syncthing : l'archive figée, rangée au cache par .gitea/ci/prepare.sh
+  suite runtime/test/probe/probe_syncthing_reel_test.py
+
+  # le client d'enrôlement de la probe (probe/bin/probe_enroll.py), chargé par os.path.join
+  suite runtime/test/services/console-deck_probe_enroll_test.py
+  # MUR 9 balaie toute la racine ; /var/lib/lcars-probe, que probe/superviseur/ porte, y est exempté
+  suite deploy/tests/variable_walls.bats
+  # les clauses d'exemption GO-7 du pre-commit, dont probe/agent/*.md, jouées contre git ls-files
+  suite runtime/git-hooks/tests/go7_exemptions_alive.bats
+  # balaie tout l'arbre : les sous-commandes des scripts .sh (probe/bin/probe_reseau.sh,
+  # probe/superviseur/probe_fenetre.sh, probe.sh) doivent être instruites, README de leur dossier compris
+  suite runtime/test/crosscutting/uninstructed_commands_test.py
+  # les témoins de cette carte : ils la jouent contre l'arbre, la liste des suites de la probe comprise
+  suite runtime/test/crosscutting/ci_portee.bats
+
+  support runtime/test/support/probe_decor.bash
+  support runtime/test/support/probe_launch_contract.sh
+
+  controle runtime/git-hooks/pre-commit                   la clause GO-7 de probe/agent/*.md, jouée par go7 et go7_exemptions_alive.bats
+  controle runtime/test/shell_gate.sh                     joue les tests python de la probe (PYTESTS), et go7, ruff, shellcheck
+  controle runtime/lib/mix/tasks/lcars/contracts/check/single_source.ex  exempte /opt/lcars-probe, la racine d'une probe — joué par contrats
+  controle runtime/lib/mix/tasks/lcars/contracts/check/tests.ex          la zone de test « probe » de runtime/test — joué par contrats
+
+  ignore deploy/tests/idiom_walls.bats                    un fichier temporaire nommé probe.sh (MUR I3) ; ses sources sont deploy/
+  ignore runtime/test/mix/layout_single_source_check_test.exs  un dépôt fabriqué, dont un runtime/test/probe/x.bats inventé
+  ignore runtime/test/bin/face_git.bats                   un script temporaire nommé probe.sh ($TMP_BASE/probe.sh)
+  ignore runtime/test/bin/untrusted_upload_pack.bats      un script temporaire nommé probe.sh ($TMP_BASE/probe.sh)
+  ignore runtime/test/bin/workspace_provision.bats        un script temporaire nommé probe.sh ($TMP_BASE/probe.sh)
+  ignore .gitea/ci/entrees.sh                             range au cache l'archive de probe/syncthing.json que prepare.sh lui nomme ; il ne lit pas la probe
+  ignore .gitea/ci/prepare.sh                             pose openssh-server pour probe_seat_key_test.py, le second compte de probe_miroir_comptes_test.py, et range au cache l'archive de probe/syncthing.json pour probe_syncthing_reel_test.py, qu'il nomme ; il ne joue aucune suite

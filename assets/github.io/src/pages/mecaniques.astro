@@ -20,7 +20,8 @@ const sections = [
       <h1>Ce qui tient les agents<br /><em>n’est pas dans leur prompt.</em></h1>
       <p class="lede">Quatre mécanismes, et aucun ne repose sur la bonne volonté d’un modèle.
       Une chaîne d’étapes que personne ne peut sauter, une politique qui vit en donnée, un état
-      qui survit à l’extinction, et une séparation entre ce qui s’écrit et ce qui se raconte.</p>
+      qui survit à l’extinction, et une séparation entre ce qui sort du projet et ce qui n’en sort
+      jamais.</p>
       <p class="sig">tout ce qui suit est vérifiable dans <b>votre</b> forge, avec les outils que
       vous utilisez déjà — les {CARDS.length} politiques et les {V.length} verdicts ci-dessous sont
       <b>lus dans le catalogue</b>, pas recopiés</p>
@@ -110,17 +111,19 @@ const sections = [
   </section>
 
   <section>
-    <SectionHead id="faces" title="Les deux faces" cap="le code et ce qu’on en dit" />
-    <p class="intro">Un projet a deux productions qui n’ont pas les mêmes règles. Le code, qui doit
-    compiler et passer un jury. Et la doctrine — décisions, comptes rendus, briefs — qui doit être
-    exacte et datée, mais qu’aucun test ne peut valider.</p>
+    <SectionHead id="faces" title="Les deux faces" cap="ce qui sort, et ce qui reste" />
+    <p class="intro">Un projet a deux productions qui n’ont pas les mêmes règles. Ce qui sort du
+    projet — le code, et la documentation qui part avec lui — doit passer un jury. Et l’atelier —
+    backlog, plans, notes de conception — qui ne sort jamais du projet.</p>
     <div class="two">
       <div class="tile"><b>La face code</b><span>Branche principale, pipeline complet, jury et
-      sceau. C’est le chemin par défaut.</span></div>
-      <div class="tile m"><b>La face doctrine</b><span>Une branche dédiée, un rédacteur, pas de
-      jury — parce qu’il n’y a rien à faire compiler. La vérification est humaine.</span></div>
+      sceau. La documentation qui sort y vit aussi, et se juge comme le code. C’est le chemin par
+      défaut.</span></div>
+      <div class="tile m"><b>L’atelier</b><span>Une branche dédiée, un rédacteur, pas de jury —
+      parce que rien de ce qui s’y écrit ne quitte le projet. L’architecte relit ce qui y est
+      livré.</span></div>
     </div>
-    <p class="note">Le choix se fait <b>par ticket</b>, pas par projet : un même dépôt produit du
-    code et de la doctrine dans la même journée.</p>
+    <p class="note">Le choix se fait <b>par ticket</b>, selon sa destination, pas par projet : un
+    même dépôt produit du code et des notes d’atelier dans la même journée.</p>
   </section>
 </Site>

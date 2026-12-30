@@ -19,4 +19,12 @@ defmodule Fleet.Test.Barrier do
   """
   @spec settle(GenServer.server()) :: term()
   def settle(server), do: :sys.get_state(server, @barrier_timeout)
+
+  @doc """
+  The same barrier with its own ceiling, for a server whose handlers are bounded by the
+  production itself beyond the default (a chain of sandboxed git gestures). Raise the test's
+  `timeout` with it.
+  """
+  @spec settle(GenServer.server(), timeout()) :: term()
+  def settle(server, timeout), do: :sys.get_state(server, timeout)
 end

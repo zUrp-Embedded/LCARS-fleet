@@ -21,8 +21,10 @@ defmodule Fleet.SPBuilder do
   injection and repository-section resolution.
 
   The launcher injects the composed prompt via `--system-prompt-file` from
-  `.lcars/`, avoiding prompt content in argv and the credentials bind over
-  `.claude/`. Brief content is referenced separately through `~/context/brief.md`.
+  `.lcars/` (`--append-system-prompt-file` when the profile declares
+  `spec.invocation.system_prompt_mode: append`), avoiding prompt content in
+  argv and the credentials bind over `.claude/`. Brief content is referenced
+  separately through `~/context/brief.md`.
 
   `stable_sha256` hashes resolved fragments and preloaded paths, excluding pod/job/
   attempt identifiers and timestamps. It does not hash the enclosing EEx template
@@ -36,6 +38,7 @@ defmodule Fleet.SPBuilder do
   alias Fleet.SPBuilder.Image
   alias Fleet.SPBuilder.Monk
   alias Fleet.SPBuilder.RepoSections
+  alias Fleet.SPBuilder.Socle
 
   @type composed :: %{
           sp_md: String.t(),
@@ -85,6 +88,11 @@ defmodule Fleet.SPBuilder do
   @doc """
   Composes a system prompt from a cap profile and ordered modop bundles.
 
+  The socle bundles due to the role (`Fleet.SPBuilder.Socle`) are always among the fragments:
+  one the list does not name is put first, and its text is the socle's, never a catalogue's.
+  `metadata.modop_bundles_used` lists what was composed. A profile whose `modop_set.incompatible`
+  names a socle bundle is refused with `{:socle_modop_withdrawn, names}`.
+
   Preloaded paths affect `stable_sha256`; `pod_id`, `job_id`, `attempt_id` and
   `spawned_at` are volatile. Missing, unsafe or malformed inputs return typed
   errors for the checked cases; malformed keyword containers or cap profiles may raise.
@@ -95,9 +103,20 @@ defmodule Fleet.SPBuilder do
   def compose(%CapProfile{} = cap_profile, modop_bundles, opts \\ [])
       when is_list(modop_bundles) and is_list(opts) do
     with :ok <- validate_compose_opts(opts),
-         {:ok, modop_fragments} <-
-           read_modop_fragments(modop_bundles, cap_profile.catalogue_root),
-         {:ok, subagent_fragment} <- read_subagent_template(cap_profile),
+         {:ok, socle} <- socle_modops(cap_profile),
+         modop_bundles = Enum.reject(Map.keys(socle), &(&1 in modop_bundles)) ++ modop_bundles,
+         {:ok, own_fragments} <-
+           read_modop_fragments(
+             Enum.reject(modop_bundles, &Map.has_key?(socle, &1)),
+             cap_profile.catalogue_root
+           ) do
+      modop_fragments = order_fragments(modop_bundles, socle, own_fragments)
+      compose_with(cap_profile, modop_bundles, modop_fragments, opts)
+    end
+  end
+
+  defp compose_with(cap_profile, modop_bundles, modop_fragments, opts) do
+    with {:ok, subagent_fragment} <- read_subagent_template(cap_profile),
          {:ok, monk_inj} <- Monk.resolve_or_empty(cap_profile, opts) do
       preloaded_paths =
         Keyword.get(opts, :preloaded_paths, []) ++ monk_inj.corpus_paths
@@ -142,6 +161,71 @@ defmodule Fleet.SPBuilder do
   end
 
   @doc """
+  Assembles a pod's system prompt from the composed template `sp_md` and the role's draft: the
+  socle blocks due to the role that neither already carries sit between them
+  (`Fleet.SPBuilder.Socle.assemble/3`). Due elements are computed for `cap_profile`, the role
+  launched, even when its draft is borrowed through `spec.systemPrompt`.
+
+  Returns `{:error, {:socle_not_received, ids}}` when a due socle element is still absent from the
+  result — a template that drops `@modop_fragments` loses the socle bundle.
+  """
+  @spec system_prompt(CapProfile.t(), String.t(), String.t()) ::
+          {:ok, String.t()} | {:error, {:socle_not_received, [String.t()]}}
+  def system_prompt(%CapProfile{} = cap_profile, sp_md, draft)
+      when is_binary(sp_md) and is_binary(draft) do
+    due = Socle.due(cap_profile, card_judges(cap_profile))
+    prompt = Socle.assemble(sp_md, draft, due)
+
+    case Socle.missing(prompt, due) do
+      [] -> {:ok, prompt}
+      ids -> {:error, {:socle_not_received, ids}}
+    end
+  end
+
+  @doc "The ids of the socle elements due to `cap_profile`, in declaration order."
+  @spec socle_due(CapProfile.t()) :: [String.t()]
+  def socle_due(%CapProfile{} = cap_profile),
+    do: cap_profile |> Socle.due(card_judges(cap_profile)) |> Enum.map(& &1.id)
+
+  @doc """
+  The files catalogue `root` carries at the relative path of a socle element, as `{id, path}`:
+  a catalogue cannot replace the socle, and the canon spawn-proof refuses it for them.
+  """
+  @spec socle_shadows(Path.t()) :: [{String.t(), Path.t()}]
+  defdelegate socle_shadows(root), to: Socle, as: :shadows
+
+  # The roles the cards of the profile's catalogue convoke as judges: frozen in its published
+  # image, read from its cards while unpublished.
+  defp card_judges(%CapProfile{catalogue_root: root}) do
+    root = root || Catalogue.root()
+
+    case Image.published(root) do
+      %{socle_judges: judges} -> judges
+      _ -> Socle.card_judges(root)
+    end
+  end
+
+  defp socle_modops(cap_profile) do
+    case Socle.withdrawn(cap_profile) do
+      [] ->
+        due = Socle.due(cap_profile, card_judges(cap_profile))
+        {:ok, for(%{kind: :modop, id: id, text: text} <- due, into: %{}, do: {id, text})}
+
+      names ->
+        {:error, {:socle_modop_withdrawn, names}}
+    end
+  end
+
+  # Composition order is the bundle list's; a name listed twice is composed twice, as before.
+  defp order_fragments(names, socle, own_fragments) do
+    own = Map.new(own_fragments)
+
+    Enum.map(names, fn name ->
+      {name, Map.get_lazy(socle, name, fn -> Map.fetch!(own, name) end)}
+    end)
+  end
+
+  @doc """
   Composes the pod `CLAUDE.md` and includes selected level-two sections from a
   repository `CLAUDE.md` when supplied: Stack, Build, Test, Doc, Conventions,
   Commands and Gotchas.
@@ -155,6 +239,8 @@ defmodule Fleet.SPBuilder do
         role: CapProfile.name(cap_profile),
         containment: CapProfile.containment(cap_profile),
         lifetime_scope: CapProfile.lifetime_scope(cap_profile, "unknown"),
+        # The fleet's own seat reads what it is, and what it never does, in its CLAUDE.md.
+        system_seat: CapProfile.system_seat?(cap_profile),
         repo_claude_md_sections: repo_sections
       ]
 

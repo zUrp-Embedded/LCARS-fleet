@@ -7,7 +7,8 @@ defmodule Fleet.PodId do
 
   Instance IDs include an issue/PR reference; project IDs use repo and role. Slugging replaces
   path separators and unsafe characters but is lossy, so arbitrary repo names may collide.
-  Consumers recover only the repo-prefixed reference and keep the remaining identifier opaque.
+  Consumers recover the repo-prefixed reference (`parse_ref/2`) and the role suffix
+  (`parse_role/2`); the role comes back in its slugged spelling, which suits a counting key.
   """
 
   @phase_issue "issue"
@@ -52,6 +53,41 @@ defmodule Fleet.PodId do
   end
 
   def parse_ref(_, _), do: :error
+
+  @doc """
+  Extracts the role suffix of an id built by `for_issue/3`, `for_pr/3` or `for_repo/2` for the
+  supplied repo, otherwise :error. The role is the slugged component, not the cap-profile name.
+
+      iex> Fleet.PodId.parse_role("fleet-lcars-fleet-pr-157-qualifier", "fleet/lcars-fleet")
+      {:ok, "qualifier"}
+      iex> Fleet.PodId.parse_role("fleet-lcars-fleet-issue-151-engineer", "fleet/lcars-fleet")
+      {:ok, "engineer"}
+      iex> Fleet.PodId.parse_role("fleet-lcars-fleet-architect", "fleet/lcars-fleet")
+      {:ok, "architect"}
+      iex> Fleet.PodId.parse_role("other-pod", "fleet/lcars-fleet")
+      :error
+  """
+  @spec parse_role(String.t(), String.t()) :: {:ok, String.t()} | :error
+  def parse_role(pod_id, repo) when is_binary(pod_id) and is_binary(repo) do
+    prefix = scope_prefix(repo)
+
+    with true <- String.starts_with?(pod_id, prefix),
+         rest = binary_part(pod_id, byte_size(prefix), byte_size(pod_id) - byte_size(prefix)),
+         role when role != "" <- ref_role(rest) do
+      {:ok, role}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_role(_, _), do: :error
+
+  defp ref_role(rest) do
+    case Regex.run(~r/^(?:#{@phase_issue}|#{@phase_pr})-\d+-(.+)$/, rest) do
+      [_, role] -> role
+      _ -> rest
+    end
+  end
 
   # This transforms into the pod-id charset; it is not Fleet.Slug validation or vendor slugging.
   defp slug(repo) when is_binary(repo) do

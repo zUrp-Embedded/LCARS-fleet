@@ -34,12 +34,14 @@ defmodule Fleet.Spawner.Pod.CompletedPayload do
           "base_branch" => proj["base_branch"],
           "pr_base_branch" => proj["pr_base_branch"],
           "gate_base_sha" => proj["gate_base_sha"] || proj["base_sha"],
+          "resumed_branch" => proj["resumed_branch"],
           "role" => Fleet.CapProfile.name(data.cap_profile),
           "deliverable_mode" => Fleet.CapProfile.deliverable_mode(data.cap_profile)
         })
         |> maybe_put_repo(proj)
         |> maybe_put_workflow_map_ctx(opts)
         |> maybe_put_brief_provenance(opts)
+        |> maybe_put_issue_title(opts)
 
       _ ->
         base
@@ -55,6 +57,14 @@ defmodule Fleet.Spawner.Pod.CompletedPayload do
 
       _ ->
         payload
+    end
+  end
+
+  # The dispatched ticket's title, which names the producer's PR (StepRunBuild).
+  defp maybe_put_issue_title(payload, opts) do
+    case Keyword.get(opts, :issue_title) do
+      title when is_binary(title) and title != "" -> Map.put(payload, "issue_title", title)
+      _ -> payload
     end
   end
 

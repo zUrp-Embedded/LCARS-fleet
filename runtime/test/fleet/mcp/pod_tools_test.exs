@@ -11,7 +11,9 @@ defmodule Fleet.MCP.PodToolsTest do
   alias Fleet.MCP.PodTools
   alias Fleet.MCP.PodTools.Delegation.Gate
   alias Fleet.TaskQueue
+  alias Fleet.Test.CardFixtures
   alias Fleet.TestEnv
+  alias Fleet.Workflow.Loader
 
   defp uniq(p), do: "#{p}-#{System.unique_integer([:positive])}"
 
@@ -47,6 +49,22 @@ defmodule Fleet.MCP.PodToolsTest do
       assert desc =~ "only ADDS"
     end
 
+    test "ci_results tells a judge that a green ci_trial on the head IS the PR's CI, by design" do
+      desc = tool_description("ci_results")
+
+      # The essay that counts: ci.yml, dispatched, on the exact sha of the head.
+      assert desc =~ "`ci.yml`"
+      assert desc =~ "`workflow_dispatch`"
+      assert desc =~ "sha EXACT de la tête"
+      # Its statuses come from the system, and the missing pull_request run is intended.
+      assert desc =~ "(workflow_dispatch)` ont été posés par le système"
+      assert desc =~ "l'absence de run `pull_request`"
+      assert desc =~ "VOULUE"
+      # A trial-*.yml never counts; the output's mention is named.
+      assert desc =~ "`trial-*.yml` ne compte jamais"
+      assert desc =~ "`pr_ci`"
+    end
+
     test "create_project does NOT tell the agent to pass a `project` param that no longer exists" do
       desc = tool_description("project_create")
 
@@ -54,6 +72,35 @@ defmodule Fleet.MCP.PodToolsTest do
       refute desc =~ "project: <the returned repo>"
       refute desc =~ "passing it `project:"
       assert desc =~ "NO `project` parameter"
+    end
+
+    test "issue_create says supersedes closes a live PR and deletes the delivery branches" do
+      desc = tool_description("issue_create")
+
+      # `supersedes` runs the retirement sequence: a live PR is closed, it never refuses the call.
+      refute desc =~ ~r/refused[^.]*LIVE PR/i
+      assert desc =~ ~r/LIVE PR[^.]*CLOSED/
+      assert desc =~ ~r/delivery branches[^.]*DELETED/
+    end
+
+    test "issue_retire and org_issue_retire say the delivery branches are deleted" do
+      for name <- ["issue_retire", "org_issue_retire"] do
+        assert tool_description(name) =~ ~r/delivery branches[^.]*deleted/i
+      end
+    end
+
+    test "issue_comment speaks to the humans and reaches no worker; issue_arbitrate reaches them" do
+      desc = tool_description("issue_comment")
+
+      assert desc =~ "a word to the HUMANS who read the ticket"
+      assert desc =~ "It reaches NO worker: pods never read the forge"
+      assert desc =~ "use `issue_arbitrate`"
+      refute desc =~ "typically to answer an escalation"
+
+      arbitrate = tool_description("issue_arbitrate")
+      assert arbitrate =~ "EVERY worker dispatched on the ticket afterwards"
+      assert arbitrate =~ "an escalation of the BRIEF's judge"
+      assert arbitrate =~ "`supersedes`"
     end
   end
 
@@ -582,17 +629,22 @@ defmodule Fleet.MCP.PodToolsTest do
     end
 
     @impl true
-    def open(full_name, _opts) do
+    def open(full_name, opts) do
       name = full_name |> String.split("/") |> List.last()
 
-      {:ok,
-       %{
-         repo: full_name,
-         project_dir: "/tmp/projects/#{name}",
-         work_dir: "/tmp/projects.work/#{name}",
-         doc_dir: "/tmp/projects.doc/#{name}",
-         architect: %{status: "up", pod_id: "architect-#{name}"}
-       }}
+      result = %{
+        repo: full_name,
+        project_dir: "/tmp/projects/#{name}",
+        work_dir: "/tmp/projects.work/#{name}",
+        doc_dir: "/tmp/projects.doc/#{name}",
+        architect: %{status: "up", pod_id: "architect-#{name}"}
+      }
+
+      if opts[:fresh],
+        do:
+          {:ok,
+           Map.put(result, :fresh, %{archived_in: "/state/transcripts/pod_a-20261004T120000Z"})},
+        else: {:ok, result}
     end
 
     @impl true
@@ -1217,6 +1269,17 @@ defmodule Fleet.MCP.PodToolsTest do
       assert brief_shown =~ "exécute le plan"
       assert crit_shown =~ "l'attendu : la suite passe"
       refute crit_shown =~ "exécute le plan"
+
+      # The architect wrote both: its account authors them, the system commits them.
+      architect = Fleet.Catalogue.role_key("fleet/demo", "architect")
+      {:ok, login} = Fleet.CapProfile.forge_login(architect)
+      sys = Fleet.Credentials.ForgeIdentity.system_identity()
+      format = "--format=%an <%ae>|%cn <%ce>"
+
+      for sha <- [brief_sha, crit_sha] do
+        {ids, 0} = System.cmd("git", ["show", "-s", format, sha], cd: work_dir)
+        assert String.trim(ids) == "#{login} <#{login}@lcars.local>|#{sys.name} <#{sys.email}>"
+      end
     end
 
     test "no criteria (e.g. a workshop ticket) → no Criteria pointer, never a wall",
@@ -1253,6 +1316,43 @@ defmodule Fleet.MCP.PodToolsTest do
                PodTools.handle_tool_call(
                  "issue_create",
                  %{"title" => "code ticket", "brief" => "fais Y"},
+                 pod_state(uniq("pod-arch"))
+               )
+    end
+
+    # Beta, 2026-10-04 : des titres de 240 caracteres, le ticket entier sur une ligne — ils
+    # nomment la PR et les fichiers du brief et des criteres.
+    test "a title past the bound, or on two lines, is refused before anything is written",
+         %{tmp_dir: tmp} do
+      work_dir = Path.join(tmp, "demo")
+      File.mkdir_p!(work_dir)
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: work_dir)
+      TestEnv.put_env_restoring(:lcars_fleet, :mcp_brief_ops_root, tmp)
+      max = Fleet.MCP.PodTools.Delegation.Issues.title_max()
+
+      for {title, reason} <- [
+            {String.duplicate("é", max + 1), :title_too_long},
+            {"audit F\nla fin d'un déplacement", :title_not_one_line},
+            {"audit F" <> <<0x2028::utf8>> <> "la fin d'un déplacement", :title_not_one_line},
+            # code points, as Gitea and the schema's maxLength count: e + combining acute is two
+            {String.duplicate("e" <> <<0x0301::utf8>>, div(max, 2) + 1), :title_too_long}
+          ] do
+        assert {:error, {^reason, _}, _} =
+                 PodTools.handle_tool_call(
+                   "issue_create",
+                   %{"title" => title, "brief" => "fais Y", "criteria" => "attendu"},
+                   pod_state(uniq("pod-arch"))
+                 )
+      end
+
+      refute_received {:create_issue, _, _, _, _}
+
+      # The bound counts code points, not bytes: an accented title of exactly `max` passes. (The
+      # acceptor refuses first, on the tool's schema; this guards any other caller.)
+      assert {:ok, _, _} =
+               PodTools.handle_tool_call(
+                 "issue_create",
+                 %{"title" => String.duplicate("é", max), "brief" => "fais Y", "criteria" => "a"},
                  pod_state(uniq("pod-arch"))
                )
     end
@@ -1576,22 +1676,50 @@ defmodule Fleet.MCP.PodToolsTest do
         assert is_list(card["jury"]), "card #{name} has no jury list"
       end
 
-      assert %{"jury" => []} = by_name["c0-poc"]
-      assert %{"jury" => ["qualifier"]} = by_name["c1-light"]
       assert by_name["brief-gate"]["jury"] == ["qualifier", "reviewer"]
-      assert map_size(by_name) >= 5
+      assert by_name["code"]["jury"] == ["qualifier", "reviewer"]
+
+      # The shipped catalogue keeps only the cards that run, and its PROJECT cards are two:
+      # brief-gate, the default, and `code`, born identical to it, that a project declares to
+      # migrate onto the card of the code. workshop-direct, doc and ressources are reached per
+      # ticket. The offer is therefore those two cards — both declarable.
+      assert Map.keys(by_name) == ["brief-gate", "code"]
+      assert Enum.all?(cards, &(&1["status"] == "canon"))
+    end
+
+    test "technical cards (smoke/demo) are filtered from the offer, never from the catalogue" do
+      # The fixture cards include the technical ones; the shipped catalogue carries none any more.
+      fixtures = CardFixtures.dir()
+      TestEnv.put_env_restoring(:lcars_fleet, :workflow_workflow_maps_root, fixtures)
+
+      technical =
+        for name <- Loader.canon_names(workflow_maps_root: fixtures),
+            card = Loader.load!(name, workflow_maps_root: fixtures),
+            card["status"] != "canon",
+            do: {name, card["status"]}
+
+      # Both technical statuses are present, so the refutations below cannot pass vacuously.
+      statuses = technical |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
+      assert statuses == ["demo", "smoke"]
+
+      assert {:ok, %{content: [%{"text" => txt}]}, _} =
+               PodTools.handle_tool_call("card_list", %{}, pod_state(uniq("pod-arch")))
+
+      %{"cards" => cards} = Jason.decode!(txt)
+      by_name = Map.new(cards, &{&1["name"], &1})
 
       # The framing catalogue offers CANON cards ONLY: the technical cards (smoke/demo — chain
       # validation, demos) are NOT choices for a real project; their "Carte TECHNIQUE" prose was
       # the only rampart before the mechanical status filter.
-      refute Map.has_key?(by_name, "gk-smoke")
-      refute Map.has_key?(by_name, "poc-helloworld")
+      for {name, _status} <- technical, do: refute(Map.has_key?(by_name, name))
+      assert cards != []
       assert Enum.all?(cards, &(&1["status"] == "canon"))
 
-      # Technical cards stay LOADABLE BY NAME (dispatch/tests unaffected): filtered from the
-      # offer, not from the catalogue.
-      assert %{"name" => "gk-smoke", "status" => "smoke"} =
-               Fleet.Workflow.Loader.load!("gk-smoke")
+      # Technical cards stay LOADABLE BY NAME from their root (dispatch/tests unaffected):
+      # filtered from the offer, not from the catalogue.
+      for {name, status} <- technical do
+        assert %{"name" => ^name, "status" => ^status} = Loader.load!(name)
+      end
     end
 
     @tag :tmp_dir
@@ -2011,6 +2139,30 @@ defmodule Fleet.MCP.PodToolsTest do
       :ok
     end
 
+    test "project_open: `fresh` reaches the open, and what was set aside is named back" do
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
+
+      assert {:ok, %{content: [%{"text" => plain}]}, _} =
+               PodTools.handle_tool_call(
+                 "project_open",
+                 %{"full_name" => "fleet/demo-proj"},
+                 pod_state(uniq("pod-sf"))
+               )
+
+      refute JSON.decode!(plain) |> Map.has_key?("fresh")
+
+      assert {:ok, %{content: [%{"text" => fresh}]}, _} =
+               PodTools.handle_tool_call(
+                 "project_open",
+                 %{"full_name" => "fleet/demo-proj", "fresh" => true},
+                 pod_state(uniq("pod-sf"))
+               )
+
+      assert JSON.decode!(fresh)["fresh"] == %{
+               "archived_in" => "/state/transcripts/pod_a-20261004T120000Z"
+             }
+    end
+
     test "onboarding tools: non-onboarder roles REFUSED → :forbidden_not_onboarder" do
       for role <- @non_onboarder_roles do
         Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _pod_id ->
@@ -2172,6 +2324,85 @@ defmodule Fleet.MCP.PodToolsTest do
       refute File.exists?(binding)
     end
 
+    test "DPF-05 bis: delete_project SETS ASIDE a binding the human linked — kept for the human, out of the project's name" do
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
+
+      full = "fleet/dpf05b-#{System.unique_integer([:positive])}"
+      pub = Path.join([System.user_home!(), ".lcars", "publish"])
+      File.mkdir_p!(pub)
+      binding = Path.join(pub, "#{String.replace(full, "/", "__")}.json")
+
+      human =
+        ~s({"host":"github","dest_host":"github.com","dest_repo":"me/Demo","base":"main","publish_name":"Me","publish_email":"me@example.org"})
+
+      File.write!(binding, human)
+      on_exit(fn -> File.rm(binding) end)
+
+      assert {:ok, %{content: [%{"text" => txt}]}, _} =
+               PodTools.handle_tool_call(
+                 "project_delete",
+                 %{"full_name" => full},
+                 pod_state(uniq("pod-sf"))
+               )
+
+      assert {:ok, %{"status" => "deleted", "binding" => "set_aside"}} = Jason.decode(txt)
+      # a homonym finds no binding under the name; the human finds it, intact, under .retirees
+      refute File.exists?(binding)
+      assert [aside] = retired(pub, full)
+      on_exit(fn -> File.rm(aside) end)
+      assert File.read!(aside) == human
+    end
+
+    test "DPF-05 contribute: delete_project removes the last contribution outcome — a homonym would read it as its own" do
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
+
+      full = "fleet/dpf05c-#{System.unique_integer([:positive])}"
+      last = Fleet.MCP.PodTools.ProjectContribute.last_path(full)
+      File.mkdir_p!(Path.dirname(last))
+      File.write!(last, ~s({"outcome":"done"}))
+      on_exit(fn -> File.rm(last) end)
+
+      assert {:ok, %{content: [%{"text" => txt}]}, _} =
+               PodTools.handle_tool_call(
+                 "project_delete",
+                 %{"full_name" => full},
+                 pod_state(uniq("pod-sf"))
+               )
+
+      assert {:ok, %{"status" => "deleted"}} = Jason.decode(txt)
+      refute File.exists?(last)
+    end
+
+    test "DPF-05 ter: an UNREADABLE binding, or one that is not an object, is set aside too (fail-closed)" do
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
+
+      pub = Path.join([System.user_home!(), ".lcars", "publish"])
+      File.mkdir_p!(pub)
+
+      for content <- ["{ tronque", ~s(["me/D"])] do
+        full = "fleet/dpf05t-#{System.unique_integer([:positive])}"
+        binding = Path.join(pub, "#{String.replace(full, "/", "__")}.json")
+        File.write!(binding, content)
+        on_exit(fn -> File.rm(binding) end)
+
+        assert {:ok, %{content: [%{"text" => txt}]}, _} =
+                 PodTools.handle_tool_call(
+                   "project_delete",
+                   %{"full_name" => full},
+                   pod_state(uniq("pod-sf"))
+                 )
+
+        assert {:ok, %{"binding" => "set_aside"}} = Jason.decode(txt)
+        assert [aside] = retired(pub, full)
+        on_exit(fn -> File.rm(aside) end)
+        assert File.read!(aside) == content
+      end
+    end
+
+    defp retired(pub, full),
+      do:
+        Path.wildcard(Path.join([pub, ".retirees", String.replace(full, "/", "__") <> ".*.json"]))
+
     test "forge_list: onboarder lists the human's registered forges" do
       Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
 
@@ -2196,9 +2427,37 @@ defmodule Fleet.MCP.PodToolsTest do
                PodTools.handle_tool_call("forge_list", %{}, pod_state(uniq("pod-eng")))
     end
 
-    test "forge_link: onboarder writes the binding (reversible intent, not a push)" do
-      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
+    # ⚖ capitaine, 2026-10-22 : un seul geste. Le mode d'une liaison d'avant ne decide plus rien ;
+    # ce qui refuse avant toute file, c'est une liaison sans identite publique.
+    test "project_publish: a binding WITHOUT public identity is refused BEFORE anything is queued, whatever its old mode" do
+      repo = "fleet/pj#{System.unique_integer([:positive])}"
 
+      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ ->
+        {:ok, %{role: "architect", repo: repo}}
+      end)
+
+      slug = String.replace(repo, "/", "__")
+      dir = Path.join([System.user_home!(), ".lcars", "publish"])
+      File.mkdir_p!(dir)
+      binding = Path.join(dir, "#{slug}.json")
+
+      File.write!(
+        binding,
+        ~s({"host":"github","dest_host":"github.com","dest_repo":"zurp/x","base":"main","mode":"jalon"})
+      )
+
+      on_exit(fn -> File.rm(binding) end)
+
+      assert {:error, {:binding_without_identity, ^slug}, _} =
+               PodTools.handle_tool_call(
+                 "project_publish",
+                 %{"full_name" => repo},
+                 pod_state(uniq("pod-arch"))
+               )
+    end
+
+    # ⚖ capitaine : ce qui touche aux jetons reste au terminal, pas d'outil pour ca pour les agents.
+    test "forge_link: no longer a tool, refused for every role and nothing is written" do
       fname = "pl#{System.unique_integer([:positive])}"
       forges = Path.join([System.user_home!(), ".lcars", "forges"])
       File.mkdir_p!(forges)
@@ -2208,47 +2467,24 @@ defmodule Fleet.MCP.PodToolsTest do
       repo = "fleet/pl#{System.unique_integer([:positive])}"
       key = String.replace(repo, "/", "__")
       binding = Path.join([System.user_home!(), ".lcars", "publish", "#{key}.json"])
+      on_exit(fn -> Enum.each([ff, binding], &File.rm/1) end)
 
-      on_exit(fn ->
-        File.rm(ff)
-        File.rm(binding)
-      end)
+      for role <- ~w(starfleet architect) do
+        Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ ->
+          {:ok, %{role: role, repo: repo}}
+        end)
 
-      assert {:ok, %{content: [%{"text" => txt}]}, _} =
-               PodTools.handle_tool_call(
-                 "forge_link",
-                 %{"full_name" => repo, "forge" => fname, "as" => "MyRepo"},
-                 pod_state(uniq("pod-sf"))
-               )
+        assert {:error, :unknown_tool, _} =
+                 PodTools.handle_tool_call(
+                   "forge_link",
+                   %{"full_name" => repo, "forge" => fname, "as" => "MyRepo"},
+                   pod_state(uniq("pod-#{role}"))
+                 )
+      end
 
-      assert {:ok, %{"status" => "linked", "dest" => "github.com/alice/MyRepo"}} =
-               Jason.decode(txt)
-
-      assert File.exists?(binding)
-    end
-
-    test "forge_link: unknown forge -> forge_unknown" do
-      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "starfleet"}} end)
-
-      ghost = "ghost#{System.unique_integer([:positive])}"
-
-      assert {:error, {:forge_unknown, _}, _} =
-               PodTools.handle_tool_call(
-                 "forge_link",
-                 %{"full_name" => "fleet/x", "forge" => ghost, "as" => "Y"},
-                 pod_state(uniq("pod-sf"))
-               )
-    end
-
-    test "forge_link: a non-onboarder is refused by the gate" do
-      Application.put_env(:lcars_fleet, :mcp_pod_resolver, fn _ -> {:ok, %{role: "engineer"}} end)
-
-      assert {:error, :forbidden_not_onboarder, _} =
-               PodTools.handle_tool_call(
-                 "forge_link",
-                 %{"full_name" => "fleet/x", "forge" => "any", "as" => "Y"},
-                 pod_state(uniq("pod-eng"))
-               )
+      refute File.exists?(binding)
+      refute Map.has_key?(PodTools.get_tools(), "forge_link")
+      assert PodTools.tool_effect("forge_link") == :unknown
     end
 
     test "reset_project_ci_rail: la justification et le ROLE traversent, et la note dit ce qui NE bouge pas" do

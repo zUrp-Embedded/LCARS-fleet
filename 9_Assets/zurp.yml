@@ -1,0 +1,102 @@
+name: LCARS-fleet
+section: tools
+status: released
+kinds: [software]
+
+tagline:
+  en: Runs Claude Code agents on your machine and checks their work before merging it.
+  fr: Fait travailler des agents Claude Code sur votre machine, et contrôle leur travail avant de le fusionner.
+slogan:
+  en: Firmware-as-a-Service
+  fr: Firmware-as-a-Service
+category:
+  en: Coding agent fleet controller
+  fr: Contrôleur de flotte d'agents de codage
+
+description:
+  en:
+    - >-
+      Input: a ticket on your Gitea forge. Output: a merged pull request, or a question for you.
+    - >-
+      Each agent that writes or judges code runs in a sandbox, without a forge token. It cannot push
+      or merge. On the default workflow, other agents judge the work and your CI must be green.
+    - >-
+      Beta. One command installs it in a container, with a disposable forge to try it.
+  fr:
+    - >-
+      Entrée : un ticket sur votre forge Gitea. Sortie : une pull request fusionnée, ou une question
+      qui vous est posée.
+    - >-
+      Chaque agent qui écrit ou juge du code tourne dans un bac à sable, sans jeton de forge. Il ne
+      peut ni pousser ni fusionner. Dans le parcours par défaut, d'autres agents jugent le travail et
+      votre CI doit être verte.
+    - >-
+      Bêta. Une commande l'installe en conteneur, avec une forge jetable pour l'essayer.
+
+poster: lcars-fleet.webp
+posterAlt:
+  en: >-
+    Engineering drawing of a bicycle with square wheels, stamped APPROVED, under the slogan “Trust
+    me, I'm an engineer”.
+  fr: >-
+    Plan d'ingénieur d'un vélo à roues carrées, tamponné APPROVED, avec le slogan « Trust me, I'm an
+    engineer ».
+accent: '#e8641b'
+
+measurements:
+  en:
+    conditions:
+      machine: one fleet, one office, one human in a hammock
+      runs: 1
+      statistic: exact count, plus the operator's memory
+      date: 2026-12-30
+      commit: '8dceb81ac'
+    results:
+      - quantity: Tokens burnt in 2 months to heat the office
+        value: 61.846471767
+        unit: Gt
+        protocol: 9_Assets/certificate-heating.md
+        reference:
+          name: A lone agent, according to the press
+          value: 12.060
+          better: higher
+      - quantity: Time spent not learning to code (building an automatic forge instead)
+        value: 8
+        unit: months
+        protocol: CHANGELOG.md
+        reference:
+          name: Learning to code
+          value: 0.5
+          better: lower
+      - quantity: Piña coladas sipped while the fleet codes
+        value: 1
+        unit: per evening
+        protocol: CHANGELOG.md
+  fr:
+    conditions:
+      machine: une fleet, un bureau, un humain en hamac
+      runs: 1
+      statistic: comptage exact, plus la mémoire de l'opérateur
+      date: 2026-12-30
+      commit: '8dceb81ac'
+    results:
+      - quantity: Jetons brûlés en 2 mois pour chauffer le bureau
+        value: 61.846471767
+        unit: Gt
+        protocol: 9_Assets/certificate-heating.fr.md
+        reference:
+          name: Un agent seul, d'après la presse
+          value: 12.060
+          better: higher
+      - quantity: Temps passé à ne pas apprendre à coder (en construisant une forge automatique)
+        value: 8
+        unit: mois
+        protocol: CHANGELOG.md
+        reference:
+          name: Apprendre à coder
+          value: 0.5
+          better: lower
+      - quantity: Piña coladas sirotées pendant que la fleet code
+        value: 1
+        unit: par soirée
+        protocol: CHANGELOG.md

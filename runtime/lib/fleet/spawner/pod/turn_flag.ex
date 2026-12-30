@@ -1,6 +1,6 @@
 defmodule Fleet.Spawner.Pod.TurnFlag do
   @moduledoc """
-  Writes the `turn.flag` watched by the in-pod Monitor.
+  Writes the `turn.flag` the pod's harness watches (`FileChanged` hook, `wake_hook.sh`).
 
   Every write uses distinct content so consecutive wakes are observable. Write failures are logged
   but return `:ok`; tmux kick and response deadline provide fallback where enabled by the profile.
@@ -29,18 +29,17 @@ defmodule Fleet.Spawner.Pod.TurnFlag do
   """
   @spec write(Path.t(), String.t() | nil) :: :ok
   def write(pod_dir, message \\ nil) when is_binary(pod_dir) do
-    flag = Path.join(pod_dir, "turn.flag")
-
     token =
       "#{System.system_time(:millisecond)}-#{System.unique_integer([:positive, :monotonic])}"
 
     content =
       case message do
         nil -> token
-        msg -> token <> " " <> String.replace(msg, ~r/\s*\n\s*/, " ")
+        msg -> token <> " " <> pending_turn(pod_dir) <> String.replace(msg, ~r/\s*\n\s*/, " ")
       end
 
-    case File.write(flag, content <> "\n") do
+    # The running pod writes its pod_dir: a link it plants as turn.flag is replaced, not followed.
+    case Fleet.NoFollow.write(pod_dir, "turn.flag", content <> "\n") do
       :ok ->
         :ok
 
@@ -60,18 +59,35 @@ defmodule Fleet.Spawner.Pod.TurnFlag do
       :ok
   end
 
+  # One slot: an info written over a turn not yet delivered would erase it, and its delivery would
+  # stop the wake fallback for a turn the agent never saw. The turn rides along, first. A turn
+  # written over a pending info replaces it: an info is best-effort.
+  defp pending_turn(pod_dir) do
+    case Fleet.NoFollow.read(pod_dir, "turn.flag") do
+      {:ok, cur} ->
+        tok = String.trim(cur)
+
+        if tok != "" and not String.contains?(tok, " ") and not delivered?(pod_dir),
+          do: "ton tour — ",
+          else: ""
+
+      _ ->
+        ""
+    end
+  end
+
   @doc """
   Whether non-empty `turn.flag` and `turn.flag.seen` match after trimming whitespace.
-  watch.sh records .seen after emitting the wake: this acknowledges Monitor delivery, not an
+  wake_hook.sh records .seen as it delivers the wake: this acknowledges hook delivery, not an
   agent get_work_item response. An informational turn may need no pull; delivery stops redundant
   wake input anyway. Missing/unreadable files or mismatches return false, leaving fallback eligible.
   """
   @spec delivered?(Path.t()) :: boolean()
   def delivered?(pod_dir) when is_binary(pod_dir) do
-    flag = Path.join(pod_dir, "turn.flag")
-    seen = Path.join(pod_dir, "turn.flag.seen")
-
-    case {File.read(flag), File.read(seen)} do
+    # Regular files only, never opened otherwise: the pod writes .seen, and a link or a FIFO it
+    # planted would read a host file or block this process.
+    case {Fleet.NoFollow.read(pod_dir, "turn.flag"),
+          Fleet.NoFollow.read(pod_dir, "turn.flag.seen")} do
       {{:ok, f}, {:ok, s}} ->
         ft = String.trim(f)
         ft != "" and ft == String.trim(s)
@@ -82,17 +98,6 @@ defmodule Fleet.Spawner.Pod.TurnFlag do
   end
 
   def delivered?(_), do: false
-
-  @doc """
-  Whether `turn.flag.seen` exists. watch.sh creates its baseline when arming, before any wake;
-  Pod uses this to stop bootstrap engage. Unlike `delivered?/1`, no particular turn is acknowledged.
-  Launch calls `reset/1` to remove stale acknowledgements, including on resumed pods.
-  """
-  @spec monitor_armed?(Path.t() | nil) :: boolean()
-  def monitor_armed?(pod_dir) when is_binary(pod_dir),
-    do: File.exists?(Path.join(pod_dir, "turn.flag.seen"))
-
-  def monitor_armed?(_), do: false
 
   @doc """
   Removes turn.flag and turn.flag.seen at launch to prevent acknowledgements surviving a restart.

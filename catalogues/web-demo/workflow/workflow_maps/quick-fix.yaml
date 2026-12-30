@@ -3,8 +3,8 @@
 # =============================================================================
 #
 # Une carte decrit un PIPELINE : qui travaille, dans quel ordre, qui juge, et ce
-# qu'il faut pour fusionner. Un ticket choisit sa carte ; deux tickets du meme
-# projet peuvent en prendre deux differentes.
+# qu'il faut pour fusionner. Un projet a UNE carte (le `pipeline_default` de son
+# `.lcars.json`), et chacun de ses tickets la suit.
 #
 # C'EST ICI QUE VIT LE NIVEAU D'EXIGENCE. Le runtime n'a pas de reglage « strict »
 # ou « permissif » : il execute la carte qu'on lui donne. Changer d'exigence, c'est

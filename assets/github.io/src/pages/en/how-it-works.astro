@@ -1,0 +1,130 @@
+---
+import Site from '../../layouts/Site.astro';
+import SectionHead from '../../components/SectionHead.astro';
+import { cards, verdicts } from '../../lib/catalogue.js';
+const CARDS = cards();
+const V = verdicts();
+const sections = [
+  { id: 'chaine',  label: 'From brief to deliverable' },
+  { id: 'carte',   label: 'Choosing your policy' },
+  { id: 'memoire', label: 'Nothing lives in memory' },
+  { id: 'faces',   label: 'The two faces' }
+];
+---
+<Site title="LCARS — How it works" current="/en/how-it-works/" sections={sections}>
+  <header class="head">
+    <div class="elbow" aria-hidden="true"></div>
+    <div>
+      <div class="caps" aria-hidden="true"><i></i><i></i><i></i></div>
+      <p class="eyebrow">The mechanics</p>
+      <h1>What holds the agents<br /><em>is not in their prompt.</em></h1>
+      <p class="lede">Four mechanisms, and none relies on a model's good will. A chain of steps
+      nobody can skip, a policy that lives as data, a state that survives shutdown, and a
+      separation between what leaves the project and what never does.</p>
+      <p class="sig">everything below can be checked in <b>your</b> forge, with the tools you
+      already use — the {CARDS.length} policies and the {V.length} verdicts below are
+      <b>read from the catalogue</b>, not copied</p>
+    </div>
+  </header>
+
+  <section>
+    <SectionHead id="chaine" title="From brief to deliverable" cap="who acts, and what gets laid down" />
+    <p class="intro">Five moves. The colour says who acts: you in mauve, the machine in amber, an
+    agent in blue. Each step lays its result down on the forge — and it is that deposit, not a
+    variable in memory, that allows the next move.</p>
+    <div class="ladder">
+      <div class="step"><div class="k" style="background:var(--mauve)"><b>1</b><i>you</i></div>
+        <div class="t"><b>You dictate the intent</b><span>To the agent that talks to you. It turns
+        it into a versioned, committed document, and opens the ticket citing that document at a
+        precise version.</span></div></div>
+      <div class="step"><div class="k" style="background:var(--blue)"><b>2</b><i>agent</i></div>
+        <div class="t"><b>The brief is judged before anyone codes</b><span>A judge reads it at the
+        cited version. Too vague to be executed: it does not guess, it sends it back to you.</span></div></div>
+      <div class="step"><div class="k" style="background:var(--blue)"><b>3</b><i>agent</i></div>
+        <div class="t"><b>The producer works, and commits locally</b><span>In a sandbox that
+        contains only its project. It does not push, it does not see the forge.</span></div></div>
+      <div class="step"><div class="k" style="background:var(--amber)"><b>4</b><i>machine</i></div>
+        <div class="t"><b>The system publishes and calls the jury</b><span>An agent that cannot
+        push cannot bypass what comes after — it is not an instruction, it is a power it does not
+        have.</span></div></div>
+      <div class="step"><div class="k" style="background:var(--amber)"><b>5</b><i>machine</i></div>
+        <div class="t"><b>The judges vote, the seal falls</b><span>Each judge gives its opinion as
+        a native review, under its own name. Unanimity required. Then provenance is checked and
+        the merge happens.</span></div></div>
+    </div>
+  </section>
+
+  <section>
+    <SectionHead id="carte" title="Choosing your policy" cap={`${CARDS.length} cards, read from the catalogue`} />
+    <p class="intro">A throwaway PoC and a system that drives 230 V do not deserve the same
+    ceremony. You choose a <b>card</b> — it decides who judges, whether CI blocks, and how many
+    times the work goes round again. The card <b>IS</b> the declaration: no separate level next to
+    it. Changing severity <b>never</b> changes the engine: you take another card. Here are the
+    catalogue's cards, with their own description — quoted as the catalogue writes it, in
+    French.</p>
+    <div class="bands">
+      {CARDS.map((c) => (
+        <div class="band">
+          <div class="lab" style={`background:${c.jury.length >= 2 ? 'var(--salmon)' : c.jury.length === 1 ? 'var(--amber)' : 'var(--blue)'}`}>
+            <b>{c.name}</b>
+            <i>{c.jury.length ? `${c.jury.length} judge${c.jury.length > 1 ? 's' : ''}` : 'no judge'}</i>
+          </div>
+          <div class="body">
+            <span lang="fr">{c.presentation}</span>
+            <p class="note" style="margin-top:8px">
+              jury: <b>{c.jury.length ? c.jury.join(', ') : 'none'}</b>
+              {c.rounds !== null && <> · max rework rounds: <b>{c.rounds}</b></>}
+              {c.steps.length > 0 && <> · steps: <b>{c.steps.join(' → ')}</b></>}
+            </p>
+          </div>
+        </div>
+      ))}
+    </div>
+    <p class="note">The choice of card is never self-assessed: the human declares it, by
+    choosing. An agent that rationalises “it’s not that serious” is exactly the behaviour this
+    human choice exists to prevent.</p>
+  </section>
+
+  <section>
+    <SectionHead id="memoire" title="Nothing lives in memory" cap="the principle that makes the rest possible" />
+    <p class="intro">It is the rule everything follows from. A fact that matters is never carried
+    by an agent's memory or by a runtime variable: it is laid down on the forge before it has the
+    right to exist. Cut everything in the middle of a mission, switch back on: the fleet resumes
+    where it was, because it rereads instead of remembering.</p>
+    <div class="bands">
+      <div class="band"><div class="lab" style="background:var(--amber)"><b>State is a label</b><i>readable without a tool</i></div>
+        <div class="body">A ticket's position, the lock that stops two agents from starting on it,
+        the call to the human: everything is in labels on the issue. <b>You follow the race in the
+        Issues tab</b>, without installing anything.</div></div>
+      <div class="band"><div class="lab" style="background:var(--blue)"><b>The brief is a commit</b><i>pinned to a version</i></div>
+        <div class="body">Not a message that can be rewritten: a versioned document, cited at a
+        <b>precise</b> version. What is judged is that version.</div></div>
+      <div class="band"><div class="lab" style="background:var(--green)"><b>The verdict is a review</b><i>signed, dated</i></div>
+        <div class="body">Each judge votes under its own identity. An opinion bears on the code it
+        saw: a new push makes it stale automatically.</div></div>
+    </div>
+    <blockquote style="margin-top:18px">
+      <p class="q">“A fact is never carried by RAM alone.”</p>
+      <p class="a">This sentence has a cost — you have to write to the forge before acting. In
+      return it buys the only thing that matters when agents work unsupervised: a system you can
+      switch off.</p>
+    </blockquote>
+  </section>
+
+  <section>
+    <SectionHead id="faces" title="The two faces" cap="what leaves, and what stays" />
+    <p class="intro">A project has two productions that do not follow the same rules. What leaves
+    the project — the code, and the documentation that goes with it — must pass a jury. And the
+    workshop — backlog, plans, design notes — which never leaves the project.</p>
+    <div class="two">
+      <div class="tile"><b>The code face</b><span>Main branch, full pipeline, jury and seal. The
+      documentation that leaves lives there too, and is judged like the code. It is the default
+      path.</span></div>
+      <div class="tile m"><b>The workshop</b><span>A dedicated branch, a writer, no jury — because
+      nothing written there leaves the project. The architect reviews what is delivered
+      there.</span></div>
+    </div>
+    <p class="note">The choice is made <b>per ticket</b>, according to its destination, not per
+    project: the same repository produces code and workshop notes in the same day.</p>
+  </section>
+</Site>

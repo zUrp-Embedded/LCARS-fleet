@@ -3,10 +3,10 @@ defmodule Fleet.Pilot.StepRunConsumer.Verdict do
   Decodes completion envelopes and renders their verdict/summary text without consumer state.
   Shared unwrapping and coercion keep rendering consistent with the decoded payload.
 
-  GateDecision owns the compile-time vocabulary. Known decision plus nonempty reason
-  is then checked against gate-decision.json via SchemaCache. Invalid input yields
-  halt_invalid and a reason for correction; schema refusals warn. Schema loading itself
-  can raise, so this module is not purely computational.
+  GateDecision owns the vocabulary, the unwrapping and the validation, shared with MCP's
+  `submit_result` so that a live judge and this consumer read an envelope the same way. Invalid
+  input yields halt_invalid and the reason; refusals warn here. Schema loading itself can raise,
+  so this module is not purely computational.
 
   Optional details.findings uses its own schema, independent of envelope validity.
   Valid maps (including decoded JSON strings) are extracted and removed from prose;
@@ -16,9 +16,6 @@ defmodule Fleet.Pilot.StepRunConsumer.Verdict do
   """
 
   require Logger
-
-  # Compile-time vocabulary from GateDecision, usable in guards.
-  @gate_decisions Fleet.Workflow.GateDecision.decisions()
 
   @schema_file "gate-decision.json"
 
@@ -47,51 +44,18 @@ defmodule Fleet.Pilot.StepRunConsumer.Verdict do
   La validation complete suit le controle du vocabulaire et du reason non vide.
   """
   @spec gate_decision_with_reason(term()) :: {String.t(), String.t() | nil}
-  def gate_decision_with_reason(result) when is_map(result) do
-    reason = result["reason"]
+  def gate_decision_with_reason(result) do
+    case Fleet.Workflow.GateDecision.validate(result) do
+      {"halt_invalid", why} = refused when is_map(result) ->
+        Logger.warning(
+          "StepRunConsumer: verdict #{inspect(result["decision"])} refused — #{@schema_file} " <>
+            "envelope invalid (#{why}); fail-closed halt_invalid"
+        )
 
-    if result["decision"] in @gate_decisions and is_binary(reason) and reason != "" do
-      case ExJsonSchema.Validator.validate(resolved_schema(@schema_file), result) do
-        :ok ->
-          {result["decision"], nil}
+        refused
 
-        {:error, errors} ->
-          Logger.warning(
-            "StepRunConsumer: verdict #{inspect(result["decision"])} refused — " <>
-              "#{@schema_file} envelope invalid (#{inspect(errors)}); fail-closed halt_invalid"
-          )
-
-          {"halt_invalid", describe_violations(errors)}
-      end
-    else
-      {"halt_invalid", missing_envelope(result)}
-    end
-  end
-
-  def gate_decision_with_reason(_), do: {"halt_invalid", "aucun verdict lisible dans le resultat"}
-
-  # Give the correction agent JSON pointers and messages, capped at 600 characters.
-  # Preserve unfamiliar list-entry shapes through inspect.
-  defp describe_violations(errors) when is_list(errors) do
-    errors
-    |> Enum.map_join(" · ", fn
-      {msg, path} when is_binary(msg) and is_binary(path) -> "#{path} : #{msg}"
-      other -> inspect(other)
-    end)
-    |> String.slice(0, 600)
-  end
-
-  # The caller already established a map; name the first missing/invalid envelope field.
-  defp missing_envelope(result) when is_map(result) do
-    cond do
-      is_nil(result["decision"]) ->
-        "cle `decision` absente"
-
-      result["decision"] not in @gate_decisions ->
-        "`decision` hors vocabulaire : #{inspect(result["decision"])}"
-
-      true ->
-        "cle `reason` absente ou vide — un verdict sans motif n'en est pas un"
+      decided ->
+        decided
     end
   end
 
@@ -190,43 +154,7 @@ defmodule Fleet.Pilot.StepRunConsumer.Verdict do
   # Unwrap one worker envelope; retain non-map terms for downstream defensive handling.
   # A direct decision map bypasses producer normalization.
   @spec unwrap_worker_envelope(term()) :: term()
-  def unwrap_worker_envelope(%{"decision" => _} = direct), do: direct
-
-  # Copy outer status only when inner lacks it, so normalization can retain blocking information.
-  def unwrap_worker_envelope(%{"status" => status, "result" => inner}) when is_map(inner),
-    do: inner |> Map.put_new("status", status) |> normalize_producer()
-
-  def unwrap_worker_envelope(other), do: normalize_producer(other)
-
-  # Translate subagent BLOCKED/NEEDS_CONTEXT into the system's blocked flag.
-  # Fill an empty summary from concerns without choosing or rewriting their substance.
-  @blocked_statuses ~w(blocked needs_context)
-
-  # After normalization, status is transport metadata and removed; concerns remain.
-  defp normalize_producer(m) when is_map(m) do
-    m |> block_from_status() |> summary_from_concerns() |> Map.delete("status")
-  end
-
-  defp normalize_producer(other), do: other
-
-  # Blocking status wins over explicit blocked:false; comparison ignores case and whitespace.
-  defp block_from_status(m) do
-    status = m |> Map.get("status") |> safe_str() |> String.downcase() |> String.trim()
-
-    if status in @blocked_statuses, do: Map.put(m, "blocked", true), else: m
-  end
-
-  defp summary_from_concerns(m) do
-    summary = m |> Map.get("summary") |> safe_str() |> String.trim()
-
-    case {summary, Map.get(m, "concerns")} do
-      {"", [_ | _] = concerns} ->
-        Map.put(m, "summary", Enum.map_join(concerns, "\n", &"- #{safe_str(&1)}"))
-
-      _ ->
-        m
-    end
-  end
+  def unwrap_worker_envelope(envelope), do: Fleet.Workflow.GateDecision.unwrap(envelope)
 
   @doc false
   # Name the judge in the trace; halt_invalid describes rejected input, not an authored verdict.
@@ -242,6 +170,51 @@ defmodule Fleet.Pilot.StepRunConsumer.Verdict do
 
     if is_binary(reason) and reason != "", do: base <> "\nMotif : #{reason}", else: base
   end
+
+  # A PR juror's decisions that say the producer has nothing to correct: the decision is the
+  # human's, an information is missing, or the deliverable should be dropped. They go to the
+  # architect (`StepRunBuild` routes them before `review_event/1`), never into a rework.
+  @escalation_decisions ~w(escalate_user halt_wait_input abandon)
+
+  @doc false
+  @spec escalation_decision?(term()) :: boolean()
+  def escalation_decision?(decision), do: decision in @escalation_decisions
+
+  @doc false
+  # The escalating juror's verdict, as the architect reads it: who, which decision, what it means,
+  # then the juror's own reason, details and reasoning.
+  @spec escalation_body(String.t(), String.t(), term()) :: String.t()
+  def escalation_body(judge_label, decision, result) do
+    {reason, details, chain} =
+      if is_map(result) do
+        {result |> Map.get("reason") |> safe_str() |> String.trim(),
+         format_review_details(Map.get(result, "details")),
+         format_review_chain(Map.get(result, "chain"))}
+      else
+        {"", nil, nil}
+      end
+
+    [
+      "**ESCALADE** — verdict du juge **#{judge_label}**, décision `#{decision}` : " <>
+        escalation_meaning(decision),
+      if(reason != "", do: "Motif : " <> reason),
+      details,
+      chain
+    ]
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.join("\n\n")
+  end
+
+  defp escalation_meaning("escalate_user"),
+    do: "la décision revient à l'humain, pas au producteur."
+
+  defp escalation_meaning("halt_wait_input"),
+    do: "une information manque pour juger, et le producteur ne peut pas la fournir."
+
+  defp escalation_meaning("abandon"),
+    do:
+      "le juge tient ce livrable pour à abandonner. Retirer le ticket reste ton geste " <>
+        "(`issue_retire`), pas le sien."
 
   @doc false
   @spec review_event(String.t()) :: atom()

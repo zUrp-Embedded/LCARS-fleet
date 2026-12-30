@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: .claude/skills/state_of_the_fleet/probes/50-projects.sh
-# AUTHOR: starfleet toolkit
-# DATE: 2026-07-31
-# STATUS: actif — sonde 50 : les projets, sur disque et sur la forge
+# actif — sonde 50 : les projets, sur disque et sur la forge
 #
 # LIAISONS PAR CONSTRUCTION. Comme `60-self`, cette sonde ne code aucune attente en dur ; contrairement
 # a elle, la declaration ne vit pas dans un fichier de donnees mais dans la SOURCE DU RUNTIME, et on

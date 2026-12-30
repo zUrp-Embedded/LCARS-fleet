@@ -1,0 +1,72 @@
+# La carte DOC : une correction de prose (README, notice, documentation) produite par le scribe sur
+# la face CODE et fusionnée SANS AUCUN JUGE — bornée par la machine, pas par un lecteur
+# (décision du capitaine, 2026-11-01 : « la carte doc n'a aucun lecteur, seulement une borne
+# machine »).
+#
+# CHOISIE AU TICKET, JAMAIS PAR UN PROJET : `choice_only: true` en dérive `scope: ticket`. Un
+# architecte la nomme à `issue_create` (`card: doc`, destination code), et seulement pour un projet
+# qui A UNE BORNE : la sienne (`doc_bound` dans son `.lcars.json`), sinon celle que son catalogue
+# déclare par défaut (`doc_bound` de `catalogue.yaml`). Celle du projet REMPLACE celle du catalogue,
+# sans fusion clé par clé. Ni l'une ni l'autre — ou une borne de projet invalide, qui ne retombe
+# jamais sur le défaut — et `issue_create` refuse, avant toute écriture. Aucun défaut n'existe dans
+# le code : pas de borne, pas de carte.
+#
+# LA BORNE est vérifiée deux fois, par la machine, sur le diff RÉEL (`Fleet.Workflow.DocBound`) :
+#   - à la LIVRAISON du scribe : le fait système `diff_within_bound`, mesuré sur le commit livré
+#     contre la branche de code de la forge. Hors borne → REWORK borné du scribe, avec la remédiation
+#     qui nomme le chemin fautif ou la taille ;
+#   - au MERGE, sur la tête qu'on fusionne : hors borne, tête déplacée depuis la vérification, ou
+#     borne absente → AUCUN merge, escalade à l'architecte.
+# La borne du projet vit dans le `.lcars.json` racine, que toute livraison a interdiction de
+# toucher ; celle du catalogue, dans le catalogue livré, hors de portée de toute livraison d'un
+# projet : ni un producteur ni l'architecte ne peut l'élargir par un ticket du projet qu'elle borne.
+#
+# LE MERGE EST FORCÉ, ET SEULEMENT ICI (`merge: forced_within_bound`, voie B du capitaine) : `main`
+# exige des approbations que cette carte ne produit pas. Le pilote fusionne alors sous le compte
+# système, propriétaire de l'org donc admin du dépôt, avec `force_merge` et la tête vérifiée en
+# `head_commit_id` — jamais sous le rail merge des autres cartes, qui gardent leur requête inchangée.
+# Aucune approbation factice n'est posée. Le publish refuse cette clé sur une carte qui aurait un
+# jury, une CI ignorée, un producteur d'atelier, une portée projet ou une porte qui ne cite pas la
+# borne (`Loader.ensure_forced_merge_shape!`).
+#
+# CI REQUISE : le runtime lit le verdict du runner sur la tête AVANT tout forçage, quel que soit ce
+# que `force_merge` saute côté forge — sur ce chemin, il est le seul garant du vert. Rouge → rework
+# du scribe ; en attente ou absente → attente bornée, puis escalade (le comportement de `CiGate`).
+
+kind: WorkflowMap
+metadata:
+  name: doc
+  description: "Correction de prose sur la face code (README, notice, documentation) sans juge — le scribe rédige, la machine borne : le diff doit rester dans la borne doc du projet (`doc_bound` de son `.lcars.json`, sinon la borne par défaut de son catalogue : chemins permis, taille maximale), vérifiée à la livraison et au merge ; CI verte requise ; merge forcé par le compte système. Choisie au ticket par l'architecte (`card: doc`), jamais déclarée par un projet, refusée à un projet sans borne."
+  presentation: "DOC : faire corriger de la PROSE sur la face code — un README, une notice, une page de documentation — sans convoquer de juge. QUAND LA CHOISIR : le changement est du texte que personne n'a besoin de relire pour le croire juste (une coquille, une notice à jour, une page réécrite), et le projet A UNE BORNE doc (les chemins permis et la taille maximale) : la sienne (`doc_bound` de son `.lcars.json`), sinon celle que son catalogue déclare par défaut — celle du projet remplace entièrement celle du catalogue. Sans borne, ni du projet ni du catalogue, `issue_create` refuse cette carte, comme pour une borne de projet invalide (elle ne retombe jamais sur le défaut) : c'est à l'humain du projet de la poser ou de la réparer. PAS DE JUGE, UNE BORNE MACHINE : le scribe rédige, puis la machine mesure le diff réel. LA BORNE REFUSE : un chemin hors des `paths` déclarés ; un diff plus grand que `max_lines` (lignes ajoutées + retirées) ou que `max_files` ; et toujours, même couvert par les `paths`, le PLANCHER DUR — `.lcars.json`, tout `.gitea/`, les fichiers de consignes du harnais (`CLAUDE.md`…), `.claude`. HORS BORNE À LA LIVRAISON : le scribe reprend, deux fois au plus, avec la remédiation qui nomme le chemin fautif ou la taille. CI : la CI du projet doit être VERTE sur la tête ; rouge, le scribe reprend ; pendante ou absente, attente bornée puis escalade. AU MERGE, sur la tête fusionnée : hors borne, tête déplacée depuis la vérification, ou borne disparue → AUCUN merge, le ticket te revient en escalade (`lcars-awaits-arch`) avec la cause. Dans la borne et au vert, le compte système fusionne en forçant la protection de `main` : aucune approbation n'est posée. Ce qui touche au code, ou dépasse la borne, est un TICKET CODE sur la carte du projet. Se choisit au ticket (`card: doc`, destination code), jamais par un projet."
+  # Atteinte seulement par le choix d'un architecte ; `scope: ticket` en dérive, et le publish
+  # refuse `scope: project` à côté — un projet ne peut pas en faire sa carte.
+  choice_only: true
+
+spec:
+  # Jury VIDE délibéré — décision du capitaine. Le plancher mécanique de la livraison (identité,
+  # secrets, ancêtre, sceau, chemins interdits) tient comme pour toute carte, plus la borne.
+  jury: []
+  # CI REQUISE, vérifiée par le runtime avant le merge forcé — cf. l'en-tête.
+  ci: required
+  # Le merge sans jury, forcé sous la borne — la seule carte qui le porte.
+  merge: forced_within_bound
+  # Budget anti-emballement : une livraison hors borne, ou une CI rouge, relance le scribe deux fois
+  # au plus, puis l'architecte.
+  max_rework_rounds: 2
+  steps:
+
+    # --- Étape unique (racine ET terminale) : la prose, sur la face code ---
+    redaction:
+      role: scribe
+      # Le workspace du scribe clone `main`, sa PR y retourne.
+      face: code
+      needs: []
+      inputs:
+        - ticket.body               # le brief de l'architecte : ce qu'il faut écrire, où
+      gate:
+        # Une règle `terminal` en échec rend un REWORK borné (`Fleet.Workflow.Gates`), jamais une
+        # escalade. `diff_within_bound` est un FAIT SYSTÈME (`Fleet.Workflow.DocBound`), mesuré sur
+        # le commit livré : ce que le scribe déclarerait sous ce nom dans son résultat est ignoré.
+        type: terminal
+        rules:
+          - "diff_within_bound"

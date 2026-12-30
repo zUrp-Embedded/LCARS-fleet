@@ -225,15 +225,19 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
     with {:ok, _} <- forge.add_label(repo, lock_target, @in_flight_label, forge_opts),
          _ = start_stopwatch_as_role(forge, repo, lock_target, profile, forge_opts, role),
          {:ok, _} <- maybe_spawn(spawner, alive_before?, profile, issue_id, spawn_opts),
-         :ok <- enqueue_brief(task_queue, pod_id, role, issue_id, issue_number, brief, spawn_opts) do
-      # Preserve the recovery result: admission remains even when wake fails.
-      # The caller must count the typed wake error rather than report a clean spawn.
-      wake_recovery.(
-        pod_id,
-        fn -> maybe_spawn(spawner, false, profile, issue_id, spawn_opts) end,
-        wake_fun: fn p -> safe_wake(spawner, p) end
-      )
-      |> wake_outcome(order, alive_before?)
+         {:ok, queued} <-
+           enqueue_brief(
+             task_queue,
+             pod_id,
+             role,
+             issue_id,
+             {repo, issue_number, lock_target},
+             brief,
+             spawn_opts
+           ) do
+      wake_queued(queued, order, alive_before?, fn ->
+        recover_wake(wake_recovery, spawner, order, issue_id)
+      end)
     else
       {:error, _} = err ->
         # This branch also handles a failed add_label before any pod spawn.
@@ -241,15 +245,16 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
         _ = if not alive_before?, do: safe_kill(spawner, pod_id)
 
         # Report removal's result. Reconciliation depends on observed ownership and successful
-        # later reads/writes; the log's fixed two-tick recovery claim is not guaranteed.
-        lock_state =
+        # later reads/writes, and paces its reclaims (Poller.Reconciliation's budget): no fixed
+        # recovery delay is claimed for a lock left in place.
+        {lock_state, next} =
           case forge.remove_label(repo, lock_target, @in_flight_label, forge_opts) do
             {:ok, _} ->
-              "lock removed"
+              {"lock removed", "re-dispatch on next tick"}
 
             other ->
-              "lock removal FAILED (#{inspect(other)}) — issue stays lcars-in-flight, " <>
-                "Poller reconciliation reclaims (≤2 ticks)"
+              {"lock removal FAILED (#{inspect(other)}) — issue stays lcars-in-flight",
+               "the Poller's reconciliation reclaims the lock, then the ticket is re-dispatched"}
           end
 
         # Stop with the same role identity even when the preceding attempt failed.
@@ -257,7 +262,7 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
 
         Logger.warning(
           "StepDispatcher: dispatch role=#{role} pod=#{pod_id} #{log_ctx} → #{inspect(err)} " <>
-            "(#{lock_state}#{if(alive_before?, do: "", else: ", pod killed")} — re-dispatch on next tick)"
+            "(#{lock_state}#{if(alive_before?, do: "", else: ", pod killed")} — #{next})"
         )
 
         compensated_verdict(err)
@@ -268,7 +273,7 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
   # No declared identity skips the metric. Missing required credentials warn at start.
   # Returned metric failures are ignored; exceptions are not caught by these wrappers.
   defp start_stopwatch_as_role(forge, repo, lock_target, profile, forge_opts, role) do
-    case forge_identity_or_none(profile, forge_opts, role) do
+    case forge_identity_or_none(profile, forge_opts, repo, role) do
       {:ok, ro} ->
         forge.start_stopwatch(repo, lock_target, ro)
 
@@ -286,7 +291,7 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
 
   # Same identity as the start — Gitea accepts the stop ONLY from the user who started it.
   defp stop_stopwatch_as_role(forge, repo, lock_target, profile, forge_opts, role) do
-    with {:ok, ro} <- forge_identity_or_none(profile, forge_opts, role) do
+    with {:ok, ro} <- forge_identity_or_none(profile, forge_opts, repo, role) do
       forge.stop_stopwatch(repo, lock_target, ro)
     end
   end
@@ -306,6 +311,32 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
     end
   end
 
+  # The broker keeps the order its pod already pulled when this one is identical to it
+  # (TaskQueue.Server): the agent is working on it, so it is not woken a second time for it.
+  defp wake_queued(:already_pulled, %Order{} = order, _alive_before?, _wake) do
+    Logger.info(
+      "StepDispatcher: order already pulled by its pod role=#{order.role} pod=#{order.pod_id} " <>
+        "#{order.log_ctx} — kept as it is, not re-woken"
+    )
+
+    {:ok, {:spawned, order.pod_id, order.role}}
+  end
+
+  defp wake_queued(:queued, %Order{} = order, alive_before?, wake),
+    do: wake.() |> wake_outcome(order, alive_before?)
+
+  # Preserve the recovery result: admission remains even when wake fails.
+  # The caller must count the typed wake error rather than report a clean spawn.
+  defp recover_wake(wake_recovery, spawner, %Order{} = order, issue_id) do
+    %Order{pod_id: pod_id, profile: profile, spawn_opts: spawn_opts} = order
+
+    wake_recovery.(
+      pod_id,
+      fn -> maybe_spawn(spawner, false, profile, issue_id, spawn_opts) end,
+      wake_fun: fn p -> safe_wake(spawner, p) end
+    )
+  end
+
   defp wake_outcome(:ok, %Order{} = order, alive_before?) do
     Logger.info(
       "StepDispatcher: #{disposition(alive_before?)} role=#{order.role} pod=#{order.pod_id} " <>
@@ -316,13 +347,15 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
   end
 
   # Keep lock, pod and queued brief after failed wake. This dispatcher does not periodically re-wake.
-  # Poller reconciliation uses @pulled_states: an unpulled pending task owns no lock.
+  # Poller reconciliation uses @pulled_states: an unpulled pending task owns no lock once its wait
+  # for a first pull is over (Poller.Reconciliation's moduledoc gives that wait).
   # After suspect observations and successful reclaim, dispatch can resume; no one-tick guarantee.
   defp wake_outcome({:error, reason}, %Order{} = order, alive_before?) do
     Logger.warning(
       "StepDispatcher: #{disposition(alive_before?)} role=#{order.role} pod=#{order.pod_id} " <>
-        "#{order.log_ctx} BUT wake UNREACHABLE → #{inspect(reason)} (lock+brief kept, re-wake on " <>
-        "next tick ; tally = error, not silently dispatched)"
+        "#{order.log_ctx} BUT wake UNREACHABLE → #{inspect(reason)} (lock+brief kept: the " <>
+        "Poller's reconciliation reclaims the lock, then the ticket is re-dispatched — at most " <>
+        "twice an hour once the pod keeps dying ; tally = error, not silently dispatched)"
     )
 
     {:error, {:wake_unreached, order.pod_id, order.role, reason}}
@@ -333,7 +366,19 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
 
   # The pod pulls the prepared order through TaskQueue/get_work_item; raw issue text would
   # bypass judge framing. metadata.issue keeps the parent issue correlation.
-  defp enqueue_brief(task_queue, pod_id, role, issue_id, number, payload, spawn_opts) do
+  #
+  # When the lock sits on a PR (review, rework), the task says so: its pod may be named after the
+  # issue (`…-issue-7-engineer` reworking PR #8), and reconciliation reads lock ownership from the
+  # ASSIGNED task — otherwise a live rework loses its PR lock as an orphan within two ticks.
+  defp enqueue_brief(
+         task_queue,
+         pod_id,
+         role,
+         issue_id,
+         {repo, number, lock_target},
+         payload,
+         spawn_opts
+       ) do
     # Queue the final content, with pins in separate fields; do not reconstruct an ops-path instruction.
     attrs = %{
       issue_id: issue_id,
@@ -341,14 +386,20 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
       brief: payload,
       brief_ref: Keyword.get(spawn_opts, :brief_ref),
       brief_sha: Keyword.get(spawn_opts, :brief_sha),
-      metadata: %{"issue" => number}
+      metadata: lock_metadata(%{"issue" => number}, repo, number, lock_target)
     }
 
     case task_queue.enqueue(pod_id, attrs) do
-      {:ok, _task} -> :ok
+      {:ok, %{state: :assigned}} -> {:ok, :already_pulled}
+      {:ok, _task} -> {:ok, :queued}
       {:error, reason} -> {:error, {:enqueue_failed, reason}}
     end
   end
+
+  defp lock_metadata(meta, _repo, number, number), do: meta
+
+  defp lock_metadata(meta, repo, _number, pr),
+    do: Map.merge(meta, %{"repo" => repo, "lock_pr" => pr})
 
   defp safe_wake(spawner, pod_id) do
     if Fleet.Opts.exported?(spawner, :wake_pod, 1), do: spawner.wake_pod(pod_id), else: :ok
@@ -385,9 +436,9 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
   end
 
   # No declared forge identity is distinct from unavailable credentials.
-  defp forge_identity_or_none(profile, forge_opts, role) do
+  defp forge_identity_or_none(profile, forge_opts, repo, role) do
     if Fleet.CapProfile.forge_identity?(profile) do
-      Fleet.Forge.Client.as_role(forge_opts, role)
+      Fleet.Forge.Client.as_role(forge_opts, repo, role)
     else
       :no_identity
     end
@@ -444,7 +495,9 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
     do: Fleet.PodId.for_issue(repo, number, role)
 
   @doc """
-  Checks pod state before costly project resolution. One-shot lifetime proceeds directly.
+  Checks pod state before costly project resolution. A pod whose completion is still running
+  (`Fleet.Pilot.CompletionsInFlight`) is busy, whatever its lifetime; otherwise one-shot lifetime
+  proceeds directly.
   For context-long lifetimes, busy or uncertain state defers. An absent pod proceeds;
   a ready instance-scoped pod preserves its ticket context, while a ready project-scoped
   pod requests reprovision for a potentially different ticket.
@@ -454,17 +507,26 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
   """
   @spec project_scope_decision(String.t(), module(), String.t(), String.t()) ::
           :proceed | :role_busy | :ready_needs_reprovision
-  def project_scope_decision("one-shot", _spawner, _pod_id, _slot), do: :proceed
+  def project_scope_decision(lifetime, spawner, pod_id, slot) do
+    # ⚠ A COMPLETION OF THIS POD STILL PUBLISHING MAKES IT BUSY, WHATEVER THE SPAWNER SAYS. The pod
+    # may be gone (it exited after submitting); a spawn under its id would move the workspace its
+    # publication is fetching to the morgue (`Fleet.Pilot.CompletionsInFlight`).
+    if Fleet.Pilot.CompletionsInFlight.pod?(pod_id),
+      do: :role_busy,
+      else: scope_decision(lifetime, spawner, pod_id, slot)
+  end
+
+  defp scope_decision("one-shot", _spawner, _pod_id, _slot), do: :proceed
 
   # Instance context belongs to the same ticket through rework; do not reset it as if switching subjects.
-  def project_scope_decision(_context_long, spawner, pod_id, "instance") do
+  defp scope_decision(_context_long, spawner, pod_id, "instance") do
     case pipe_rebrief_state(spawner, pod_id) do
       :busy -> :role_busy
       _dead_or_ready -> :proceed
     end
   end
 
-  def project_scope_decision(_context_long, spawner, pod_id, _project) do
+  defp scope_decision(_context_long, spawner, pod_id, _project) do
     case pipe_rebrief_state(spawner, pod_id) do
       :dead -> :proceed
       :busy -> :role_busy
@@ -543,26 +605,41 @@ defmodule Fleet.Pilot.StepDispatcher.Spawn do
   end
 
   @doc """
-  Refreshes a reused pod's lcars/base without clearing its ticket context. Cold
+  Refreshes a reused pod's lcars/base without clearing its ticket context. The project, resolved
+  on the PR's branch, pins that branch's head on the forge: the pod's workspace follows it, made
+  anew there in place when the forge moved past what the pod pushed
+  (`Fleet.ProjectBootstrap.Phase.Clone.refresh_work_base/3`). Cold
   reprovision supplies its own base refresh; :not_found permits a later fresh clone.
-  Returned refresh errors defer. Missing project/capability skips the operation;
-  raised exceptions and unexpected results are not handled here.
+  Returned refresh errors defer: `on_refused` receives the refusal's reason, which the skip does
+  not carry, because `Fleet.Labels.wait_for/1` reads the skip's fixed form. Missing
+  project/capability skips the operation; raised exceptions and unexpected results are not handled
+  here, and neither is a raising `on_refused`.
   """
   @spec refresh_conflict_base(
           :proceed | :ready_needs_reprovision,
           module(),
           String.t(),
-          map() | nil
+          map() | nil,
+          (term() -> term())
         ) :: :ok | {:skipped, :stale_base_unrefreshed}
-  def refresh_conflict_base(:ready_needs_reprovision, _spawner, _pod_id, _project), do: :ok
+  def refresh_conflict_base(decision, spawner, pod_id, project, on_refused \\ fn _why -> :ok end)
 
-  def refresh_conflict_base(:proceed, spawner, pod_id, project) do
+  def refresh_conflict_base(:ready_needs_reprovision, _spawner, _pod_id, _project, _on_refused),
+    do: :ok
+
+  def refresh_conflict_base(:proceed, spawner, pod_id, project, on_refused) do
     if is_map(project) and Fleet.Opts.exported?(spawner, :refresh_work_base, 2) do
       case spawner.refresh_work_base(pod_id, project) do
-        :ok -> :ok
+        :ok ->
+          :ok
+
         # Not registered = fresh spawn ahead: it pins its own base at clone.
-        {:error, :not_found} -> :ok
-        {:error, _} -> {:skipped, :stale_base_unrefreshed}
+        {:error, :not_found} ->
+          :ok
+
+        {:error, why} ->
+          _ = on_refused.(why)
+          {:skipped, :stale_base_unrefreshed}
       end
     else
       :ok

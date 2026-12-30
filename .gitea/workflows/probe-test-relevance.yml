@@ -1,0 +1,361 @@
+name: probe-test-relevance
+
+# LA SONDE DE PERTINENCE DE LCARS — `run_probe test-relevance` la lance à la BASE de la PR jugée
+# (runtime/lib/fleet/mcp/pod_tools/probe.ex). Même question que la sonde du gabarit, mêmes faits
+# `LCARS-PROBE`, même nom : « si on remet le code de la livraison à son état de base en gardant sa
+# suite de tests, la suite s'en aperçoit-elle ? » La base est le point de divergence de la PR (sa
+# merge-base), que le rail lit dans la PR : voir le gabarit, « LA BASE EST LE POINT DE DIVERGENCE ».
+#
+# ═══ CE FICHIER EST UNE COPIE ADAPTÉE DU GABARIT, ET VOICI EXACTEMENT EN QUOI IL DIFFÈRE ═══
+#
+# Le gabarit : runtime/priv/catalogue/project_template/main/.gitea/workflows/probe-test-relevance.yml.
+# Tout ce qui n'est pas listé ici en est repris tel quel — la récupération et le retrait du jeton,
+# `set +e` / `set -f`, la commande écrite dans un fichier et jouée en bash `-eo pipefail`, l'`env -i`
+# et le HOME vierge, le témoin puis la mesure, le contrat « prérequis indisponible » (code 75, lu aux
+# deux passes : son bloc est identique octet pour octet, et `.gitea/ci/suite.sh` le signe pour une
+# installation hex/rebar/deps qui échoue), le script tenu dans un bloc `{ … }`, le sceau des faits
+# et la relecture de la sortie du code de la tête (« LES FAITS SONT SCELLÉS » : leurs deux blocs
+# sont identiques octet pour octet), la sortie toujours en 0. Qui corrige le gabarit sur un
+# de ces points corrige ce fichier dans le même geste : une copie qui a divergé sans le dire est restée
+# rouge des centaines de runs sur un autre projet.
+#
+#   1. LE RUNNER ET L'IMAGE DE `ci.yml` (`lcars-ci`, `ubuntu:26.04`), pas `shell` + act-latest. La
+#      suite de LCARS ne tourne qu'en job privilégié (bwrap, `unshare -Ur` : voir ci.yml) ; ce runner
+#      est le seul qui le donne, il ne sert que ce dépôt, en capacité 1 — la sonde fait la queue
+#      derrière la CI (deploy/docker/runner-lcars.md).
+#   2. LA TOOLCHAIN DE LA CI, posée avant le témoin : git par apt (l'image n'en porte pas), puis
+#      `.gitea/ci/prepare.sh ci` de la tête, en root, comme dans ci.yml. Son échec est un fait
+#      (`toolchain-failed`), jamais un step sauté sans verdict. Sa sortie est relue comme celle de
+#      la suite (préfixée, marqueur défait). ⚠ C'est du code de la tête qui tourne en ROOT, dans un
+#      job privilégié : il pourrait lire la clé du sceau dans la mémoire du script. Le sceau tient
+#      contre ce que la suite IMPRIME, et contre la suite elle-même (compte `ci`) ; il ne tient pas
+#      contre un `prepare.sh` hostile, qui a déjà tout le conteneur.
+#   3. LA SUITE JOUE SOUS LE COMPTE `ci`, pas en root : `runuser -u ci` devant l'`env -i`. Les portes
+#      refusent root (gates.sh, suite.sh) parce que des témoins mesurent un refus de permission. Le
+#      dépôt et le HOME vierge sont donnés à `ci` après chaque checkout ; git, en root sur un arbre à
+#      `ci`, passe par `safe.directory`.
+#   4. LA MESURE EST RÉDUITE AUX FICHIERS DE TEST QUE LA LIVRAISON CHANGE. La suite entière, c'est la
+#      CI : ~45 min, deux fois, sur un runner unique. La sonde calcule les chemins du harnais qui
+#      diffèrent entre base (le point de divergence) et tête — ce que la livraison change, pas ce
+#      que `main` a reçu depuis —, demande à la suite lesquels elle sait jouer
+#      (`suite.sh --select`, dont l'erreur est relue comme la sortie de la suite), et les lui passe
+#      par `LCARS_SUITE_FILES` — la seule variable ajoutée à la liste blanche de l'`env -i`. Témoin
+#      et mesure jouent la même liste. Conséquences, dites par des faits :
+#        · harnais inchangé → `verdict=blind reason=harness-unchanged`, sans jouer : l'arbre de la
+#          mesure serait EXACTEMENT celui de la base, que la protection de `main` a déjà vu vert ;
+#        · harnais changé sans fichier de test (support, fixtures, scripts de .gitea/ci) →
+#          `verdict=inapplicable reason=no-test-file-changed` : quels tests inchangés en dépendent,
+#          la sonde ne le devine pas ;
+#        · sinon `scope=` (joués) et `unscoped=` (changés, non joués) accompagnent le verdict. Un
+#          `blind` ne parle que des fichiers de `scope` : un test inchangé qui mordrait par un
+#          support changé n'est pas mesuré.
+#   5. L'HISTOIRE ENTIÈRE des deux états, pas `--depth=1` : des témoins lisent la parenté de HEAD,
+#      ci.yml fait son checkout en `fetch-depth: 0`.
+#   6. PLAFOND 60 MIN, pas 15 : la toolchain (apt, Elixir, ruff) puis deux compilations du runtime.
+#      Mesuré par les essais du ticket #20 ; à remonter avec une suite réduite qui grossirait.
+#
+# ═══ LE NOM EST UNE GARDE ═══
+#
+# `probe-*`, JAMAIS `CI*` : le statut de ce job (`probe-test-relevance / relevance …`) ne matche pas
+# le `CI / *` que la protection de `main` exige. Renommé `CI-…`, son rouge bloquerait les merges.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "SHA du point de divergence de la PR (sa merge-base, donnée par le rail) — le code y retourne, la suite n'y retourne pas"
+        required: true
+      head_sha:
+        description: "SHA de la tête livrée — d'où vient le harnais, et où tourne le témoin"
+        required: true
+      harness:
+        description: "Chemins de PREUVE, séparés par des blancs (section `## Harness` du CLAUDE.md)"
+        required: false
+        default: ""
+      test_cmd:
+        description: "La commande EXACTE qui joue la suite (section `## Test` du CLAUDE.md)"
+        required: true
+
+jobs:
+  relevance:
+    runs-on: lcars-ci
+    container:
+      image: ubuntu:26.04
+    # Le plafond protège le runner de LCARS, qui sert aussi sa CI : une suite qui ne termine pas
+    # tuerait le job ici, et le rail lirait `probe-run-died` (des faits ouverts, pas de verdict).
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: sh
+    steps:
+      # Un seul step, comme le gabarit : un step à part qui échouerait ferait sauter celui-ci, et le
+      # run finirait rouge sans un fait.
+      - name: Sonder
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          PROBE_HARNESS: ${{ inputs.harness }}
+          PROBE_BASE: ${{ inputs.base_sha }}
+          PROBE_HEAD: ${{ inputs.head_sha }}
+          PROBE_TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          # ⚠ LES INPUTS ARRIVENT PAR L'ENVIRONNEMENT (PROBE_*), JAMAIS DANS LE TEXTE DE CE SCRIPT,
+          # ET CE SCRIPT NE PORTE AUCUNE EXPRESSION D'ACTIONS, PAS MÊME EN COMMENTAIRE : le moteur
+          # les interpole dans tout le texte du `run:`. Voir le gabarit pour l'histoire.
+          #
+          # PAS de `set -e` : l'échec de la suite EST la mesure. Et le runner le pose (`sh -e`) :
+          # sans la ligne suivante, le cas `relevant` tuerait le script avant son verdict.
+          #
+          # Tout le script tient dans ce bloc `{ … }`, analysé d'un coup avant de tourner, et finit par
+          # un `exit` : la suite ne peut pas réécrire ce qui reste à lire (voir le gabarit).
+          {
+          set +e
+          # Glob désactivée : `$harness` et `$scope` sont développés non quotés pour leur découpe.
+          set -f
+
+          # Une liste de chemins en une valeur de fait : des virgules, aucun blanc.
+          csv() { echo $* | tr ' ' ','; }
+          # git en root sur un arbre que `ci` possède : sans `safe.directory`, git le refuse.
+          g() { git -c safe.directory='*' "$@"; }
+          harness="$PROBE_HARNESS"
+          base="$PROBE_BASE"
+          head="$PROBE_HEAD"
+
+          # ── LE SCEAU DES FAITS (en-tête) : la clé est tirée avant que le code de la tête tourne ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          # `key` n'est jamais exportée, jamais passée en argument, et ne s'écrit qu'à la sortie.
+          # Aucune ligne de ce script ne porte le marqueur suivi d'un `clé=valeur` : un runner qui
+          # afficherait le script ne fabriquerait pas une première ligne de faits.
+          key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+          seal=$(printf '%s' "$key" | sha256sum | cut -d ' ' -f 1)
+          sealed=""
+          fact() { sealed="$sealed $*"; echo "LCARS-PROBE $*"; }
+          if [ "${#key}" -ne 64 ] || [ "${#seal}" -ne 64 ]; then
+            fact "probe=test-relevance base=${base} head=${head}"
+            fact "verdict=inapplicable reason=seal-unavailable"
+            echo "Pas de clé pour sceller les faits (od, sha256sum, /dev/urandom) : la suite n'est"
+            echo "pas jouée, car rien de ce qu'elle imprimerait ne se distinguerait d'un fait."
+            exit 0
+          fi
+          trap 'printf "%s\n" "LCARS-PROBE-SEAL ${key}${sealed}"' EXIT
+          fact "probe=test-relevance base=${base} head=${head} seal=${seal}"
+
+          work="$(pwd)"
+          # ── LA SORTIE DU CODE DE LA TÊTE (en-tête) : relue après coup, jamais diffusée ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          # Chaque ligne préfixée (aucune n'est une commande du runner), le marqueur défait.
+          head_out="$(pwd)/.lcars-probe-out"
+          replay() { LC_ALL=C sed -e 's/LCARS-PROBE/LCARS_PROBE/g' -e 's/^/| /' "$head_out"; }
+
+          if [ -z "$harness" ]; then
+            fact "verdict=inapplicable reason=no-harness-declared"
+            echo "Ce projet ne déclare aucun chemin de preuve (section '## Harness' de son CLAUDE.md)."
+            exit 0
+          fi
+
+          # Une commande vide fabriquerait un `blind` de toutes pièces.
+          if [ -z "$PROBE_TEST_CMD" ]; then
+            fact "verdict=inapplicable reason=no-test-cmd"
+            echo "Ce projet ne déclare aucune commande de test (section '## Test' de son CLAUDE.md)."
+            exit 0
+          fi
+
+          # La commande est un script, transcrit octet pour octet, joué en bash `-eo pipefail`.
+          cmd_file="$work/.lcars-probe-cmd.sh"
+          printf '%s\n' "$PROBE_TEST_CMD" > "$cmd_file"
+          chmod 644 "$cmd_file"
+
+          # ── L'image n'a pas git : apt, comme le premier step de ci.yml ──
+          export DEBIAN_FRONTEND=noninteractive
+          if ! apt-get update -q >/dev/null ||
+             ! apt-get install -y -q --no-install-recommends git ca-certificates >/dev/null; then
+            fact "verdict=inapplicable reason=tooling-unavailable"
+            echo "git n'a pas pu être installé dans l'image du job."
+            exit 0
+          fi
+
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          case "$url" in
+            http://*|https://*)
+              auth=$(printf '%s' "$url" | sed "s#://#://x-access-token:${FORGE_TOKEN}@#") ;;
+            *)
+              auth="$url" ;;
+          esac
+
+          git init -q repo || { fact "verdict=inapplicable reason=git-unavailable"; exit 0; }
+          cd repo
+          git remote add origin "$auth"
+
+          # `2>/dev/null` : l'URL porte le jeton, et git le recrache dans ses erreurs. Sans
+          # `--depth` : l'histoire entière des deux états (en-tête, point 5).
+          if ! git fetch -q origin "$base" 2>/dev/null ||
+             ! git fetch -q origin "$head" 2>/dev/null; then
+            fact "verdict=inapplicable reason=fetch-failed"
+            echo "Impossible de récupérer les deux états depuis la forge. Cause la plus fréquente :"
+            echo "le serveur n'autorise pas de demander un SHA non annoncé"
+            echo "(git config uploadpack.allowReachableSHA1InWant=true côté forge)."
+            exit 0
+          fi
+
+          # Le jeton sort ici, avant que le moindre code du livrable tourne : de `.git/config`, puis
+          # de l'environnement.
+          git remote remove origin || { fact "verdict=inapplicable reason=token-not-removed"; exit 0; }
+          unset FORGE_TOKEN
+
+          git checkout -q "$head" 2>/dev/null || {
+            fact "verdict=inapplicable reason=head-unreachable"
+            exit 0
+          }
+
+          missing=""
+          for p in $harness; do
+            [ -e "$p" ] || missing="$missing $p"
+          done
+          if [ -n "$missing" ]; then
+            fact "verdict=inapplicable reason=harness-absent paths=$(csv $missing)"
+            echo "Chemins déclarés absents de la tête livrée :$missing"
+            exit 0
+          fi
+
+          # ── LA PORTÉE : les fichiers du harnais que la livraison change (en-tête, point 4) ──
+          changed=$(g diff --name-only --no-renames --diff-filter=d "$base" "$head" -- $harness)
+          if [ "$?" -ne 0 ]; then
+            fact "verdict=inapplicable reason=base-unreachable"
+            exit 0
+          fi
+          changed=$(echo $changed)
+          if [ -z "$changed" ]; then
+            fact "verdict=blind reason=harness-unchanged harness=$(csv $harness)"
+            echo "La livraison ne change aucun chemin du harnais : la mesure jouerait l'arbre de base"
+            echo "tel quel, vert par la protection de main. La suite ne voit pas le code livré."
+            exit 0
+          fi
+          # La règle des exécutants est celle de la suite : on la lui demande (sans privilège, sans
+          # environnement — c'est du code de la tête).
+          scope=$(env -i PATH="$PATH" LANG=C bash --noprofile --norc .gitea/ci/suite.sh \
+            --select $changed 2>"$head_out")
+          selected=$?
+          replay
+          if [ "$selected" -ne 0 ]; then
+            fact "verdict=inapplicable reason=scope-unreadable changed=$(csv $changed)"
+            exit 0
+          fi
+          scope=$(echo $scope)
+          unscoped=""
+          for f in $changed; do
+            case " $scope " in *" $f "*) ;; *) unscoped="$unscoped $f" ;; esac
+          done
+          unscoped=$(echo $unscoped)
+          fact "scope=$(csv $scope) unscoped=$(csv $unscoped)"
+          if [ -z "$scope" ]; then
+            fact "verdict=inapplicable reason=no-test-file-changed changed=$(csv $changed)"
+            echo "La livraison change le harnais sans changer de fichier de test : quels tests"
+            echo "inchangés dépendent de ces fichiers, la sonde ne le devine pas."
+            exit 0
+          fi
+
+          # ── LA TOOLCHAIN DE LA CI (en-tête, point 2) ──
+          # Jouée comme dans ci.yml : en root, dans l'environnement du job, dont le jeton de la forge
+          # est déjà retiré. C'est la suite, plus bas, que l'`env -i` isole.
+          echo "===== TOOLCHAIN : .gitea/ci/prepare.sh ci ====="
+          bash .gitea/ci/prepare.sh ci >"$head_out" 2>&1 ; prepared=$?
+          replay
+          [ "$prepared" -eq 0 ] || {
+            fact "verdict=inapplicable reason=toolchain-failed"
+            echo "La préparation de la CI a échoué sur la tête livrée : rien n'est mesurable."
+            exit 0
+          }
+
+          probe_home="$work/.lcars-probe-home"
+          rm -rf "$probe_home" && mkdir -p "$probe_home" && chown ci:ci "$probe_home" || {
+            fact "verdict=inapplicable reason=probe-home-unavailable"
+            exit 0
+          }
+
+          # Jouée deux fois, à l'identique, sous `ci` et dans un environnement minimal : la liste
+          # blanche du gabarit, plus `LCARS_SUITE_FILES` (en-tête, points 3 et 4).
+          run_suite() {
+            runuser -u ci -- env -i \
+              PATH="$PATH" \
+              HOME="$probe_home" \
+              TMPDIR="${TMPDIR:-/tmp}" \
+              TERM="${TERM:-dumb}" \
+              LANG="${LANG:-C}" \
+              LC_ALL="${LC_ALL:-C}" \
+              CI=true \
+              LCARS_PROBE=1 \
+              LCARS_SUITE_FILES="$scope" \
+              bash --noprofile --norc -eo pipefail "$cmd_file"
+          }
+
+          # ── LE CONTRAT « PRÉREQUIS INDISPONIBLE » (en-tête) : un code, lu aux deux passes ──
+          # Bloc identique, octet pour octet, dans le gabarit et dans la copie de LCARS.
+          prereq_exit=75
+          prereq_unavailable() {
+            fact "verdict=inapplicable reason=prerequisite-unavailable pass=$1"
+            echo "La suite n'a pas pu démarrer : elle signale (code ${prereq_exit}) qu'un prérequis"
+            echo "externe — registre de paquets, miroir — était injoignable. Son journal, juste"
+            echo "au-dessus, le nomme. Rien n'a été mesuré : ce fait ne dit rien de la livraison,"
+            echo "ni du projet."
+          }
+
+          # ── 1. TÉMOIN — la portée doit être verte sur la tête livrée ──
+          echo "===== TÉMOIN : la portée sur la tête livrée ====="
+          start=$(date +%s)
+          run_suite >"$head_out" 2>&1 ; witness=$?
+          replay
+          fact "witness_exit=${witness} witness_s=$(( $(date +%s) - start )) env=minimal user=ci"
+
+          if [ "$witness" -eq "$prereq_exit" ]; then
+            prereq_unavailable witness
+            exit 0
+          fi
+          if [ "$witness" -ne 0 ]; then
+            fact "verdict=inapplicable reason=head-suite-red scope=$(csv $scope)"
+            echo "La portée est rouge sur la tête livrée. Son rouge sur le code de base ne"
+            echo "prouverait rien : on mesurerait une panne, pas une couverture."
+            echo
+            echo "⚠ LIRE CE ROUGE AVEC SA CONDITION : la sonde joue la suite dans un environnement"
+            echo "MINIMAL — aucun secret, aucune variable de l'opérateur, HOME vierge. Ce fait porte"
+            echo "sur la mesurabilité de la suite, PAS sur la livraison."
+            exit 0
+          fi
+
+          # ── 2. MESURE — arbre de BASE, puis le harnais rapatrié de la tête ──
+          # `-f` : ce que le témoin a laissé dans l'arbre ne bloque pas le retour à la base.
+          g checkout -q -f "$base" || {
+            fact "verdict=inapplicable reason=base-unreachable"
+            exit 0
+          }
+          g checkout -q "$head" -- $harness || {
+            fact "verdict=inapplicable reason=harness-not-restorable"
+            exit 0
+          }
+          chown -R ci:ci . || {
+            fact "verdict=inapplicable reason=tree-not-handed-over"
+            exit 0
+          }
+
+          echo "===== MESURE : code de base + harnais de la tête ====="
+          start=$(date +%s)
+          run_suite >"$head_out" 2>&1 ; reverted=$?
+          replay
+          fact "reverted_exit=${reverted} reverted_s=$(( $(date +%s) - start ))"
+
+          # Une panne de prérequis à la mesure n'est pas la suite qui s'aperçoit du code retiré.
+          if [ "$reverted" -eq "$prereq_exit" ]; then
+            prereq_unavailable measure
+            exit 0
+          fi
+          if [ "$reverted" -ne 0 ]; then
+            fact "verdict=relevant harness=$(csv $harness) scope=$(csv $scope)"
+            echo "La portée S'APERÇOIT de l'absence du code livré. Elle le prouve."
+          else
+            fact "verdict=blind harness=$(csv $harness) scope=$(csv $scope)"
+            echo "La portée reste VERTE sans le code livré : elle ne le prouve pas."
+            echo "Ce n'est pas un verdict sur la livraison — c'est un fait sur la suite."
+          fi
+
+          # TOUJOURS 0 : la sonde rapporte, le juge tranche (voir le gabarit). Seul `timeout-minutes`
+          # rend ce job rouge : des faits ouverts, sans ligne scellée — le rail lit `probe-run-died`.
+          exit 0
+          }

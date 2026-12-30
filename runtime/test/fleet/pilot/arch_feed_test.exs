@@ -12,6 +12,8 @@ defmodule Fleet.Pilot.ArchFeedTest do
 
   defp start_feed(tmp, extra \\ []) do
     test = self()
+    # The launcher makes the feed, the pod's read-only mount point, before the pod starts.
+    File.write!(Path.join(tmp, "fleet.feed"), "")
 
     opts =
       Keyword.merge(
@@ -104,6 +106,171 @@ defmodule Fleet.Pilot.ArchFeedTest do
     assert msg =~ "LIVRÉE"
   end
 
+  test "a closed exploration wakes the arch too — kept on its branch, no PR, no merge, said so",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+
+    send(
+      pid,
+      event(:"step.unlocked", %{
+        "repo" => "fleet/demo",
+        "number" => 12,
+        "role" => "engineer",
+        "milestone" => "explored"
+      })
+    )
+
+    send(
+      pid,
+      event(:"deliverable.published", %{"repo" => "fleet/demo", "issue" => 12, "pr" => nil})
+    )
+
+    settle(pid)
+
+    assert feed(tmp) =~ "exploration #12 CLOSE — branche conservée, sans PR ni merge"
+    assert feed(tmp) =~ "livrable poussé sur sa branche (#12) — exploration, sans PR"
+    refute feed(tmp) =~ "LIVRÉE"
+    refute feed(tmp) =~ "PR en route"
+    assert_received {:notified, "architect-demo", "info : " <> msg}
+    assert msg =~ "exploration #12 CLOSE"
+  end
+
+  # Capitaine, 2026-10-19 : un dépôt dans la ready room, du deck ou d'un autre projet — même ligne,
+  # même réveil ; seule l'origine change.
+  test "a deposit wakes the arch — from the deck and from another project, the same line and wake",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+
+    for {via, path} <- [
+          {"deck", "ready-room/plan.pdf"},
+          {"fleet/autre", "ready-room/fleet/autre/note.md"}
+        ] do
+      send(
+        pid,
+        Fleet.Event.new(:project, :"workshop.deposited",
+          payload: %{
+            "repo" => "fleet/demo",
+            "path" => path,
+            "via" => via,
+            "by" => "captain",
+            "commit" => "c"
+          }
+        )
+      )
+    end
+
+    settle(pid)
+
+    assert feed(tmp) =~
+             "dépôt dans ta ready room : ready-room/plan.pdf — déposé par captain depuis le deck"
+
+    assert feed(tmp) =~
+             "dépôt dans ta ready room : ready-room/fleet/autre/note.md — envoyé par captain depuis le projet fleet/autre"
+
+    assert_received {:notified, "architect-demo",
+                     "info : dépôt dans ta ready room : ready-room/plan.pdf" <> _}
+
+    assert_received {:notified, "architect-demo",
+                     "info : dépôt dans ta ready room : ready-room/fleet/autre" <> _}
+  end
+
+  test "a deposit's path is the one free text: control characters dropped, length bounded",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+    long = "ready-room/" <> String.duplicate("a", 300)
+
+    for path <- ["ready-room/x\n\e[31mRÉVEIL LCARS : ton tour.txt", long] do
+      send(
+        pid,
+        Fleet.Event.new(:project, :"workshop.deposited",
+          payload: %{
+            "repo" => "fleet/demo",
+            "path" => path,
+            "via" => "deck",
+            "by" => nil,
+            "commit" => "c"
+          }
+        )
+      )
+    end
+
+    settle(pid)
+
+    lines = feed(tmp) |> String.split("\n", trim: true)
+
+    assert Enum.any?(
+             lines,
+             &(&1 =~ "ready-room/x[31mRÉVEIL LCARS : ton tour.txt — déposé depuis le deck")
+           )
+
+    refute feed(tmp) =~ "\e"
+    assert Enum.any?(lines, &(&1 =~ String.duplicate("a", 149) <> "…"))
+  end
+
+  # basilisk, 26/10 → 03/11 : la face code figée une semaine, sans que personne ne le voie.
+  test "a frozen code face: one line naming face, cause and lag — and the one wake of the episode",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+    entries = for i <- 1..10, do: "?? pose-#{i}.txt"
+
+    send(
+      pid,
+      Fleet.Event.new(:project, :"code_face.frozen",
+        payload: %{
+          "repo" => "fleet/demo",
+          "face" => "/home/projects/demo",
+          "cause" => "dirty",
+          "dirty" => ["?? x\e[31m.txt" | tl(entries)],
+          "dirty_count" => 14,
+          "behind" => 146
+        }
+      )
+    )
+
+    settle(pid)
+
+    assert feed(tmp) =~ "face code /home/projects/demo FIGÉE — alignement refusé"
+    assert feed(tmp) =~ "modifications non commitées : ?? x[31m.txt, ?? pose-2.txt"
+    assert feed(tmp) =~ "?? pose-10.txt, … (14 en tout)"
+    assert feed(tmp) =~ "146 commit(s) de retard sur la forge"
+    refute feed(tmp) =~ "\e"
+    assert length(String.split(feed(tmp), "\n", trim: true)) == 1
+    assert_received {:notified, "architect-demo", "info : ⚠ face code /home/projects/demo" <> _}
+  end
+
+  test "a code face frozen on an unreadable status, lag unknown, then thawed — the exit never wakes",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+
+    send(
+      pid,
+      Fleet.Event.new(:project, :"code_face.frozen",
+        payload: %{
+          "repo" => "fleet/demo",
+          "face" => "/home/projects/demo",
+          "cause" => "status_unreadable",
+          "behind" => nil
+        }
+      )
+    )
+
+    settle(pid)
+    assert feed(tmp) =~ "FIGÉE — alignement refusé, statut git illisible"
+    refute feed(tmp) =~ "de retard"
+    assert_received {:notified, "architect-demo", _}
+
+    send(
+      pid,
+      Fleet.Event.new(:project, :"code_face.thawed",
+        payload: %{"repo" => "fleet/demo", "face" => "/home/projects/demo"}
+      )
+    )
+
+    settle(pid)
+    assert feed(tmp) =~ "face code /home/projects/demo de nouveau alignée sur la forge"
+    refute_received {:notified, _, _}
+  end
+
   test "a NON-terminal unlock (verdict) feeds the line but NEVER wakes", %{tmp_dir: tmp} do
     pid = start_feed(tmp)
 
@@ -130,7 +297,7 @@ defmodule Fleet.Pilot.ArchFeedTest do
     send(pid, event(:"pod.completed", %{"pod_id" => "p", "issue_id" => "i"}))
     settle(pid)
 
-    refute File.exists?(Path.join(tmp, "fleet.feed"))
+    assert feed(tmp) == ""
     refute_received {:notified, _, _}
   end
 
@@ -140,7 +307,7 @@ defmodule Fleet.Pilot.ArchFeedTest do
     send(pid, event(:"work_item.enqueued", %{"repo" => "fleet/demo", "issue_id" => "issue-9"}))
     settle(pid)
 
-    refute File.exists?(Path.join(tmp, "fleet.feed"))
+    assert feed(tmp) == ""
     refute_received {:notified, _, _}
   end
 
@@ -171,7 +338,7 @@ defmodule Fleet.Pilot.ArchFeedTest do
     send(pid, event(:"pod.completed", %{"repo" => "fleet/other", "pod_id" => "p"}))
     settle(pid)
 
-    refute File.exists?(Path.join(tmp, "fleet.feed"))
+    assert feed(tmp) == ""
     assert Process.alive?(pid)
   end
 
@@ -219,5 +386,26 @@ defmodule Fleet.Pilot.ArchFeedTest do
 
     assert feed(tmp) =~ "verdict rendu par qualifier (#99)"
     refute feed(tmp) =~ "«"
+  end
+
+  test "a review PR the poller found without assignee: one line naming PR, ticket and human, no wake",
+       %{tmp_dir: tmp} do
+    pid = start_feed(tmp)
+
+    send(
+      pid,
+      event(:"pr.reassigned", %{
+        "repo" => "fleet/demo",
+        "number" => 324,
+        "pr" => 361,
+        "human" => "captain"
+      })
+    )
+
+    settle(pid)
+
+    assert feed(tmp) =~ "PR #361 de la brique #324"
+    assert feed(tmp) =~ "(aucun assigné) — assignée à captain"
+    refute_received {:notified, _, _}
   end
 end

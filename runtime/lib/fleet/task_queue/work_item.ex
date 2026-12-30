@@ -25,6 +25,7 @@ defmodule Fleet.TaskQueue.WorkItem do
           completed_at: DateTime.t() | nil,
           state: state(),
           result: map() | nil,
+          refusals: non_neg_integer(),
           metadata: map()
         }
 
@@ -43,6 +44,8 @@ defmodule Fleet.TaskQueue.WorkItem do
     :completed_at,
     :result,
     state: :pending,
+    # Submissions refused before completion (a judge's unreadable envelope): bounds the retries.
+    refusals: 0,
     metadata: %{}
   ]
 

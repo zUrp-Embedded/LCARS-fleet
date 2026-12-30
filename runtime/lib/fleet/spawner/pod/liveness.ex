@@ -8,6 +8,31 @@ defmodule Fleet.Spawner.Pod.Liveness do
   - Port-holder CPU is weak evidence: Claude runs separately under tmux, outside that CPU count.
   - Pane hash changes capture TUI repaints during generation, including its elapsed counter.
   - The MCP marker records completed tools/call activity, direct evidence of a pod request.
+  - A tool call the agent waits on counts, within its own bound: none of the four above moves
+    while a command runs. Beta, 2026-10-04: basilisk PR #406's qualifier ran its mutant build
+    (Bash, `timeout` 600 s) and was killed at 300 s of « silence » — waiting on its own bounded
+    command. Beta, 2026-11-05: the judges of als-app PR 145 were killed the same way, waiting on a
+    `run_probe` moved to the background and on mutations in `run_in_background`.
+
+  What counts as a wait, read from the session JSONL (`Fleet.Spawner.Pod.ToolWait`):
+  - a `tool_use` with no `tool_result` yet: its `timeout` capped at 600 s, 2100 s for a `mcp__*`;
+  - a `mcp__*` call whose `tool_result` is the harness's announcement of a move to the background:
+    2100 s from the call;
+  - a Bash whose `tool_result` announces, in any of its forms, that it runs in the background
+    (`toolUseResult.backgroundTaskId`, or the text): 1800 s from its `tool_use`.
+
+  Each bound takes a 60 s grace, and nothing lives past it, whatever is read.
+
+  What closes a wait: the `tool_result` of a foreground call, or the notification of the task,
+  paired on `<task-id>` and on `<tool-use-id>` when it has one (an MCP task has none). The
+  notification counts only in the three records that carry it: a `user` record whose content is a
+  string starting with `<task-notification>`, with `origin.kind = "task-notification"`; an
+  `attachment` of type `queued_command` and `commandMode: "task-notification"`; a `queue-operation`
+  `enqueue`. The same text cited elsewhere (a `tool_result`, a `<system-reminder>`, an
+  `api-request-blob`) closes nothing.
+
+  A form the module does not recognize is a result like any other: the deadline runs again.
+  A pod held by a permission dialog reads as waiting too, for that call's bound.
 
   No signal alone establishes task progress. Missing observations receive the treatment described
   by `liveness_moved?/2`. Sampling reads files, Port metadata and tmux; it does not arm timers.
@@ -36,9 +61,10 @@ defmodule Fleet.Spawner.Pod.Liveness do
   end
 
   @doc """
-  Samples `{jsonl_size, holder_cpu_jiffies, pane_hash, mcp_activity_at}` or delegates to the
-  injected probe (`opts[:liveness_probe_fun]`, then `:spawner_liveness_probe_fun` config).
-  Nil elements mean unavailable signals, handled by `liveness_moved?/2`.
+  Samples `{jsonl_size, holder_cpu_jiffies, pane_hash, mcp_activity_at, tool_wait}` or delegates
+  to the injected probe (`opts[:liveness_probe_fun]`, then `:spawner_liveness_probe_fun` config).
+  Nil elements mean unavailable signals, handled by `liveness_moved?/2`; `tool_wait` is
+  `:waiting` or `:none`.
   """
   @spec liveness_sample(map()) :: term()
   def liveness_sample(state) do
@@ -48,7 +74,8 @@ defmodule Fleet.Spawner.Pod.Liveness do
         fun.(state)
 
       _ ->
-        {jsonl_size(state), proc_cpu_jiffies(state), pane_hash(state), mcp_activity_at(state)}
+        {jsonl_size(state), proc_cpu_jiffies(state), pane_hash(state), mcp_activity_at(state),
+         tool_wait(state)}
     end
   end
 
@@ -57,14 +84,19 @@ defmodule Fleet.Spawner.Pod.Liveness do
   must be integers to contribute movement; a partially missing sample can still return false.
 
   A missing baseline, fully nil tuple, or incompatible shape returns true so Pod re-arms and
-  re-probes instead of treating observation failure as silence. Supports matching 2-, 3- and
-  4-tuples; shape changes during upgrades or injected probes must not crash the watchdog.
+  re-probes instead of treating observation failure as silence. Supports matching 2-, 3-, 4- and
+  5-tuples; shape changes during upgrades or injected probes must not crash the watchdog. In a
+  5-tuple, a NOW `:waiting` is movement on its own: the agent waits on a tool still within its bound.
   """
   @spec liveness_moved?(term(), term()) :: boolean()
   def liveness_moved?(nil, _now), do: true
   def liveness_moved?(_prev, {nil, nil}), do: true
   def liveness_moved?(_prev, {nil, nil, nil}), do: true
   def liveness_moved?(_prev, {nil, nil, nil, nil}), do: true
+  def liveness_moved?(_prev, {nil, nil, nil, nil, nil}), do: true
+
+  def liveness_moved?({pj, pc, ph, pm, _pw}, {nj, nc, nh, nm, nw}),
+    do: nw == :waiting or liveness_moved?({pj, pc, ph, pm}, {nj, nc, nh, nm})
 
   # Only a newer MCP mtime contributes movement; a stale marker must not keep a pod alive.
   def liveness_moved?({pj, pc, ph, pm}, {nj, nc, nh, nm}),
@@ -90,6 +122,7 @@ defmodule Fleet.Spawner.Pod.Liveness do
   def unobservable?({nil, nil}), do: true
   def unobservable?({nil, nil, nil}), do: true
   def unobservable?({nil, nil, nil, nil}), do: true
+  def unobservable?({nil, nil, nil, nil, nil}), do: true
   def unobservable?(_), do: false
 
   defp grew?(prev, now) when is_integer(prev) and is_integer(now), do: now > prev
@@ -137,6 +170,24 @@ defmodule Fleet.Spawner.Pod.Liveness do
     |> case do
       [] -> nil
       sizes -> Enum.sum(sizes)
+    end
+  end
+
+  @doc false
+  # The MCP bound, read by a witness against the bridge's own default (one value, two languages).
+  @spec mcp_wait_ceiling_ms() :: pos_integer()
+  def mcp_wait_ceiling_ms, do: Fleet.Spawner.Pod.ToolWait.mcp_wait_ceiling_ms()
+
+  # `:waiting` while a call or a background task is within its bound (`ToolWait`); `:none`
+  # otherwise; nil without a session file.
+  defp tool_wait(state) do
+    case Fleet.Spawner.Pod.SessionFiles.jsonl_paths(state.pod_dir, state.session_id) do
+      [] ->
+        nil
+
+      paths ->
+        now = System.os_time(:millisecond)
+        if Fleet.Spawner.Pod.ToolWait.waiting?(paths, now), do: :waiting, else: :none
     end
   end
 

@@ -84,6 +84,12 @@ defmodule Fleet.Observation.DeckTest do
     assert html =~ "&quot;"
   end
 
+  # The console orders the fleet's own section by this rank; the runtime decides it.
+  test "pod_view/2 forwards the pod's rank in the fleet's section, nil when it has none" do
+    assert Deck.pod_view(Map.put(pod("architect"), :fleet_rank, 1), []).fleet_rank == 1
+    assert Deck.pod_view(pod("architect"), []).fleet_rank == nil
+  end
+
   # Role data must survive missing icons; the page's generic fallback is independent.
   describe "6-057 — pod_view/2 : le role est la donnee, l'icone est l'affichage" do
     test "role sans asset → le ROLE est servi, seule l'ICONE tombe au generique" do
@@ -144,6 +150,171 @@ defmodule Fleet.Observation.DeckTest do
       _ ->
         boucle_info(info)
     end
+  end
+
+  # Beta, 2026-10-04 : un pod en lancement ne repond pas ; /api/pods l'attendait 5 s, le landing
+  # coupait a 2 s et affichait la fleet « NON MESUREE » a chaque spawn.
+  test "GET /api/pods avec un pod MUET : réponse avant 2 s, le pod listé d'après sa fiche" do
+    pod_id = "pod-muet-#{System.unique_integer([:positive])}"
+    moi = self()
+
+    {:ok, pid} =
+      Task.start(fn ->
+        card = %{pod_id: pod_id, role: "engineer", phase: :launching}
+        {:ok, _} = Registry.register(Fleet.Spawner.Registry, pod_id, %{card: card})
+        send(moi, :inscrit)
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive :inscrit, 1_000
+    on_exit(fn -> Process.exit(pid, :kill) end)
+
+    {us, conn} = :timer.tc(fn -> call(:get, "/api/pods") end)
+    assert %Plug.Conn{status: 200} = conn
+    assert us < 2_000_000, "/api/pods a mis #{div(us, 1000)} ms — le landing raccroche a 2 s"
+
+    assert %{"phase" => "launching", "unreachable" => true, "role" => "engineer"} =
+             conn.resp_body
+             |> Jason.decode!()
+             |> Map.fetch!("pods")
+             |> Enum.find(&(&1["pod_id"] == pod_id))
+  end
+
+  @tag :tmp_dir
+  test "GET /api/claude-login : le statut que lit la garde de spawn, jamais un chemin ni un jeton",
+       %{tmp_dir: tmp} do
+    prev = Application.get_env(:lcars_fleet, :spawner_claude_dir)
+    claude_dir = Path.join(tmp, ".claude")
+    pods_login = Path.join(tmp, ".claude-pods")
+    File.mkdir_p!(claude_dir)
+    File.mkdir_p!(pods_login)
+    Application.put_env(:lcars_fleet, :spawner_claude_dir, claude_dir)
+
+    on_exit(fn ->
+      if prev,
+        do: Application.put_env(:lcars_fleet, :spawner_claude_dir, prev),
+        else: Application.delete_env(:lcars_fleet, :spawner_claude_dir)
+    end)
+
+    # Le login de l'humain seul ne compte pas : cette route parle du login dédié aux pods.
+    File.write!(
+      Path.join(claude_dir, ".credentials.json"),
+      ~s({"claudeAiOauth":{"accessToken":"sk-human"}})
+    )
+
+    assert %{"status" => "not_logged_in"} =
+             Jason.decode!(call(:get, "/api/claude-login").resp_body)
+
+    File.write!(
+      Path.join(pods_login, ".credentials.json"),
+      ~s({"claudeAiOauth":{"accessToken":"sk-secret","refreshToken":"rt-secret"}})
+    )
+
+    conn = call(:get, "/api/claude-login")
+    assert %Plug.Conn{status: 200} = conn
+    assert %{"status" => "logged_in"} = Jason.decode!(conn.resp_body)
+    refute conn.resp_body =~ "secret"
+    refute conn.resp_body =~ tmp
+  end
+
+  # Chantier deck-jauges, 2026-10-19 : les quotas de l'humain, tirés de l'instantané qu'un pod garde
+  # (bin/pod_statusline.sh) — des nombres, jamais le reste de ce que Claude Code lui a donné.
+  @tag :tmp_dir
+  test "GET /api/claude-usage : les fenêtres hebdo et 5 h depuis l'instantané d'un pod, nombres seuls",
+       %{tmp_dir: tmp} do
+    reset = System.os_time(:second) + 3_600
+    File.mkdir_p!(Path.join(tmp, ".lcars"))
+
+    File.write!(
+      Path.join(tmp, ".lcars/statusline.json"),
+      Jason.encode!(%{
+        "rate_limits" => %{
+          "five_hour" => %{"used_percentage" => 15, "resets_at" => reset},
+          "seven_day" => %{"used_percentage" => 82, "resets_at" => reset}
+        },
+        "context_window" => %{"secret_marker" => "ne-sort-pas"}
+      })
+    )
+
+    pod_id = "pod-usage-#{System.unique_integer([:positive])}"
+    seme_un_pod(%{pod_id: pod_id, role: "architect", phase: "monitoring", pod_dir: tmp})
+
+    conn = call(:get, "/api/claude-usage")
+    assert %Plug.Conn{status: 200} = conn
+
+    assert %{
+             "five_hour" => %{"pct" => 15, "resets_at" => ^reset},
+             "seven_day" => %{"pct" => 82, "resets_at" => ^reset}
+           } = Jason.decode!(conn.resp_body)
+
+    refute conn.resp_body =~ "ne-sort-pas"
+    refute conn.resp_body =~ tmp
+  end
+
+  test "GET /api/usage-history sans relevé qui tourne : 503, jamais un historique vide qui mentirait" do
+    conn = call(:get, "/api/usage-history")
+    assert %Plug.Conn{status: 503} = conn
+    assert %{"error" => _} = Jason.decode!(conn.resp_body)
+  end
+
+  # Ticket #445 : l'historique de consommation de la bulle des jauges, relevé sur les pods du siège
+  # (Fleet.Spawner.list_pods), lu par la socket — des nombres, jamais rien d'autre de l'instantané.
+  @tag :tmp_dir
+  test "GET /api/usage-history : les deux anneaux, relevés sur les pods de la fleet, nombres seuls",
+       %{tmp_dir: tmp} do
+    # Two minutes back: the deck renders the rings as of the real clock, both readings must be past.
+    t0 = div(System.os_time(:second), 60) * 60 - 120
+    pod_dir = Path.join(tmp, "pod")
+    File.mkdir_p!(Path.join(pod_dir, ".lcars"))
+    snap = Path.join(pod_dir, ".lcars/statusline.json")
+
+    write = fn usd, mtime ->
+      File.write!(
+        snap,
+        Jason.encode!(%{
+          "session_id" => "44444444-4444-4444-8444-444444444444",
+          "cost" => %{"total_cost_usd" => usd, "total_duration_ms" => 3_600_000},
+          "rate_limits" => %{
+            "seven_day" => %{"used_percentage" => 91, "resets_at" => t0 + 86_400}
+          },
+          "workspace" => %{"secret_marker" => "ne-sort-pas"}
+        })
+      )
+
+      File.touch!(snap, mtime)
+    end
+
+    pod_id = "pod-history-#{System.unique_integer([:positive])}"
+    seme_un_pod(%{pod_id: pod_id, role: "architect", phase: "monitoring", pod_dir: pod_dir})
+    {:ok, now} = Agent.start_link(fn -> t0 end)
+
+    start_supervised!(
+      {Fleet.Observation.UsageHistory,
+       path: Path.join(tmp, "usage-history.json"),
+       interval_ms: 3_600_000,
+       now_fun: fn -> Agent.get(now, & &1) end}
+    )
+
+    write.(10, t0)
+    :ok = Fleet.Observation.UsageHistory.read_now()
+    write.(12.5, t0 + 60)
+    Agent.update(now, fn _ -> t0 + 60 end)
+    :ok = Fleet.Observation.UsageHistory.read_now()
+
+    conn = call(:get, "/api/usage-history")
+    assert %Plug.Conn{status: 200} = conn
+
+    assert %{
+             "minute" => %{"step" => 60, "size" => 300, "usd" => usd, "seven_day" => pct},
+             "half_hour" => %{"step" => 1_800, "size" => 336, "usd" => half}
+           } = Jason.decode!(conn.resp_body)
+
+    assert length(usd) == 300 and length(half) == 336
+    assert Enum.sum(Enum.reject(usd, &is_nil/1)) == 2.5
+    assert 91 in pct
+    refute conn.resp_body =~ "ne-sort-pas"
+    refute conn.resp_body =~ tmp
+    refute conn.resp_body =~ pod_id
   end
 
   test "GET /api/pods → 200 JSON {pods, count} (read-only, JSON-safe)" do

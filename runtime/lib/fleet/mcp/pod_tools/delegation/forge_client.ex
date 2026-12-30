@@ -87,6 +87,14 @@ defmodule Fleet.MCP.PodTools.Delegation.ForgeClient do
               {:ok, {String.t(), String.t()}} | :none | {:error, term()}
 
   @doc """
+  The route the fleet's own account last wrote on the issue (`{card | nil, step | nil}`), against
+  which `Fleet.Project.RouteGuard` checks `get_route/3` before the status reads its card's policy.
+  Optional: a client without it leaves every route unverified, and the status reads the default card.
+  """
+  @callback system_route(repo :: String.t(), number :: integer(), opts :: keyword()) ::
+              {:ok, {String.t() | nil, String.t() | nil}} | :none | {:error, term()}
+
+  @doc """
   Posts a comment. Retirement uses system-authored traces on the old ticket;
   the replacement's filiation trailer records the architect's decision.
   """
@@ -118,6 +126,46 @@ defmodule Fleet.MCP.PodTools.Delegation.ForgeClient do
   """
   @callback merged_pr_of_issue(repo :: String.t(), issue_number :: integer(), opts :: keyword()) ::
               {:ok, map()} | :none | {:error, term()}
+
+  @doc """
+  Lists a repository's branches (`name`, `sha`, `message`). Retirement reads it to find the
+  ticket's delivery branches; optional, so a seam without it retires without that cleanup.
+  """
+  @callback list_branches(repo :: String.t(), opts :: keyword()) ::
+              {:ok, [%{name: String.t(), sha: String.t(), message: String.t()}]}
+              | {:error, term()}
+
+  @doc "Deletes a branch → `{:ok, :deleted | :absent}`. Optional, with `list_branches/2`."
+  @callback delete_branch(repo :: String.t(), branch :: String.t(), opts :: keyword()) ::
+              {:ok, :deleted | :absent} | {:error, term()}
+
+  @doc """
+  Makes sure the repository has a label, so a creation can carry it by id → `:ok`. Optional: the
+  org's campaign needs its label from the first read, and a seam without it opens no campaign.
+  """
+  @callback ensure_label(repo :: String.t(), name :: String.t(), opts :: keyword()) ::
+              :ok | {:error, term()}
+
+  @doc """
+  Reads a pull request (raw Gitea map: `state`, `merged`, `head`, `base`, `labels`). Optional:
+  `pr_rework` reads the PR it sends back, and a seam without it refuses that gesture.
+  """
+  @callback get_pull(repo :: String.t(), number :: integer(), opts :: keyword()) ::
+              {:ok, map()} | {:error, term()}
+
+  @doc """
+  Comments of an issue or a pull request (raw Gitea maps). Optional, with `get_pull/3`: `pr_rework`
+  reads the PR thread for an order already pending.
+  """
+  @callback list_comments(repo :: String.t(), number :: integer(), opts :: keyword()) ::
+              {:ok, [map()]} | {:error, term()}
+
+  @optional_callbacks list_branches: 2,
+                      delete_branch: 3,
+                      ensure_label: 3,
+                      get_pull: 3,
+                      list_comments: 3,
+                      system_route: 3
 
   @default_client Fleet.Forge.Client
 

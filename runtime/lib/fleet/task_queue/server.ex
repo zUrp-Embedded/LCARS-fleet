@@ -11,7 +11,10 @@ defmodule Fleet.TaskQueue.Server do
   total memory bound. Poll pruning runs only on subsequent polls, and connection marks
   persist until explicit clear/restart. All transitions and broadcasts run on this process.
 
-  Enqueue supersedes the pod's active items. Pull assigns once; completion requires a pulled
+  Enqueue supersedes the pod's active items, except the one it already pulled when the new order is
+  identical to it (same ticket, role, content, pins, metadata, deadline): that item is kept and
+  returned, so a re-dispatch of the same order neither clears the mandate being worked on nor serves
+  it twice. A different order — a rework, a re-brief — still supersedes. Pull assigns once; completion requires a pulled
   item and checks a supplied work_item_id before state. Completion broadcasts before terminal
   commit; returned failures leave state unchanged for retry. Other transitions use lossy events.
   Broadcast documents why neither :ok nor an error establishes consumer delivery, and why
@@ -19,7 +22,8 @@ defmodule Fleet.TaskQueue.Server do
   bounded by retention and lost on restart.
 
   The pull prerequisite matches Poller.Reconciliation's @pulled_states [:assigned]
-  ownership rule: a pending admission alone does not establish an executor.
+  ownership rule: a pending admission alone does not establish an executor. (Reconciliation lets a
+  pending admission hold its lock only for a bounded wait for its first pull, measured there.)
 
   Deadlines are queued checks against wall-clock time, not hard cutoffs on pull/submit.
   Checks and timer arming stay together because send_after targets this server; retention
@@ -91,30 +95,20 @@ defmodule Fleet.TaskQueue.Server do
         {:reply, err, state}
 
       {:ok, work_item} ->
-        # Clear both pending and assigned predecessors at write time. Selecting only the newest
-        # on reads would hide stale active items from callers while leaking ownership state.
-        {state, superseded} = supersede_active(state, pod_id)
+        case pulled_twin(state.work_items, work_item) do
+          %WorkItem{} = pulled ->
+            # Re-dispatching the order the pod already pulled would clear the mandate it works
+            # on and serve the same order a second time after its submit. It keeps that one.
+            Logger.info(
+              "Server: enqueue pod=#{pod_id} — identical to the order it already pulled " <>
+                "(#{pulled.id}) → kept, not superseded"
+            )
 
-        new_state = state |> put_work_item(work_item)
+            {:reply, {:ok, pulled}, state}
 
-        # Emit each supersession so audit/context consumers can retire the old mandate.
-        # These events remain lossy; :superseded distinguishes them from explicit clear.
-        for t <- superseded do
-          Logger.debug("Server: enqueue pod=#{pod_id} supersedes stale active item #{t.id}")
-
-          lossy_broadcast(
-            new_state,
-            event(:"work_item.cleared", t, %{work_item_id: t.id, reason: :superseded})
-          )
+          nil ->
+            enqueue_superseding(state, pod_id, work_item)
         end
-
-        lossy_broadcast(
-          new_state,
-          event(:"work_item.enqueued", work_item, %{work_item_id: work_item.id})
-        )
-
-        maybe_schedule_deadline(work_item)
-        {:reply, {:ok, work_item}, new_state}
     end
   end
 
@@ -151,6 +145,21 @@ defmodule Fleet.TaskQueue.Server do
 
       %WorkItem{} = work_item ->
         submit_into(work_item, result, state)
+    end
+  end
+
+  # A submission refused before completion leaves the item active and counts the refusal; the
+  # same correlation and pull checks as a submission apply.
+  def handle_call({:refuse_submission, pod_id, result}, _from, state) do
+    with %WorkItem{} = work_item <- find_active(state.work_items, pod_id),
+         tid = result["work_item_id"] || result[:work_item_id],
+         true <- tid in [nil, work_item.id] || :work_item_id_mismatch,
+         true <- work_item.state == :assigned || :work_item_not_pulled do
+      counted = %{work_item | refusals: work_item.refusals + 1}
+      {:reply, {:ok, counted.refusals}, put_work_item(state, counted)}
+    else
+      nil -> {:reply, {:error, :no_active_work_item}, state}
+      reason when is_atom(reason) -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -325,6 +334,48 @@ defmodule Fleet.TaskQueue.Server do
     |> Enum.filter(&(&1.pod_id == pod_id))
     |> Enum.max_by(& &1.enqueued_at, DateTime, fn -> nil end)
   end
+
+  defp enqueue_superseding(state, pod_id, work_item) do
+    # Clear both pending and assigned predecessors at write time. Selecting only the newest
+    # on reads would hide stale active items from callers while leaking ownership state.
+    {state, superseded} = supersede_active(state, pod_id)
+
+    new_state = state |> put_work_item(work_item)
+
+    # Emit each supersession so audit/context consumers can retire the old mandate.
+    # These events remain lossy; :superseded distinguishes them from explicit clear.
+    for t <- superseded do
+      Logger.debug("Server: enqueue pod=#{pod_id} supersedes stale active item #{t.id}")
+
+      lossy_broadcast(
+        new_state,
+        event(:"work_item.cleared", t, %{work_item_id: t.id, reason: :superseded})
+      )
+    end
+
+    lossy_broadcast(
+      new_state,
+      event(:"work_item.enqueued", work_item, %{work_item_id: work_item.id})
+    )
+
+    maybe_schedule_deadline(work_item)
+    {:reply, {:ok, work_item}, new_state}
+  end
+
+  # The pod's PULLED item carrying the very order of `candidate` — same ticket, role, content, pins,
+  # metadata and deadline. A different order (a rework, a re-brief) has no twin and supersedes;
+  # so does an identical one still pending, which nobody works on yet.
+  defp pulled_twin(work_items, %WorkItem{} = candidate) do
+    case find_active(work_items, candidate.pod_id) do
+      %WorkItem{state: :assigned} = pulled -> if same_order?(pulled, candidate), do: pulled
+      _ -> nil
+    end
+  end
+
+  @order_fields [:issue_id, :role, :brief, :brief_ref, :brief_sha, :metadata, :deadline]
+
+  defp same_order?(%WorkItem{} = a, %WorkItem{} = b),
+    do: Map.take(a, @order_fields) == Map.take(b, @order_fields)
 
   # Return every cleared item for per-mandate events; later terminal pruning may discard history.
   # A supplied old id is refused against the replacement. Id-less direct submissions can still

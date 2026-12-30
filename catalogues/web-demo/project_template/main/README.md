@@ -18,12 +18,13 @@ ${REPO_DESCRIPTION}
 
 ## Démarrer
 
+Le site est statique : ouvrez `index.html` dans un navigateur, ou servez le dossier.
+
 ```bash
-npm install
-npm run dev
+python3 -m http.server 8000
 ```
 
-Le serveur écoute sur http://localhost:3000.
+La page est sur http://localhost:8000.
 
 ## Aller plus loin
 

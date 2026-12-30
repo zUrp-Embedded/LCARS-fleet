@@ -17,7 +17,8 @@ defmodule Fleet.Workflow.Loader do
 
   @doc """
   Loads a slug-named card under the image/disk selection rules above.
-  Disk reads validate YAML against the resolved schema and graph constraints.
+  Disk reads validate YAML against the resolved schema, graph constraints, declared outputs and
+  what gate rules cite (`Fleet.Workflow.GateRules`).
   Steps pass through unchanged; graph validation defaults omitted needs to [].
   """
   @spec load!(String.t(), keyword()) :: map()
@@ -49,6 +50,8 @@ defmodule Fleet.Workflow.Loader do
       :ok ->
         workflow_map = normalize(yaml)
         validate_graph!(workflow_map, name)
+        validate_outputs!(workflow_map, name)
+        validate_rules!(workflow_map, name)
         workflow_map
 
       {:error, errors} ->
@@ -67,6 +70,32 @@ defmodule Fleet.Workflow.Loader do
     end
   end
 
+  # A declared output the gate could not match is a card error, said at load, not a rework loop.
+  defp validate_outputs!(%{"steps" => steps}, workflow_map_name) do
+    Enum.each(steps, fn {step, spec} ->
+      case is_map(spec) and Fleet.Workflow.StepOutputs.patterns(spec) do
+        {:error, reason} ->
+          raise "Fleet.Workflow.Loader: workflow_map #{workflow_map_name} step #{step} — #{reason}"
+
+        _ ->
+          :ok
+      end
+    end)
+  end
+
+  # A rule citing anything but a system fact the step produces is a gate its producer opens, or
+  # one nobody passes: said at load, naming the card, the step, the rule and the identifier.
+  defp validate_rules!(workflow_map, workflow_map_name) do
+    case Fleet.Workflow.GateRules.check(workflow_map) do
+      :ok ->
+        :ok
+
+      {:error, step, rule, why} ->
+        raise "Fleet.Workflow.Loader: workflow_map #{workflow_map_name} step #{step} — gate rule " <>
+                "#{inspect(rule)} #{why}"
+    end
+  end
+
   # This map filters fields consumed downstream. Keep required policies with fetch!:
   # silently dropping ci would turn a requested CI gate into the consumer's nil default.
   defp normalize(%{"spec" => %{"steps" => steps} = spec} = yaml) when is_map(steps) do
@@ -78,14 +107,25 @@ defmodule Fleet.Workflow.Loader do
       "jury" => Map.fetch!(spec, "jury"),
       # Optional: nil preserves boolean aggregation instead of inventing a tolerance curve.
       "verdict_policy" => Map.get(spec, "verdict_policy"),
+      # Absent = the jury's merge, as every card before the doc card.
+      "merge" => Map.get(spec, "merge", "judged"),
+      # Absent = a PR toward the step's face, as every card before the exploration card.
+      "delivery" => Map.get(spec, "delivery", "pr"),
       "description" => get_in(yaml, ["metadata", "description"]),
       "presentation" => get_in(yaml, ["metadata", "presentation"]),
       "status" => get_in(yaml, ["metadata", "status"]) || "canon",
-      # Workshop cards default to ticket scope to avoid routing every project ticket
-      # onto the workshop rail. Preserve explicit scope; publication rejects conflicts.
+      # Reached only when an architect names it at issue_create: never elected as a rail.
+      "choice_only" => get_in(yaml, ["metadata", "choice_only"]) == true,
+      # Workshop and choice-only cards default to ticket scope to avoid routing every project
+      # ticket onto them. Preserve explicit scope; publication rejects conflicts.
       "scope" =>
         get_in(yaml, ["metadata", "scope"]) ||
-          if(workshop_producer?(%{"steps" => steps}), do: "ticket", else: "project")
+          if(
+            get_in(yaml, ["metadata", "choice_only"]) == true or
+              workshop_producer?(%{"steps" => steps}),
+            do: "ticket",
+            else: "project"
+          )
     }
   end
 
@@ -158,6 +198,9 @@ defmodule Fleet.Workflow.Loader do
       image = Map.new(names, fn name -> {name, load_from_disk!(Fleet.Slug.cast!(name), opts)} end)
       ensure_one_workshop_rail!(image, dir)
       ensure_workshop_scope!(image, dir)
+      ensure_choice_scope!(image, dir)
+      ensure_forced_merge_shape!(image, dir)
+      ensure_branch_delivery_shape!(image, dir)
       :persistent_term.put(image_key(dir), image)
     end
 
@@ -242,29 +285,142 @@ defmodule Fleet.Workflow.Loader do
   end
 
   @doc """
-  Finds the first card with a step whose face is workshop and role is a binary,
-  or nil. This does not inspect the role profile or worker kind. Publication rejects
-  multiple such cards per directory; direct disk reads have no uniqueness guarantee.
+  Finds the catalogue's workshop RAIL: the first card with a step whose face is workshop and
+  role is a binary, and which is not `choice_only`, or nil. This does not inspect the role
+  profile or worker kind. Publication rejects multiple such rails per directory; direct disk
+  reads have no uniqueness guarantee. Choice-only workshop cards are never elected here.
   """
   @spec workshop_card_name(keyword()) :: String.t() | nil
   def workshop_card_name(opts \\ []) do
     opts
     |> canon_names()
-    |> Enum.find(fn n -> workshop_producer?(load!(Fleet.Slug.cast!(n), opts)) end)
+    |> Enum.find(fn n -> workshop_rail?(load!(Fleet.Slug.cast!(n), opts)) end)
   end
 
-  # Multiple workshop cards would make capability-based rail selection ambiguous.
+  @doc """
+  Whether a loaded card carries a producer on the workshop face (a step with `face: workshop`
+  and a role): the card lands on the workshop face, whether it is the rail or choice-only.
+  """
+  @spec workshop_face?(map()) :: boolean()
+  def workshop_face?(card), do: workshop_producer?(card)
+
+  defp workshop_rail?(card), do: workshop_producer?(card) and card["choice_only"] != true
+
+  # Multiple workshop rails would make capability-based rail selection ambiguous. Choice-only
+  # workshop cards are not rails: a catalogue may carry several beside its one rail.
   defp ensure_one_workshop_rail!(image, dir) do
     case image
-         |> Enum.filter(fn {_n, card} -> workshop_producer?(card) end)
+         |> Enum.filter(fn {_n, card} -> workshop_rail?(card) end)
          |> Enum.map(&elem(&1, 0)) do
       claimants when length(claimants) > 1 ->
         raise "Fleet.Workflow.Loader: #{dir} has #{length(claimants)} cards carrying a " <>
                 "`face: workshop` producer (#{Enum.join(Enum.sort(claimants), ", ")}) — the doc rail " <>
-                "is resolved by that property, so two claimants have no answer. One card per catalogue."
+                "is resolved by that property, so two claimants have no answer. One card per " <>
+                "catalogue — any other workshop card declares `metadata.choice_only: true`."
 
       _ ->
         :ok
+    end
+  end
+
+  # A choice-only card is reached per ticket; declaring it project-scoped contradicts that.
+  defp ensure_choice_scope!(image, dir) do
+    for {name, card} <- image,
+        card["choice_only"] == true,
+        card["scope"] == "project" do
+      raise "Fleet.Workflow.Loader: #{dir}/#{name} declares `choice_only: true` AND " <>
+              "`scope: project` — a card reached only by an architect's per-ticket choice " <>
+              "cannot be declared by a project. Drop the `scope` line (it derives to `ticket`)."
+    end
+
+    :ok
+  end
+
+  @doc """
+  Whether a loaded card merges WITHOUT a jury, forced under the project's doc bound
+  (`merge: forced_within_bound`, the `doc` card). The pilot takes the bounded path only for such a
+  card; every other card keeps the jury's merge.
+  """
+  @spec forced_within_bound?(map()) :: boolean()
+  def forced_within_bound?(card) when is_map(card), do: card["merge"] == "forced_within_bound"
+  def forced_within_bound?(_), do: false
+
+  # A forced merge is the one exception to the jury's merge: it holds only for a card that cannot be
+  # used to route around it — no jury to skip (so no approval is ever forced past), the runtime's CI
+  # check, chosen per ticket only (a project cannot make it its default), on the code face, and
+  # judging the bound at every producer's delivery as well as at the merge.
+  defp ensure_forced_merge_shape!(image, dir) do
+    for {name, card} <- image, forced_within_bound?(card) do
+      case forced_merge_flaw(card) do
+        nil ->
+          :ok
+
+        flaw ->
+          raise "Fleet.Workflow.Loader: #{dir}/#{name} declares `merge: forced_within_bound` but " <>
+                  "#{flaw} — a forced merge holds only for a jury-less, CI-required, choice-only " <>
+                  "code card whose producers' gates cite `diff_within_bound`, without `outputs`."
+      end
+    end
+
+    :ok
+  end
+
+  defp forced_merge_flaw(card) do
+    cond do
+      card["jury"] != [] -> "its jury is not empty"
+      card["ci"] != "required" -> "its `ci` is not `required`"
+      card["choice_only"] != true -> "it is not `choice_only`"
+      workshop_producer?(card) -> "it carries a `face: workshop` producer"
+      not Enum.all?(card["steps"], &bound_gated?/1) -> "a step's gate does not cite the bound"
+      Enum.any?(card["steps"], &declares_outputs?/1) -> "a step declares `outputs`"
+      true -> nil
+    end
+  end
+
+  # A delivery is viewed for its outputs or for the bound, not both (`Fleet.Pilot.StepRunConsumer`).
+  defp declares_outputs?({_step, spec}),
+    do: is_map(spec) and Fleet.Workflow.StepOutputs.patterns(spec) != :none
+
+  defp bound_gated?({_step, spec}),
+    do: is_map(spec) and Fleet.Workflow.DocBound.cited?(spec["gate"])
+
+  @doc """
+  Whether a loaded card delivers on the ticket's branch WITHOUT a PR (`delivery: branch`, the
+  `exploration` card): nothing of its delivery reaches `main`, and the ticket closes as an
+  exploration. Every other card delivers by PR.
+  """
+  @spec branch_delivery?(map()) :: boolean()
+  def branch_delivery?(card) when is_map(card), do: card["delivery"] == "branch"
+  def branch_delivery?(_), do: false
+
+  # A delivery without a PR holds only for a card that cannot be used to route around the code
+  # card's rail: nothing to judge on a PR that does not exist (no jury, no CI read), chosen per
+  # ticket only (a project cannot make it its default), the jury's merge (never forced), and on
+  # the code face — its branch starts from `main`.
+  defp ensure_branch_delivery_shape!(image, dir) do
+    for {name, card} <- image, branch_delivery?(card) do
+      case branch_delivery_flaw(card) do
+        nil ->
+          :ok
+
+        flaw ->
+          raise "Fleet.Workflow.Loader: #{dir}/#{name} declares `delivery: branch` but #{flaw} " <>
+                  "— a delivery without a PR holds only for a jury-less, CI-ignored, choice-only " <>
+                  "code card that merges nothing."
+      end
+    end
+
+    :ok
+  end
+
+  defp branch_delivery_flaw(card) do
+    cond do
+      card["jury"] != [] -> "its jury is not empty"
+      card["ci"] != "ignore" -> "its `ci` is not `ignore`"
+      card["choice_only"] != true -> "it is not `choice_only`"
+      forced_within_bound?(card) -> "it declares `merge: forced_within_bound`"
+      workshop_producer?(card) -> "it carries a `face: workshop` producer"
+      true -> nil
     end
   end
 

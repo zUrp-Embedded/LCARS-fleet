@@ -47,13 +47,18 @@ defmodule Fleet.Project.RolesTest do
       proj = Path.join(tmp, "demo")
       File.mkdir_p!(proj)
 
+      # The shipped catalogue carries no card with such juries any more: the fixture cards do.
+      maps = Fleet.Test.CardFixtures.dir()
+
       :ok =
         Declaration.write(proj,
           justification: "light card",
-          workflow_map: "c1-light"
+          workflow_map: "jury-qualifier",
+          workflow_maps_root: maps
         )
 
-      assert ["qualifier"] == Roles.project_jury("fleet/demo", code_root: tmp)
+      assert ["qualifier"] ==
+               Roles.project_jury("fleet/demo", code_root: tmp, workflow_maps_root: maps)
 
       poc = Path.join(tmp, "poc")
       File.mkdir_p!(poc)
@@ -61,10 +66,11 @@ defmodule Fleet.Project.RolesTest do
       :ok =
         Declaration.write(poc,
           justification: "throwaway",
-          workflow_map: "c0-poc"
+          workflow_map: "jury-vide",
+          workflow_maps_root: maps
         )
 
-      assert [] == Roles.project_jury("fleet/poc", code_root: tmp)
+      assert [] == Roles.project_jury("fleet/poc", code_root: tmp, workflow_maps_root: maps)
     end
 
     @tag :tmp_dir
@@ -92,7 +98,7 @@ defmodule Fleet.Project.RolesTest do
       :ok =
         Declaration.write(proj,
           justification: "card lost by the catalogue since",
-          workflow_map: "standard-qa"
+          workflow_map: "brief-gate"
         )
 
       declaration_path = Path.join(proj, Fleet.Layout.project_declaration_file())
@@ -119,10 +125,13 @@ defmodule Fleet.Project.RolesTest do
       proj = Path.join(tmp, "demo")
       File.mkdir_p!(proj)
 
+      # Declared from the fixture root: the card exists when written, and the maps root below
+      # does not carry it. Its empty jury cannot be mistaken for the fallback's.
       :ok =
         Declaration.write(proj,
           justification: "x",
-          workflow_map: "standard-qa"
+          workflow_map: "jury-vide",
+          workflow_maps_root: Fleet.Test.CardFixtures.dir()
         )
 
       # Keep only the fallback card. The callback records the substitution attempt,
@@ -159,7 +168,7 @@ defmodule Fleet.Project.RolesTest do
         end)
 
       assert_received {:incident, "card", "fleet/demo", :declared_card_unloadable, iopts}
-      assert iopts[:reason_detail] =~ "standard-qa"
+      assert iopts[:reason_detail] =~ "jury-vide"
       assert log =~ "does not load"
     end
   end

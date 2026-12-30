@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/forge-gestures_demote_owner.bats
-# AUTHOR: DrDree
-# STARDATE: 2026-08-20
-# STATUS: bats tests for `demote_creator_from_owners` — la liste des proprietaires cesse de mentir
+# bats tests for `demote_creator_from_owners` — la liste des proprietaires cesse de mentir
 #
 # CE QUE LE GESTE CORRIGE. Gitea fait de qui cree une org un membre de son equipe `Owners`. La
 # recette n'a jamais declare ca : `forge.tf` ne nomme QU'UN owner, le compte systeme. Le master s'y
@@ -21,7 +18,7 @@
 #   2. la PRECONDITION EST LUE, jamais supposee — sans le compte systeme dans la liste, on ne retire
 #      rien. Une org sans proprietaire ne se repare pas sans site-admin, et l'ordre des gestes ne
 #      suffit pas a le garantir : une passe ou tofu n'a pas encore pose l'adhesion doit s'arreter
-#      la. C'est la meme discipline que `toolchain-protection` — la RELECTURE fait foi, pas
+#      la. C'est la meme discipline que partout dans ce geste — la RELECTURE fait foi, pas
 #      l'ordre suppose.
 #
 # Le script est SOURCE, pas execute : appeler la fonction seule evite de monter un `cmd_apply`
@@ -122,4 +119,30 @@ EOF
   run demote_creator_from_owners fleet tok
   [ "$status" -eq 0 ]
   [[ "$(cat "$DELETE_LOG")" == "DELETE capitaine" ]]
+}
+
+# ─── l'org des sas : le proprietaire attendu est l'architecte, pas le compte systeme ──────────────
+#
+# La recette met l'architecte seul dans les Owners de l'org des sas (`forge-recipe/instance/sas.tf`) ;
+# le compte systeme n'en est pas membre. La precondition se lit donc sur le proprietaire NOMME en
+# troisieme argument, et elle reste aussi stricte : sans lui dans la liste, rien n'est retire.
+
+@test "org des sas : l'architecte est owner — le master est retire, et le geste nomme qui reste" {
+  stub_curl "admiral system_architect" "admiral"
+  source "$SCRIPT"
+  run demote_creator_from_owners lcars-sas tok system_architect
+  [ "$status" -eq 0 ]
+  [[ "$(cat "$DELETE_LOG")" == "DELETE admiral" ]]
+  [[ "$output" == *"admiral retire des Owners de lcars-sas"*"(system_architect reste proprietaire"* ]] || { echo "$output"; return 1; }
+}
+
+@test "org des sas, PRECONDITION : le compte systeme dans Owners ne remplace pas l'architecte — RIEN n'est retire" {
+  # le defaut (compte systeme) ne doit pas fuir dans un appel qui nomme un autre proprietaire : sinon
+  # l'org des sas perdrait son createur sans que l'architecte la tienne
+  stub_curl "admiral system_starfleet" "admiral"
+  source "$SCRIPT"
+  run demote_creator_from_owners lcars-sas tok system_architect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"system_architect n'est PAS owner de lcars-sas"*"le master y reste"* ]] || { echo "$output"; return 1; }
+  [ ! -s "$DELETE_LOG" ]
 }

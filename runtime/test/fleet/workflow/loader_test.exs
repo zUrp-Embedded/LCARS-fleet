@@ -102,7 +102,10 @@ defmodule Fleet.Workflow.LoaderTest do
       end
     end
 
-    test "step with needs + inputs + valid hard gate", %{tmp_dir: tmp_dir} do
+    # `all_tests_pass` is no system fact: the producer's own result would open the gate.
+    test "step with needs + inputs + a hard gate citing a pod key → refused, named", %{
+      tmp_dir: tmp_dir
+    } do
       File.write!(Path.join(tmp_dir, "complex.yaml"), """
       kind: WorkflowMap
       metadata:
@@ -125,6 +128,46 @@ defmodule Fleet.Workflow.LoaderTest do
               type: hard
               rules:
                 - all_tests_pass
+      """)
+
+      error = assert_raise RuntimeError, fn -> Loader.load!("complex") end
+
+      for said <- [
+            "workflow_map complex step b",
+            ~s(gate rule "all_tests_pass"),
+            "cites `all_tests_pass`, which is not a system fact"
+          ] do
+        assert error.message =~ said, "#{inspect(said)} not in: #{error.message}"
+      end
+    end
+
+    test "step with needs + inputs + valid hard gate on a system fact the step produces", %{
+      tmp_dir: tmp_dir
+    } do
+      File.write!(Path.join(tmp_dir, "complex.yaml"), """
+      kind: WorkflowMap
+      metadata:
+        name: complex
+      spec:
+        max_rework_rounds: 1
+        jury: []
+        ci: ignore
+        steps:
+          a:
+            role: scout
+            outputs:
+              - result_id
+          b:
+            role: archivist
+            needs: [a]
+            inputs:
+              - result_id
+            outputs:
+              - docs/b.md
+            gate:
+              type: hard
+              rules:
+                - outputs_exist AND outputs_non_empty
       """)
 
       assert %{"steps" => %{"a" => _, "b" => step_b}} = Loader.load!("complex")
@@ -197,6 +240,30 @@ defmodule Fleet.Workflow.LoaderTest do
         Loader.load!("unknown_field")
       end
     end
+
+    # A declared output the gate could not match would bounce every run: the card is refused.
+    test "a declared output that is not a supported glob → rejected at load (raise)", %{
+      tmp_dir: tmp_dir
+    } do
+      File.write!(Path.join(tmp_dir, "bad_output.yaml"), """
+      kind: WorkflowMap
+      metadata:
+        name: bad_output
+      spec:
+        max_rework_rounds: 1
+        jury: []
+        ci: ignore
+        steps:
+          s:
+            role: scribe
+            outputs:
+              - "audits/x[z-a].json"
+      """)
+
+      assert_raise RuntimeError, ~r/step s .*x\[z-a\]/, fn ->
+        Loader.load!("bad_output")
+      end
+    end
   end
 
   describe "canon_names!/1 — guard enumeration" do
@@ -220,6 +287,156 @@ defmodule Fleet.Workflow.LoaderTest do
 
       assert Loader.canon_names!(workflow_maps_root: tmp_dir) == ["one"]
       assert Loader.canon_names(workflow_maps_root: tmp_dir) == ["one"]
+    end
+  end
+
+  describe "load!/2 — a gate rule cites a system fact the step produces" do
+    # JSON is YAML: the card is written from a map, its one step `s` given whole.
+    defp write_card!(dir, name, step) do
+      card = %{
+        "kind" => "WorkflowMap",
+        "metadata" => %{"name" => name},
+        "spec" => %{
+          "max_rework_rounds" => 1,
+          "jury" => [],
+          "ci" => "ignore",
+          "steps" => %{"s" => Map.put_new(step, "role", "engineer")}
+        }
+      }
+
+      File.write!(Path.join(dir, "#{name}.yaml"), Jason.encode!(card))
+    end
+
+    defp refusal(dir, name, step) do
+      write_card!(dir, name, step)
+      assert_raise(RuntimeError, fn -> Loader.load!(name) end).message
+    end
+
+    defp gate(type, rules), do: %{"gate" => %{"type" => type, "rules" => rules}}
+
+    @outputs %{"outputs" => ["docs/x.md"]}
+
+    test "a hard or terminal rule citing a key that is not a system fact is refused, named", %{
+      tmp_dir: tmp
+    } do
+      for {type, rule, id} <- [
+            {"hard", "all_tests_pass", "all_tests_pass"},
+            {"terminal", "severity_max != critical", "severity_max"},
+            {"terminal", "verdict == approve", "verdict"},
+            {"hard", "outputs_exist AND outputs_exsit", "outputs_exsit"},
+            {"terminal", "true", "true"}
+          ] do
+        said = refusal(tmp, "podkey", Map.merge(@outputs, gate(type, [rule])))
+
+        assert said =~ "workflow_map podkey step s — gate rule #{inspect(rule)}"
+        assert said =~ "cites `#{id}`, which is not a system fact"
+        refute said =~ "comparaison mal écrite"
+      end
+    end
+
+    test "an output fact on a step that declares no `outputs` is refused", %{tmp_dir: tmp} do
+      for {type, rule} <- [{"terminal", "outputs_exist"}, {"hard", "outputs_non_empty"}],
+          declared <- [%{}, %{"outputs" => []}] do
+        said = refusal(tmp, "nooutputs", Map.merge(declared, gate(type, [rule])))
+
+        assert said =~ "workflow_map nooutputs step s — gate rule #{inspect(rule)}"
+        assert said =~ "cites the system fact `#{rule}`, which this step does not produce"
+        assert said =~ "declares no `outputs`"
+      end
+    end
+
+    test "the bound on a step viewed for its outputs is refused", %{tmp_dir: tmp} do
+      rules = ["outputs_exist", "diff_within_bound"]
+      said = refusal(tmp, "both", Map.merge(@outputs, gate("terminal", rules)))
+
+      assert said =~ ~s(workflow_map both step s — gate rule "diff_within_bound")
+      assert said =~ "cites the system fact `diff_within_bound`, which this step does not produce"
+      assert said =~ "viewed for its outputs"
+    end
+
+    # Without a rule citing the output facts, the delivery is viewed against the bound.
+    test "the bound alone loads, with or without declared outputs", %{tmp_dir: tmp} do
+      for extra <- [%{}, @outputs] do
+        write_card!(tmp, "bound", Map.merge(extra, gate("terminal", ["diff_within_bound"])))
+        assert %{"steps" => %{"s" => _}} = Loader.load!("bound")
+      end
+    end
+
+    test "system facts the step produces load, in atoms and comparisons", %{tmp_dir: tmp} do
+      for rules <- [
+            ["outputs_exist AND outputs_non_empty"],
+            ["outputs_exist", "outputs_non_empty == true"],
+            ["outputs_exist != false"]
+          ] do
+        write_card!(tmp, "produced", Map.merge(@outputs, gate("hard", rules)))
+        assert %{"steps" => %{"s" => _}} = Loader.load!("produced")
+      end
+    end
+
+    test "a judge step's rules are refused: a judge's gate evaluates none", %{tmp_dir: tmp} do
+      step =
+        %{"role" => "reviewer", "brief_kind" => "judge", "judge_target" => "deliverable"}
+        |> Map.merge(gate("terminal", ["diff_within_bound"]))
+
+      said = refusal(tmp, "judged", step)
+      assert said =~ "cites the system fact `diff_within_bound`, which this step does not produce"
+      assert said =~ "`brief_kind: judge`"
+    end
+
+    test "a comparison that does not parse is refused as such, before its identifier", %{
+      tmp_dir: tmp
+    } do
+      for {rule, term} <- [
+            {"tasks count >= 1", "tasks count >= 1"},
+            {"outputs_exist AND outputs exist == true", "outputs exist == true"},
+            {">= 1", ">= 1"}
+          ] do
+        said = refusal(tmp, "malformed", Map.merge(@outputs, gate("hard", [rule])))
+
+        assert said =~ "workflow_map malformed step s — gate rule #{inspect(rule)}"
+        assert said =~ "comparaison mal écrite, #{inspect(term)}"
+        refute said =~ "not a system fact"
+      end
+    end
+
+    test "a soft gate's rules are not read: text for its gatekeeper", %{tmp_dir: tmp} do
+      rules = ["all_tests_pass", "tasks count >= 1", "outputs_exist"]
+      write_card!(tmp, "soft", gate("soft", rules))
+
+      assert %{"steps" => %{"s" => %{"gate" => %{"rules" => ^rules}}}} = Loader.load!("soft")
+    end
+
+    test "a terminal gate without rules, or with none, loads", %{tmp_dir: tmp} do
+      for g <- [%{"type" => "terminal"}, %{"type" => "terminal", "rules" => []}] do
+        write_card!(tmp, "bare", %{"gate" => g})
+        assert %{"steps" => %{"s" => _}} = Loader.load!("bare")
+      end
+    end
+  end
+
+  describe "GateRules — the citable facts come from their source" do
+    alias Fleet.Workflow.{DocBound, GateRules, StepOutputs}
+
+    test "they are the system keys of StepOutputs and DocBound, nothing else" do
+      assert GateRules.citable_facts() == StepOutputs.system_keys() ++ DocBound.system_keys()
+    end
+
+    test "a fact withdrawn from its source refuses the card that cited it" do
+      for fact <- GateRules.citable_facts() do
+        outputs = if fact in StepOutputs.system_keys(), do: ["docs/x.md"], else: nil
+
+        card = %{
+          "steps" => %{
+            "s" => %{"outputs" => outputs, "gate" => %{"type" => "hard", "rules" => [fact]}}
+          }
+        }
+
+        assert :ok = GateRules.check(card)
+
+        withdrawn = GateRules.citable_facts() -- [fact]
+        assert {:error, "s", ^fact, why} = GateRules.check(card, withdrawn)
+        assert why =~ "cites `#{fact}`, which is not a system fact"
+      end
     end
   end
 

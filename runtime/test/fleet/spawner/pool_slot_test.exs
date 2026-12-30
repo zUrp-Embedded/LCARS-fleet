@@ -66,6 +66,31 @@ defmodule Fleet.Spawner.PoolSlotTest do
 
   defp uniq_repo, do: System.unique_integer([:positive])
 
+  # Le pod pose sa fiche d'affichage (`:card`) dans la MEME valeur de registre que sa place :
+  # la place doit rester lisible avec elle.
+  test "une place portant aussi la fiche du pod reste une place prise", %{holders: holders} do
+    repo = uniq_repo()
+    me = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, _} =
+          Registry.register(Fleet.Spawner.Registry, "card-#{repo}", %{
+            role: "engineer",
+            repo: repo,
+            pool: 1,
+            card: %{phase: :launching, role: "engineer"}
+          })
+
+        send(me, :registered)
+        holder_loop()
+      end)
+
+    Agent.update(holders, &[pid | &1])
+    assert_receive :registered, 1_000
+    assert {:ok, 2} = PoolSlot.allocate("engineer", repo, "instance")
+  end
+
   describe "instance keying — the fan-out members" do
     test "allocates the LOWEST free index, and fills the holes", %{holders: h} do
       repo = uniq_repo()

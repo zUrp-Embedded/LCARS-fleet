@@ -6,6 +6,10 @@ defmodule Fleet.Spawner.PublishConsumerTest do
   import Fleet.Test.Barrier, only: [settle: 1]
 
   alias Fleet.EventRouter.Bus
+
+  # These witnesses prove DELIVERY of spawn.failed, not its latency: the consumer reads a catalogue
+  # profile from disk first, and under a loaded gate 2 s was missed again and again (2026-10-01..03).
+  @delivery_ms 10_000
   alias Fleet.Spawner.PublishConsumer
 
   defmodule StubSpawner do
@@ -99,7 +103,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
       )
     )
 
-    assert_receive {:spawn_called, ^issue_id, opts}, 2000
+    assert_receive {:spawn_called, ^issue_id, opts}, @delivery_ms
     assert Keyword.get(opts, :brief) == "ship it"
     assert Keyword.get(opts, :pod_id) == "#{issue_id}-engineer"
     assert Process.alive?(pid)
@@ -127,7 +131,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
                        %{"reason" => "name_missing_or_empty", "cap_profile_name" => "unknown"} =
                          payload
                    },
-                   500
+                   @delivery_ms
 
     assert {:ok, _} = Jason.encode(payload)
 
@@ -171,7 +175,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
                        "reason" => reason
                      }
                    },
-                   2000
+                   @delivery_ms
 
     assert reason =~ "boom spawn"
     assert Process.alive?(pid)
@@ -195,7 +199,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
                      type: :"spawn.failed",
                      payload: %{"issue_id" => "tk-66", "reason" => reason} = failed
                    },
-                   2000
+                   @delivery_ms
 
     assert reason == "exit"
     assert inspect(failed["reason_detail"]) =~ "spawner_unavailable"
@@ -223,7 +227,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
                        "reason" => _
                      }
                    },
-                   2000
+                   @delivery_ms
 
     assert Process.alive?(pid)
   end
@@ -248,7 +252,7 @@ defmodule Fleet.Spawner.PublishConsumerTest do
                        "reason" => _
                      }
                    },
-                   2000
+                   @delivery_ms
 
     assert Process.alive?(pid)
   end
@@ -338,27 +342,6 @@ defmodule Fleet.Spawner.PublishConsumerTest do
       refute msg =~ "ouvre"
     end
 
-    test "project_publish.done manual:true -> notify_pod says 'ouvre la PR/MR' (Tier 2, one more click)" do
-      {pid, _} = start_consumer()
-      Process.register(self(), :"notify_probe_pod-t2")
-
-      send(
-        pid,
-        Fleet.Event.new(:mcp, :"project_publish.done",
-          payload: %{
-            "repo" => "fleet/demo",
-            "url" => "https://forge/compare/main...lcars/publish?expand=1",
-            "manual" => true,
-            "requester_pod_id" => "pod-t2"
-          }
-        )
-      )
-
-      assert_receive {:notified, "pod-t2", msg}
-      assert msg =~ "ouvre la PR/MR"
-      assert msg =~ "https://forge/compare/main...lcars/publish?expand=1"
-    end
-
     test "project_publish.failed -> notify_pod the requester with the reason" do
       {pid, _} = start_consumer()
       Process.register(self(), :"notify_probe_pod-req2")
@@ -396,6 +379,119 @@ defmodule Fleet.Spawner.PublishConsumerTest do
 
       assert %{} = settle(pid)
       assert Process.alive?(pid)
+      refute_received {:notified, _, _}
+    end
+  end
+
+  describe "relaying a contribution outcome to the requester" do
+    defp relay(pod, type, fields) do
+      {pid, _} = start_consumer()
+      Process.register(self(), :"notify_probe_#{pod}")
+
+      send(
+        pid,
+        Fleet.Event.new(:mcp, type,
+          payload: Map.merge(%{"repo" => "fleet/demo", "requester_pod_id" => pod}, fields)
+        )
+      )
+
+      assert_receive {:notified, ^pod, msg}
+      msg
+    end
+
+    test "project_contribute.done -> the PR/MR url" do
+      msg = relay("pod-c1", :"project_contribute.done", %{"url" => "https://forge/mr/7"})
+      assert msg =~ "fleet/demo"
+      assert msg =~ "https://forge/mr/7"
+      assert String.starts_with?(msg, "info : ")
+    end
+
+    test "project_contribute.done of a series -> the PR/MR url, then its read-back" do
+      msg =
+        relay("pod-c7", :"project_contribute.done", %{
+          "url" => "https://forge/mr/8",
+          "kind" => "series",
+          "relecture" => "les 2 commits de la PR/MR sont ceux de la série envoyée"
+        })
+
+      assert msg =~ "https://forge/mr/8 — relecture : les 2 commits de la PR/MR sont ceux"
+    end
+
+    test "project_contribute.done without url -> what the CLI said" do
+      msg =
+        relay("pod-c2", :"project_contribute.done", %{
+          "url" => "",
+          "detail" => "contribute run: rien a contribuer"
+        })
+
+      assert msg =~ "rien a contribuer"
+    end
+
+    test "project_contribute.sas -> nothing has left, the sas url" do
+      msg =
+        relay("pod-c5", :"project_contribute.sas", %{
+          "url" => "https://forge.lcars.test/lcars-sas/demo/pulls/1"
+        })
+
+      assert msg =~ "rien n'est parti"
+      assert msg =~ "https://forge.lcars.test/lcars-sas/demo/pulls/1"
+    end
+
+    test "project_contribute.refused -> the sas was closed, by whom" do
+      msg = relay("pod-c6", :"project_contribute.refused", %{"by" => "lordzurp"})
+      assert msg =~ "REFUSEE"
+      assert msg =~ "lordzurp"
+      assert msg =~ "contribute_info"
+    end
+
+    test "project_contribute.essai -> the output of the dry run" do
+      msg =
+        relay("pod-c3", :"project_contribute.essai", %{
+          "output" => "contribute run: écarté (reste chez nous) : .lcars.json\n lib/a.ex | 2 +-"
+        })
+
+      assert msg =~ "ESSAI"
+      assert msg =~ ".lcars.json"
+      assert msg =~ "lib/a.ex"
+    end
+
+    test "project_contribute.failed -> the cause" do
+      msg =
+        relay("pod-c4", :"project_contribute.failed", %{
+          "reason" => "contribute_exit",
+          "reason_detail" => "contribute run: CONFLIT — rien n'est poussé"
+        })
+
+      assert msg =~ "ECHEC"
+      assert msg =~ "CONFLIT"
+    end
+
+    # The reviewer of #244: a send held by a changed destination read as a failure.
+    test "project_contribute.failed for a changed destination -> it waits, no ECHEC" do
+      msg =
+        relay("pod-c7", :"project_contribute.failed", %{
+          "reason" => "contribute_destination",
+          "reason_detail" =>
+            "l'envoi approuvé n'est PAS parti : la destination a changé — le sas est gardé"
+        })
+
+      refute msg =~ "ECHEC"
+      assert String.starts_with?(msg, "info : contribute fleet/demo EN ATTENTE : ")
+      assert msg =~ "PAS parti"
+      assert msg =~ "le sas est gardé"
+    end
+
+    test "an outcome with no requester -> no notify" do
+      {pid, _} = start_consumer()
+
+      send(
+        pid,
+        Fleet.Event.new(:mcp, :"project_contribute.done",
+          payload: %{"repo" => "fleet/demo", "url" => "u", "requester_pod_id" => nil}
+        )
+      )
+
+      assert %{} = settle(pid)
       refute_received {:notified, _, _}
     end
   end

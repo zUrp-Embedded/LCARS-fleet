@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# SOURCE: runtime/test/support/null_launch.sh
-# AUTHOR: DrDree
-# STARDATE: 2026-08-11
-# STATUS: TEST DOUBLE — honours the N1 launcher contract, launches NO vendor
+# TEST DOUBLE — honours the N1 launcher contract, launches NO vendor
 #
 # ─── POURQUOI CE FICHIER EXISTE ─────────────────────────────────────────────────────────────────
 # « vendor-agnostique » est une propriete qu'on VERIFIE A LA LECTURE, et une propriete qu'on verifie

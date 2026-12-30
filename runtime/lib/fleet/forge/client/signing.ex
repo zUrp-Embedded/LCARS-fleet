@@ -77,7 +77,9 @@ defmodule Fleet.Forge.Client.Signing do
     end
   end
 
-  defp with_role_login(bot, role, opts) when is_binary(role) do
+  # `:dedup_role` is a role reference: `{catalogue, role}` where the caller has the repository
+  # (the role's account in the project's catalogue), a bare name otherwise.
+  defp with_role_login(bot, role, opts) when is_binary(role) or is_tuple(role) do
     case Fleet.Forge.Client.role_login(role, opts) do
       {:ok, login} -> {:ok, [bot, login]}
       # Toute erreur de resolution du role garde silencieusement le systeme seul.

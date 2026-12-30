@@ -53,15 +53,30 @@ defmodule Fleet.Workflow.PinningTest do
       assert content == body
       assert opts[:push] == :ops
       assert opts[:label] == "verdict"
+      refute Keyword.has_key?(opts, :author_role), "no author named: the system authors it"
     end
 
-    test "the surface keeps a truncation, says how much it dropped, and cites the version" do
+    test "the author named by the caller reaches the commit (its author, OpsObject)" do
+      Pinning.render(long(),
+        work_dir: "/tmp/demo",
+        ref: "verdicts/issue-42-qualifier.md",
+        label: "verdict",
+        author_role: {"o", "qualifier"},
+        commit_fun: ok_commit()
+      )
+
+      assert_received {:committed, _, _, _, opts}
+      assert opts[:author_role] == {"o", "qualifier"}
+    end
+
+    # beta, 2026-10-11 : un engineer en rework lisait « 39 lignes de plus dans le doc cité » — un doc
+    # dans ops, qu'aucun pod ne monte. La surface porte le texte ENTIER, et cite sa version.
+    test "the surface carries the WHOLE body, then cites the version it was archived at" do
       posted = pin(long(30), ok_commit())
 
       assert posted =~ "ligne 1"
-      assert posted =~ "ligne 8"
-      refute posted =~ "ligne 9"
-      assert posted =~ "22 lignes de plus"
+      assert posted =~ "ligne 30"
+      refute posted =~ "lignes de plus"
 
       # With repo supplied, use Layout's clickable commit pointer notation.
       assert posted =~
@@ -73,17 +88,21 @@ defmodule Fleet.Workflow.PinningTest do
     test "the disclaimer names WHAT is being cited — 'ordre de mission' over a verdict would be false" do
       posted = pin(long(), ok_commit())
 
-      assert posted =~ "Ce qui précède est un résumé, pas le verdict."
-      assert posted =~ "éditer ce résumé ne le change pas"
+      assert posted =~ "Ce verdict est archivé à ce commit exact"
+      assert posted =~ "éditer ce commentaire ne la change pas"
     end
 
-    test "the surface form is BOUNDED — 30 lines and 500 produce the same size" do
-      thirty = pin(long(30), ok_commit()) |> String.trim_trailing() |> String.split("\n")
-      five_hundred = pin(long(500), ok_commit()) |> String.trim_trailing() |> String.split("\n")
+    test "nothing of the body is dropped — the surface is the body plus a fixed citation" do
+      body = long(500)
+      posted = pin(body, ok_commit())
 
-      assert length(thirty) == length(five_hundred)
-      # The preview overhead can exceed ten lines; these fixed metadata cases stay bounded.
-      assert length(thirty) <= 14
+      assert String.starts_with?(posted, String.trim_trailing(body))
+
+      extra =
+        length(String.split(posted, "\n")) -
+          length(String.split(String.trim_trailing(body), "\n"))
+
+      assert extra <= 5
     end
 
     test "no `:repo` → the legacy `<kind>: <ref> @ <sha>` line (still parseable) — Pinning stays total" do
@@ -111,7 +130,7 @@ defmodule Fleet.Workflow.PinningTest do
       assert posted =~
                "Verdict: [le verdict](/o/r/src/commit/#{@sha}/verdicts/issue-42-qualifier.md)"
 
-      refute posted =~ "ligne 30"
+      assert posted =~ "ligne 30"
     end
 
     test "`:unknown` pins too — the commit is proven, only its publication is unobserved" do
@@ -182,6 +201,126 @@ defmodule Fleet.Workflow.PinningTest do
 
       assert Path.rootname(Layout.verdict_findings_ref(42, "qualifier")) ==
                Path.rootname(Layout.verdict_ref(42, "qualifier"))
+    end
+  end
+
+  describe "resolve_trace/4 — a gate trace cited inside a comment the runtime wrapped" do
+    @describetag :tmp_dir
+
+    defp ops_trace(tmp, ref, text) do
+      dir = Path.join(tmp, "r")
+      File.mkdir_p!(Path.join(dir, Path.dirname(ref)))
+      {_, 0} = System.cmd("git", ["init", "-q"], cd: dir)
+      File.write!(Path.join(dir, ref), text)
+      {_, 0} = System.cmd("git", ["-C", dir, "add", "."])
+
+      {_, 0} =
+        System.cmd("git", [
+          "-C",
+          dir,
+          "-c",
+          "user.email=t@l",
+          "-c",
+          "user.name=t",
+          "commit",
+          "-qm",
+          "t"
+        ])
+
+      {sha, 0} = System.cmd("git", ["-C", dir, "rev-parse", "HEAD"])
+      String.trim(sha)
+    end
+
+    defp posted_trace(text, ref, sha, repo) do
+      Pinning.render(text,
+        work_dir: "/unused",
+        ref: ref,
+        kind: "Verdict",
+        repo: repo,
+        commit_fun: fn _, _, _, _ -> {:ok, sha, :pushed} end
+      )
+    end
+
+    @ref "gate-verdicts/issue-9-scoper.md"
+
+    test "the LAST citation of this issue's trace is read, the wrapping around it ignored",
+         %{tmp_dir: tmp} do
+      sha = ops_trace(tmp, @ref, long(12))
+      old = String.duplicate("e", 40)
+
+      body =
+        "lead " <>
+          posted_trace(long(12), @ref, old, "o/r") <>
+          "\n" <>
+          String.trim_trailing(posted_trace(long(12), @ref, sha, "o/r")) <> " (Non récupérable)"
+
+      assert {:ok, %{ref: @ref, sha: ^sha, shown?: true}} =
+               Pinning.resolve_trace(body, "o/r", 9, ops_root: tmp)
+    end
+
+    # Since 2026-10-12 the comment carries the whole trace: `shown?` spares the reader a second copy.
+    # A cut one (the old form) is never `shown?`, whatever its first lines say.
+    test "shown? tells a whole trace on the forge from a cut one", %{tmp_dir: tmp} do
+      sha = ops_trace(tmp, @ref, long(30))
+
+      cut =
+        "ligne 1\n\n_(29 lignes de plus dans le doc cité)_\n\nCe qui précède est un résumé, pas " <>
+          "le verdict. Ce qui fait foi est le doc ci-dessous, à ce commit exact — éditer ce résumé " <>
+          "ne le change pas.\n\n" <> Fleet.Layout.pointer_line("Verdict", @ref, sha, "o/r")
+
+      assert {:ok, %{shown?: false, text: text}} =
+               Pinning.resolve_trace(cut, "o/r", 9, ops_root: tmp)
+
+      assert text =~ "ligne 30"
+
+      assert {:ok, %{shown?: true}} =
+               Pinning.resolve_trace(posted_trace(long(30), @ref, sha, "o/r"), "o/r", 9,
+                 ops_root: tmp
+               )
+
+      crlf = String.replace(posted_trace(long(30), @ref, sha, "o/r"), "\n", "\r\n")
+      assert {:ok, %{shown?: true}} = Pinning.resolve_trace(crlf, "o/r", 9, ops_root: tmp)
+    end
+
+    # Anyone can comment: a comment on #1 must not borrow #9's verdict, at a version it picked.
+    test "another issue's trace, another repo, a review verdict, a bare pointer: nothing is read",
+         %{tmp_dir: tmp} do
+      sha = ops_trace(tmp, @ref, "T")
+
+      assert Pinning.resolve_trace(posted_trace(long(12), @ref, sha, "o/r"), "o/r", 1,
+               ops_root: tmp
+             ) ==
+               :none
+
+      assert Pinning.resolve_trace(posted_trace(long(12), @ref, sha, "x/other"), "o/r", 9,
+               ops_root: tmp
+             ) == :none
+
+      assert Pinning.resolve_trace(
+               posted_trace(long(12), "verdicts/issue-9-scoper.md", sha, "o/r"),
+               "o/r",
+               9,
+               ops_root: tmp
+             ) == :none
+
+      bare = Fleet.Layout.pointer_line("Verdict", @ref, sha, "o/r")
+      assert Pinning.resolve_trace(bare, "o/r", 9, ops_root: tmp) == :none
+    end
+
+    test "a failed read is told without a path or git's words" do
+      assert Pinning.read_failure({:work_dir_missing, "/srv/hidden/ops/r"}) == "ops_face_absent"
+
+      assert Pinning.read_failure({:git_show_failed, 128, "fatal: path x does not exist"}) ==
+               "archived_version_unreadable"
+    end
+
+    test "an archive is handed whole up to a bound, then cut on a character, saying so" do
+      assert Pinning.read_bound("court") == "court"
+      big = String.duplicate("é", 150_000)
+      cut = Pinning.read_bound(big)
+      assert String.valid?(cut)
+      assert cut =~ "archive tronquée"
+      assert byte_size(cut) < byte_size(big)
     end
   end
 end

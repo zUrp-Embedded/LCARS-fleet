@@ -1,32 +1,33 @@
 #!/usr/bin/env bash
-# SOURCE: bin/bwrap_launch.sh
-# AUTHOR: engineer
-# STARDATE: 2026-06-01
-# STATUS: PROD-V2 — N0 containment + persistent tmux PTY + per-pod socket dir + bwrap-PID1 holder + die-with-parent
+# PROD-V2 — N0 containment + persistent tmux PTY + per-pod socket dir + bwrap-PID1 holder + die-with-parent
 #
 # Usage: bwrap_launch.sh <role> <pod_id> <pod_dir> <command...>
 # Identity/session env (set by the spawner before Port.open; propagated through --setenv):
 #   LCARS_POD_SESSION_ID          pre-allocated UUID — required (strict :?, consumed by claude_launch)
 #   LCARS_POD_RESUME              0|1 (first creation / recovery) — defaults to 0
 #   LCARS_POD_SESSION_NAME_PREFIX readable pod label, passed through verbatim — required (strict :?)
-#   CLAUDE_DIR                    the human account's claudeDir — required (bound RW, cf. LCARS_AUTH_MODE)
-#   LCARS_AUTH_MODE               bind ONLY: RW bind of CLAUDE_DIR/.credentials.json ALONE →
-#                                 pod_dir/.claude/.credentials.json (native Anthropic refresh in
-#                                 place + mtime sync, no ~8h cliff). .claude/ stays pod-owned.
+#   LCARS_POD_REMOTE_CONTROL      true|false — the runtime's visibility decision, forwarded as it is
+#   LCARS_PERMISSION_MODE         the runtime's permission mode, forwarded as it is (optional)
+#   CLAUDE_DIR                    the human account's ~/.claude — required (plugins only; its login is not read here)
+#   LCARS_PODS_LOGIN_DIR          the login dedicated to the sandboxed pods, never ~/.claude — required
+#   LCARS_AUTH_MODE               bind ONLY: RW bind of LCARS_PODS_LOGIN_DIR/.credentials.json ALONE →
+#                                 pod_dir/.claude/.credentials.json, the same file for every pod
+#                                 (native Anthropic refresh in place + mtime sync, no ~8h cliff; a
+#                                 copy per pod would split the refresh chain).
+#                                 .claude/ stays pod-owned.
 #
 # Git identity (Z4): GIT_AUTHOR_*/GIT_COMMITTER_* are FORWARDED from the env, and
-# GIT_CONFIG_GLOBAL=/dev/null pod-side makes git read them instead of its own global. It is NOT a
-# security guarantee — a shell can override the env.
+# GIT_CONFIG_GLOBAL=/dev/null pod-side makes git read them instead of its own global (or the
+# engine's read-only config of the role hook, LCARS_POD_HOOKS_DIR, for a pod writing a workshop
+# face). It is NOT a security guarantee — a shell can override the env.
 #
 # Exit codes: 0 success (the pod is launched detached) | 1 setup error | 2 bwrap/vendor missing
-#
 
 set -euo pipefail
 
 
 CLAUDE_DIR="${CLAUDE_DIR:?CLAUDE_DIR required (claudeDir of the human account, resolved by Fleet.Spawner — adr-f)}"
-# DR-023: the mirror is INERT by default. `LCARS_GIT_MIRROR` unset → empty → NO guard, NO bind.
-GIT_MIRROR="${LCARS_GIT_MIRROR:-}"
+PODS_LOGIN_DIR="${LCARS_PODS_LOGIN_DIR:?LCARS_PODS_LOGIN_DIR required (login dedicated to the sandboxed pods, resolved by Fleet.Spawner)}"
 BWRAP_BIN="${LCARS_BWRAP_BIN:-/usr/bin/bwrap}"
 TMUX_BIN="${LCARS_TMUX_BIN:-/usr/bin/tmux}"
 
@@ -37,7 +38,9 @@ VENDOR_BIN="${LCARS_VENDOR_BIN:-$(readlink -f "$(command -v "$VENDOR_NAME" 2>/de
 VENDOR_SHARE="${LCARS_VENDOR_SHARE:-$([ -n "$VENDOR_BIN" ] && dirname "$(dirname "$VENDOR_BIN")" || true)}"
 
 # Per-pod socket dir (P1 #1 — bind the DIR, not the file that does not exist yet).
-SOCK_PARENT="${LCARS_TMUX_SOCK_BASE:-/run/lcars/tmux-sock}"
+# Aucun défaut ici : la racine des sockets tmux est celle de `Fleet.Spawner.PodTmux.sock_base/0`, que le
+# spawner exporte à chaque lancement. Un défaut recopié divergerait du chemin où l'hôte cherche le pod.
+SOCK_PARENT="${LCARS_TMUX_SOCK_BASE:?non posé — la racine des sockets tmux vient du spawner (Fleet.Spawner.PodTmux), qui la pose à chaque lancement ; à la main, « source ~/.lcars/run/fleet.runtime.env » la reprend de la fleet qui tourne}"
 
 
 if [[ $# -lt 4 ]]; then
@@ -59,8 +62,11 @@ SANDBOX_HOME="${LCARS_POD_HOME:-$POD_DIR}"
 
 WORKDIR="${LCARS_POD_CWD:-$SANDBOX_HOME}"
 
-# Clean-world: remaps the INTRA-POD cwd only. The REAL pod_dir stays /home/<human>/pods/... (bound to
-# itself further down, INTACT).
+# Clean-world: remaps the INTRA-POD cwd only. The real pod_dir is bound at $SANDBOX_HOME further
+# down. For a project worker the source is its workspace, which lives BESIDE the pod_dir
+# (<pods>/.workspaces/pod_<id>/tree) and is bound on a cwd outside every pod-writable bind (/home/<project>
+# or /home/.workspace, on the tmpfs /home): no mount point is ever created inside the pod_dir, where
+# the pod could plant a symlink to redirect it.
 CWD_BIND_ARGS=()
 [[ -n "${LCARS_POD_CWD_SRC:-}" && "$LCARS_POD_CWD_SRC" != "$WORKDIR" ]] &&
   CWD_BIND_ARGS=(--bind "$LCARS_POD_CWD_SRC" "$WORKDIR")
@@ -106,18 +112,18 @@ if [[ -z "$VENDOR_BIN" || ! -x "$VENDOR_BIN" || ! -d "$VENDOR_SHARE" ]]; then
   echo "ERR: vendor '$VENDOR_NAME' not found (bin=$VENDOR_BIN share=$VENDOR_SHARE) — set LCARS_VENDOR_BIN" >&2; exit 2
 fi
 [[ -d "$CLAUDE_DIR"  ]] || { echo "ERR: claudeDir $CLAUDE_DIR missing (human registration — adr-f)" >&2; exit 1; }
-[[ -z "$GIT_MIRROR" || -d "$GIT_MIRROR" ]] || { echo "ERR: git mirror $GIT_MIRROR set but missing (LCARS_GIT_MIRROR)" >&2; exit 1; }
-MIRROR_BIND_ARGS=()
-[[ -n "$GIT_MIRROR" && -d "$GIT_MIRROR" ]] && MIRROR_BIND_ARGS=(--ro-bind "$GIT_MIRROR" "$GIT_MIRROR")
 [[ -d "$POD_DIR"     ]] || { echo "ERR: pod_dir $POD_DIR missing (caller responsibility)" >&2; exit 1; }
 
 [[ -d "$SOCK_PARENT" ]] || { echo "ERR: sock parent $SOCK_PARENT missing (set by bin/fleet at start; override LCARS_TMUX_SOCK_BASE)" >&2; exit 1; }
 install -d -m 0700 "$POD_SOCK_DIR"
 install -d -m 0755 "$POD_DIR/.local/bin"
 
-touch "$POD_DIR/fleet.feed" 2>/dev/null || true
+# The pod_dir outlives its pod: a link a previous run left as fleet.feed is removed, never touched
+# through nor bound (--ro-bind would resolve it to the file it names).
+[[ -L "$POD_DIR/fleet.feed" ]] && rm -f -- "$POD_DIR/fleet.feed"
+[[ -e "$POD_DIR/fleet.feed" ]] || : > "$POD_DIR/fleet.feed" 2>/dev/null || true
 FEED_BIND_ARGS=()
-if [[ -f "$POD_DIR/fleet.feed" ]]; then
+if [[ -f "$POD_DIR/fleet.feed" && ! -L "$POD_DIR/fleet.feed" ]]; then
   FEED_BIND_ARGS=(--ro-bind "$POD_DIR/fleet.feed" "$SANDBOX_HOME/fleet.feed")
   if [[ -n "${LCARS_POD_CWD_SRC:-}" && "$LCARS_POD_CWD_SRC" == "$POD_DIR" && "$WORKDIR" != "$SANDBOX_HOME" ]]; then
     FEED_BIND_ARGS+=(--ro-bind "$POD_DIR/fleet.feed" "$WORKDIR/fleet.feed")
@@ -154,7 +160,15 @@ set +f
 
 # LCARS_SKILLS_PATHS: one `name:abs_path` per line. The first `:` separates — the name is a fleet
 # slug (no `:` in its alphabet), the path keeps any `:` it has.
+#
+# The skills are composed into ONE plugin directory that claude_launch.sh hands to `--plugin-dir`
+# (LCARS_SKILLS_PLUGIN_DIR): a tmpfs outside the pod's home and repository, each skill bound
+# read-only at `skills/<name>`, then the tmpfs itself remounted read-only — the pod can neither
+# change a skill nor add one. No manifest: the vendor names a plugin without one after its
+# directory, so the skills read `lcars-catalogue:<name>` (measured, Claude Code 2.1.321).
+SKILLS_PLUGIN_DIR="/lcars/plugins/lcars-catalogue"
 SKILL_BINDS=()
+SKILL_ENV=()
 while IFS= read -r skill_line; do
   [[ -z "$skill_line" ]] && continue
   skill_name="${skill_line%%:*}"
@@ -163,24 +177,42 @@ while IFS= read -r skill_line; do
     *..* | */* | .* | "") echo "ERR: invalid skill name '$skill_name' (path-traversal)" >&2; exit 1 ;;
   esac
   [[ -d "$skill_path" ]] || { echo "ERR: skill '$skill_name' has no dir at '$skill_path' (filtered upstream — projection/launch skew)" >&2; exit 1; }
-  SKILL_BINDS+=(--ro-bind "$skill_path" "$SANDBOX_HOME/.claude/skills/$skill_name")
+  SKILL_BINDS+=(--ro-bind "$skill_path" "$SKILLS_PLUGIN_DIR/skills/$skill_name")
 done <<< "${LCARS_SKILLS_PATHS:-}"
+if [[ ${#SKILL_BINDS[@]} -gt 0 ]]; then
+  SKILL_BINDS=(--tmpfs "$SKILLS_PLUGIN_DIR" "${SKILL_BINDS[@]}" --remount-ro "$SKILLS_PLUGIN_DIR")
+  SKILL_ENV=(--setenv LCARS_SKILLS_PLUGIN_DIR "$SKILLS_PLUGIN_DIR")
+fi
 
 AUTH_BIND_ARGS=()
-HUMAN_CREDS="$CLAUDE_DIR/.credentials.json"
-[[ -f "$HUMAN_CREDS" ]] || { echo "ERR: creds $HUMAN_CREDS missing (human registration — adr-f)" >&2; exit 1; }
+POD_CREDS="$PODS_LOGIN_DIR/.credentials.json"
+[[ -f "$POD_CREDS" ]] || { echo "ERR: creds $POD_CREDS missing — login dedicated to the pods: CLAUDE_CONFIG_DIR=$PODS_LOGIN_DIR claude auth login (a new login may not reach pods already running: relaunch them)" >&2; exit 1; }
 # The pod-owned `.claude/` must exist host-side to host the creds mountpoint (POD_DIR is itself
 # bind-mounted RW → this mkdir is visible in the sandbox).
 mkdir -p "$POD_DIR/.claude"
-AUTH_BIND_ARGS=(--bind "$HUMAN_CREDS" "$SANDBOX_HOME/.claude/.credentials.json")
+AUTH_BIND_ARGS=(--bind "$POD_CREDS" "$SANDBOX_HOME/.claude/.credentials.json")
 
-# Cutting telemetry also cuts the Statsig/GrowthBook flag fetch → `MONITOR_TOOL` defaults OFF, and the
-# agent falls back to the `engage` kick instead of the Monitor. The coupling is on the Anthropic relay
-# side; `CLAUDE_INTERNAL_FC_OVERRIDES` is gated on `USER_TYPE=ant`, inert on the public binary.
+# Cutting telemetry also cuts the Statsig/GrowthBook flag fetch, and features behind those flags default
+# OFF. The harness wake (SessionStart watchPaths, FileChanged asyncRewake) is proven with telemetry ON
+# only: keep it on until a bench proves the wake with it off. `CLAUDE_INTERNAL_FC_OVERRIDES` is gated
+# on `USER_TYPE=ant`, inert on the public binary.
 TELEMETRY_ENV=()
 if [[ "${LCARS_POD_DISABLE_TELEMETRY:-0}" == "1" ]]; then
   TELEMETRY_ENV=(--setenv DISABLE_TELEMETRY "1" --setenv CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC "1")
 fi
+
+# TWO BEHAVIOURS THE VENDOR'S SERVER HANDS OUT, CUT FOR EVERY SESSION LCARS LAUNCHES — fixed values,
+# no switch, the same two host_launch.sh and probe/bin/probe_launch.sh pose. Claude Code reads both
+# from its environment, and the variable wins over the server's cohort:
+#   CLAUDE_CODE_THRIFTY_SONIC=0       no "Bash first" instruction (reads by cat/sed, edits by sed or
+#                                     heredoc instead of Read/Edit/Write: fragile, and outside the
+#                                     harness's file tracking);
+#   CLAUDE_CODE_DISABLE_AGENT_VIEW=1  no background session (`claude agents`, --bg, /background, the
+#                                     on-demand daemon): the fleet assumes ONE claude process per pod,
+#                                     and a forked one carries the same hooks and takes its wakes.
+# Remote Control has its own setting (disableRemoteControl), untouched here. Unfolded AFTER the
+# toolchain's variables: bwrap keeps the last occurrence, so no toolchain key can override them.
+VENDOR_OFF_ENV=(--setenv CLAUDE_CODE_THRIFTY_SONIC "0" --setenv CLAUDE_CODE_DISABLE_AGENT_VIEW "1")
 
 # resolv.conf is often a symlink out of /etc (WSL → /mnt/wsl), so we bind the REAL file straight
 # onto /etc/resolv.conf: no symlink to resolve, no /mnt/wsl exposed. Dead DNS = claude hangs on the API.
@@ -239,6 +271,22 @@ else
   EGRESS_BINDS=()
 fi
 
+# The role's commit hook for the workshop faces the pod writes (LaunchSpec.maybe_put_role_hooks):
+# a directory of the engine, mounted read-only, whose global config names the hook as
+# core.hooksPath through `includeIf "gitdir:<face>/"` — in those faces only, every other repository
+# keeping its own hooks. It replaces GIT_CONFIG_GLOBAL=/dev/null below (no host global either way).
+# Nothing is written in the pod's repositories. A directory that is not there, a link, or one
+# without its config is said and left out: the trailer is a cooperative mark, not a barrier.
+HOOKS_ARGS=()
+if [[ -n "${LCARS_POD_HOOKS_DIR:-}" ]]; then
+  if [[ -d "$LCARS_POD_HOOKS_DIR" && ! -L "$LCARS_POD_HOOKS_DIR" && -f "$LCARS_POD_HOOKS_DIR/global.gitconfig" ]]; then
+    HOOKS_ARGS=(--ro-bind "$LCARS_POD_HOOKS_DIR" /lcars/hooks
+      --setenv GIT_CONFIG_GLOBAL /lcars/hooks/global.gitconfig)
+  else
+    echo "WARN: hooks dir '$LCARS_POD_HOOKS_DIR' is not a directory with its config — no role trailer hook" >&2
+  fi
+fi
+
 # 002, NOT 000 — group-writable, world-untouched. Every tree a pod writes into is group-owned by
 # design (the store cache, the face zones, the per-human pod dir); none of them wants world-write.
 umask 002
@@ -277,7 +325,6 @@ exec env -i "$BWRAP_BIN" \
   ${FEED_BIND_ARGS[@]+"${FEED_BIND_ARGS[@]}"} \
   ${ISSUES_BIND_ARGS[@]+"${ISSUES_BIND_ARGS[@]}"} \
   ${AUTH_BIND_ARGS[@]+"${AUTH_BIND_ARGS[@]}"} \
-  ${MIRROR_BIND_ARGS[@]+"${MIRROR_BIND_ARGS[@]}"} \
   --ro-bind "$VENDOR_BIN" "$POD_VENDOR_BIN" \
   --ro-bind "$VENDOR_SHARE" "$SANDBOX_HOME/.local/share/$VENDOR_NAME" \
   --bind "$POD_SOCK_DIR" "$POD_SOCK_DIR" \
@@ -312,14 +359,20 @@ exec env -i "$BWRAP_BIN" \
   --setenv GIT_COMMITTER_NAME "${GIT_COMMITTER_NAME:?Z4: GIT_COMMITTER_NAME required (the human)}" \
   --setenv GIT_COMMITTER_EMAIL "${GIT_COMMITTER_EMAIL:?Z4: GIT_COMMITTER_EMAIL required (the human)}" \
   --setenv GIT_CONFIG_GLOBAL "/dev/null" \
+  `# After GIT_CONFIG_GLOBAL=/dev/null and the toolchain's variables: bwrap keeps the last one.` \
+  ${HOOKS_ARGS[@]+"${HOOKS_ARGS[@]}"} \
   --setenv LCARS_AUTH_MODE "$AUTH_MODE" \
   --setenv LCARS_POD_SESSION_ID "$SESSION_ID" \
   --setenv LCARS_POD_RESUME "$POD_RESUME" \
   --setenv LCARS_POD_SESSION_NAME_PREFIX "$SESSION_NAME_PREFIX" \
+  --setenv LCARS_POD_REMOTE_CONTROL "${LCARS_POD_REMOTE_CONTROL:-false}" \
+  --setenv LCARS_PERMISSION_MODE "${LCARS_PERMISSION_MODE:-}" \
   --setenv LCARS_CLAUDE_BIN "$POD_VENDOR_BIN" \
+  ${SKILL_ENV[@]+"${SKILL_ENV[@]}"} \
   --setenv DISABLE_AUTOUPDATER "1" \
   --setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY "1" \
   --setenv CLAUDE_AUTOCOMPACT_PCT_OVERRIDE "100" \
+  "${VENDOR_OFF_ENV[@]}" \
   ${TELEMETRY_ENV[@]+"${TELEMETRY_ENV[@]}"} \
   -- /bin/sh -c '
        socat_bin=$1; egress_sock=$2; egress_port=$3; tmux_bin=$4; sock=$5; name=$6; shift 6
@@ -333,6 +386,7 @@ exec env -i "$BWRAP_BIN" \
          "$socat_bin" TCP-LISTEN:"$egress_port",bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:"$egress_sock" &
        fi
        "$tmux_bin" -S "$sock" new-session -d -s "$name" "$@"
+       # La barre du pod se pose dans claude_launch.sh, l etage commun aux deux lanceurs.
        # THE HOLDER DIES WITH THE AGENT. A holder that outlives its tmux server keeps the
        # namespace, the Port, and therefore the LIVENESS of the pod: the fleet re-briefs that pod at
        # every tick because its Port is still open, and the ticket stays lcars-in-flight forever

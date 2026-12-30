@@ -16,19 +16,14 @@
 <!-- Ce que le projet utilise, et les VERSIONS. Un agent qui ignore votre version de framework
      écrira du code de la version qu'il connaît le mieux. -->
 
-- Langage :
-- Framework :
-- Gestionnaire de paquets :
-- Base de données :
+- Site statique : HTML5 (`index.html`) et CSS (`assets/styles.css`), sans framework ni JavaScript.
+- Aucun gestionnaire de paquets, aucune dépendance : il n'y a pas de `package.json`.
 
 ## Build
 
 <!-- La commande qui installe, et celle qui construit. Exactement, copiables. -->
 
-```bash
-npm install
-npm run build
-```
+Rien à installer ni à construire : les fichiers du dépôt sont servis tels quels.
 
 ## Test
 
@@ -36,15 +31,13 @@ npm run build
      cette section pour savoir comment. Si elle est absente, il livrera SANS les jouer et le dira
      — c'est le contrat : il ne devine pas une commande de test. -->
 
-```bash
-npm test
-```
-
-Un seul fichier :
+Pas de suite de tests. Vérifier une modification, c'est servir le dossier et ouvrir la page :
 
 ```bash
-npm test -- chemin/du/fichier.test.js
+python3 -m http.server 8000    # puis http://localhost:8000
 ```
+
+Le jour où le projet ajoute des tests, leur commande s'écrit ici.
 
 ## Doc
 
@@ -72,8 +65,7 @@ npm test -- chemin/du/fichier.test.js
 <!-- Les commandes du quotidien qu'on ne devine pas. -->
 
 ```bash
-npm run dev        # serveur de développement
-npm run lint       # analyse statique
+python3 -m http.server 8000    # servir le site en local
 ```
 
 ## Gotchas

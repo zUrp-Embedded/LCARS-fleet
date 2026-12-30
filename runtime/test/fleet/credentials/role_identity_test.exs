@@ -46,10 +46,11 @@ defmodule Fleet.Credentials.RoleIdentityTest do
       assert {:ok, "fleet_qualifier"} = RoleIdentity.login("qualifier")
     end
 
-    test "the inverse round-trips, and is case-insensitive like Gitea itself" do
-      assert {:ok, "qualifier"} = RoleIdentity.role_of_login("fleet_qualifier")
-      assert {:ok, "qualifier"} = RoleIdentity.role_of_login("Fleet_Qualifier")
-      assert {:ok, "architect"} = RoleIdentity.role_of_login("system_architect")
+    test "the inverse round-trips to (catalogue, role), and is case-insensitive like Gitea" do
+      assert {:ok, {"fleet", "qualifier"}} = RoleIdentity.role_of_login("fleet_qualifier")
+      assert {:ok, {"fleet", "qualifier"}} = RoleIdentity.role_of_login("Fleet_Qualifier")
+      assert {:ok, {"system", "architect"}} = RoleIdentity.role_of_login("system_architect")
+      assert {:ok, "fleet_qualifier"} = RoleIdentity.login({"fleet", "qualifier"})
     end
 
     test "a role outside the roster fails LOUD in both directions" do
@@ -57,10 +58,17 @@ defmodule Fleet.Credentials.RoleIdentityTest do
       assert {:error, {:login_not_a_role, "lordzurp"}} = RoleIdentity.role_of_login("lordzurp")
     end
 
-    test "role_or_login/1 leaves a HUMAN verbatim — F-C061 must keep seeing them as foreign" do
-      assert "qualifier" = RoleIdentity.role_or_login("fleet_qualifier")
-      assert "lordzurp" = RoleIdentity.role_or_login("lordzurp")
-      assert "dependabot[bot]" = RoleIdentity.role_or_login("dependabot[bot]")
+    test "role_in/2 leaves a HUMAN verbatim — F-C061 must keep seeing them as foreign" do
+      assert "qualifier" = RoleIdentity.role_in("fleet_qualifier", "fleet/proj")
+      assert "lordzurp" = RoleIdentity.role_in("lordzurp", "fleet/proj")
+      assert "dependabot[bot]" = RoleIdentity.role_in("dependabot[bot]", "fleet/proj")
+      # the org is read as the forge does, without case
+      assert "qualifier" = RoleIdentity.role_in("fleet_qualifier", "Fleet/proj")
+    end
+
+    test "a malformed role reference is refused, never a crash" do
+      assert {:error, {:not_a_role_ref, {:x}}} = RoleIdentity.login({:x})
+      assert {:error, :role_token_unavailable} = RoleIdentity.for_role({1, 2})
     end
   end
 end

@@ -6,6 +6,14 @@ defmodule Fleet.MCP.Idempotency do
   key share a result; completed results are never cached, so later intentions run
   against the current world. Rejected results and dead runners promote exactly one
   waiter. Callers execute effects; this process only arbitrates ownership.
+
+  A waiter's wait is bounded HERE, not by its call's timeout: past `:wait_ms` this process takes it
+  off the key and answers it `:busy`, and `run/3` returns `:on_busy`'s value — the call in flight
+  goes on, unaware. Before, the waiter's `GenServer.call` timed out and the caller saw an exit,
+  which the MCP acceptor rendered as a crash (PR #27, 2026-11-01: two `run_probe` calls of each
+  judge "crashed" at 210 s while their identical first call waited 25 min for its run, by design).
+  Deciding expiry in this process also makes it atomic with promotion: a waiter is promoted, served
+  or expired, never two of them, and an expired waiter is never promoted to run.
   """
 
   @default_wait_ms 180_000
@@ -21,16 +29,23 @@ defmodule Fleet.MCP.Idempotency do
   @doc """
   Runs a function under per-key single-flight. `:succeeded?` controls whether
   waiters receive its result or one waiter is promoted to retry.
+
+  A duplicate that waited `:wait_ms` (default #{@default_wait_ms} ms) without a result or a
+  promotion returns `:on_busy.()` instead — `fun` is NOT run for it. The default `:on_busy`
+  returns `{:error, :identical_call_in_flight}`.
   """
   @spec run(key(), (-> result), keyword()) :: result when result: term()
   def run(key, fun, opts \\ []) when is_function(fun, 0) do
     server = Keyword.get(opts, :server, __MODULE__)
-    wait = Keyword.get(opts, :wait_ms, @default_wait_ms)
+    wait = Keyword.get(opts, :wait_ms) || @default_wait_ms
     succeeded? = Keyword.get(opts, :succeeded?, fn _ -> true end)
+    on_busy = Keyword.get(opts, :on_busy, fn -> {:error, :identical_call_in_flight} end)
 
-    case GenServer.call(server, {:claim, key}, wait + 30_000) do
+    # The call's timeout is only a backstop for a wedged server: expiry is this process's answer.
+    case GenServer.call(server, {:claim, key, wait}, wait + 30_000) do
       :run -> run_and_publish(server, key, fun, succeeded?)
       {:done, result} -> result
+      :busy -> on_busy.()
     end
   end
 
@@ -56,9 +71,11 @@ defmodule Fleet.MCP.Idempotency do
   def init(_opts), do: {:ok, %{entries: %{}}}
 
   @impl true
-  def handle_call({:claim, key}, {pid, _} = from, state) do
+  def handle_call({:claim, key, wait}, {pid, _} = from, state) do
     case Map.get(state.entries, key) do
       {:running, ref, runner, waiters} ->
+        # A stale expiry (the waiter was served or promoted first) finds nothing and does nothing.
+        Process.send_after(self(), {:expire_waiter, key, from}, wait)
         {:noreply, put_entry(state, key, {:running, ref, runner, waiters ++ [from]})}
 
       nil ->
@@ -87,6 +104,21 @@ defmodule Fleet.MCP.Idempotency do
     case Enum.find(state.entries, fn {_k, e} -> match?({:running, ^ref, _, _}, e) end) do
       {key, _} -> {:noreply, release_entry(state, key)}
       nil -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:expire_waiter, key, from}, state) do
+    case Map.get(state.entries, key) do
+      {:running, ref, runner, waiters} ->
+        if from in waiters do
+          GenServer.reply(from, :busy)
+          {:noreply, put_entry(state, key, {:running, ref, runner, List.delete(waiters, from)})}
+        else
+          {:noreply, state}
+        end
+
+      nil ->
+        {:noreply, state}
     end
   end
 

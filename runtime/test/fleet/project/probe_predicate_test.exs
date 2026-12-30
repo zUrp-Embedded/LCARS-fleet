@@ -19,7 +19,7 @@ defmodule Fleet.Project.ProbePredicateTest do
 
     [_, block] =
       Regex.run(
-        ~r/- name: Sonder\n(?:\s+env:\n(?:\s+\S+:.*\n)+)?\s+run: \|\n(.*?)(?=\n[ ]{2,}- name: |\z)/s,
+        ~r/- name: Sonder\n(?:\s+env:\n(?:\s+\S+:[^\n]*\n)+)?\s+run: \|\n(.*?)(?=\n[ ]{2,}- name: |\z)/s,
         yaml
       )
 
@@ -38,10 +38,14 @@ defmodule Fleet.Project.ProbePredicateTest do
     Enum.map_join(lines, "\n", &String.replace_prefix(&1, prefix, ""))
   end
 
-  defp render(script, inputs) do
-    Enum.reduce(inputs, script, fn {k, v}, acc ->
-      String.replace(acc, "${{ inputs.#{k} }}", v)
-    end)
+  # The runner hands the inputs over through the step's `env:` (PROBE_*), never inside the script.
+  defp input_env(inputs) do
+    [
+      {"PROBE_HARNESS", inputs["harness"]},
+      {"PROBE_BASE", inputs["base_sha"]},
+      {"PROBE_HEAD", inputs["head_sha"]},
+      {"PROBE_TEST_CMD", inputs["test_cmd"]}
+    ]
   end
 
   # ── Fabrication d'un dépôt à deux états ───────────────────────────────────────────────────────
@@ -90,14 +94,14 @@ defmodule Fleet.Project.ProbePredicateTest do
   end
 
   defp sonde(tmp, %{origin: origin, base: base, head: head}, harness, test_cmd) do
-    script =
-      probe_script()
-      |> render(%{
-        "harness" => harness,
-        "base_sha" => base,
-        "head_sha" => head,
-        "test_cmd" => test_cmd
-      })
+    script = probe_script()
+
+    inputs = %{
+      "harness" => harness,
+      "base_sha" => base,
+      "head_sha" => head,
+      "test_cmd" => test_cmd
+    }
 
     path = Path.join(tmp, "sonde.sh")
     File.write!(path, script)
@@ -115,21 +119,24 @@ defmodule Fleet.Project.ProbePredicateTest do
     # Secrets factices : les noms en _KEY, DATABASE_URL et KUBECONFIG echappaient
     # au filtre par suffixe TOKEN/SECRET/PASSWORD. Le harnais compte toutes les
     # variables hors liste autorisee, pas seulement ces noms connus.
-    env = [
-      {"GITHUB_SERVER_URL", "file://" <> Path.dirname(origin)},
-      {"GITHUB_REPOSITORY", Path.basename(origin, ".git")},
-      {"FORGE_TOKEN", ""},
-      {"HOME", fake_home},
-      {"ACTIONS_RUNTIME_TOKEN", "runner-secret"},
-      {"NPM_TOKEN", "publish-secret"},
-      {"DB_PASSWORD", "hunter2"},
-      {"AWS_SECRET_ACCESS_KEY", "aws-secret"},
-      {"DEPLOY_KEY", "deploy-secret"},
-      {"DATABASE_URL", "postgres://u:hunter2@db/x"},
-      {"KUBECONFIG", "/etc/kube/admin.conf"}
-    ]
+    env =
+      [
+        {"GITHUB_SERVER_URL", "file://" <> Path.dirname(origin)},
+        {"GITHUB_REPOSITORY", Path.basename(origin, ".git")},
+        {"FORGE_TOKEN", ""},
+        {"HOME", fake_home},
+        {"ACTIONS_RUNTIME_TOKEN", "runner-secret"},
+        {"NPM_TOKEN", "publish-secret"},
+        {"DB_PASSWORD", "hunter2"},
+        {"AWS_SECRET_ACCESS_KEY", "aws-secret"},
+        {"DEPLOY_KEY", "deploy-secret"},
+        {"DATABASE_URL", "postgres://u:hunter2@db/x"},
+        {"KUBECONFIG", "/etc/kube/admin.conf"}
+      ] ++ input_env(inputs)
 
-    {out, code} = System.cmd("sh", [path], cd: work, env: env, stderr_to_stdout: true)
+    # As the runner does: `shell: sh` executes `sh -e {0}`. Run under a bare `sh`, the harness passed
+    # a script that the runner killed at the first intended failure (basilisk, runs 524-530).
+    {out, code} = System.cmd("sh", ["-e", path], cd: work, env: env, stderr_to_stdout: true)
     %{out: out, code: code, facts: Fleet.MCP.PodTools.Probe.facts(out)}
   end
 
@@ -282,10 +289,11 @@ defmodule Fleet.Project.ProbePredicateTest do
       assert r.code == 0
     end
 
-    test "une commande qui COLLE au délimiteur du heredoc → inapplicable, pas une mesure partielle",
+    test "une commande n'est JAMAIS du script : délimiteur, apostrophe et $(…) passent tels quels",
          %{tmp_dir: tmp} do
-      # Une collision avec le delimiteur peut tronquer le fichier de commande.
-      # Le verdict doit signaler cette transcription incomplete avant de lancer la mesure.
+      # Les inputs étaient collés dans le script : une ligne égale au délimiteur tronquait la
+      # commande, une apostrophe (« C'est ») cassait le shell de la sonde à chaque run (2026-09-23).
+      # Par l'environnement, la commande est transcrite octet pour octet et mesurée entière.
       repo =
         build_repo(
           tmp,
@@ -293,13 +301,13 @@ defmodule Fleet.Project.ProbePredicateTest do
           %{"tests/run.sh" => @honest_test, "hello.sh" => @deliverable}
         )
 
-      r = sonde(tmp, repo, "tests/", "echo before\nLCARS_PROBE_CMD_EOF\nsh tests/run.sh")
+      cmd =
+        "echo 'C'\"'\"'est'\nLCARS_PROBE_CMD_EOF=1\n: \"$(echo pas-execute-a-la-lecture)\"\nsh tests/run.sh"
 
-      assert r.facts["verdict"] == "inapplicable"
-      assert r.facts["reason"] == "test-cmd-untranscribable"
+      r = sonde(tmp, repo, "tests/", cmd)
 
-      # Et surtout : AUCUNE mesure n'a été tentée sur la fraction transcrite.
-      refute Map.has_key?(r.facts, "witness_exit")
+      assert r.facts["verdict"] == "relevant"
+      refute r.out =~ "Syntax error"
       assert r.code == 0
     end
 
@@ -353,6 +361,97 @@ defmodule Fleet.Project.ProbePredicateTest do
       assert r.facts["verdict"] == "inapplicable"
       assert r.facts["reason"] == "harness-absent"
       assert r.facts["paths"] == "*.sh"
+    end
+
+    # Le contrat « prérequis indisponible » (en-tête du gabarit) : une suite qui ne démarre pas
+    # sort en 75. Mesuré le 2026-11-02 : hex.pm hors délai au témoin, lu `head-suite-red`.
+    @prereq_down """
+    #!/bin/sh
+    echo "Failed to fetch record for jose from registry"
+    exit 75
+    """
+
+    test "PRÉREQUIS au TÉMOIN → sa propre raison, pas `head-suite-red`, et pas de mesure", %{
+      tmp_dir: tmp
+    } do
+      repo =
+        build_repo(
+          tmp,
+          %{"tests/run.sh" => @prereq_down},
+          %{"tests/run.sh" => @prereq_down, "hello.sh" => @deliverable}
+        )
+
+      r = sonde(tmp, repo, "tests/", "sh tests/run.sh")
+
+      assert r.facts["witness_exit"] == "75"
+      assert r.facts["verdict"] == "inapplicable"
+      assert r.facts["reason"] == "prerequisite-unavailable", r.out
+      assert r.facts["pass"] == "witness"
+      refute Map.has_key?(r.facts, "reverted_exit"), "la mesure a été lancée : #{r.out}"
+      refute r.out =~ "head-suite-red"
+      assert r.code == 0
+    end
+
+    test "PRÉREQUIS à la MESURE → la même raison, JAMAIS `relevant`", %{tmp_dir: tmp} do
+      # Verte sur la tête, injoignable sur la base : sans le contrat, `reverted_exit≠0` serait une
+      # preuve de pertinence fabriquée par une panne.
+      down_without_deliverable = """
+      #!/bin/sh
+      [ -f ./hello.sh ] && exit 0
+      echo "Failed to fetch record for jose from registry"
+      exit 75
+      """
+
+      repo =
+        build_repo(
+          tmp,
+          %{"tests/run.sh" => down_without_deliverable},
+          %{"tests/run.sh" => down_without_deliverable, "hello.sh" => @deliverable}
+        )
+
+      r = sonde(tmp, repo, "tests/", "sh tests/run.sh")
+
+      assert r.facts["witness_exit"] == "0"
+      assert r.facts["reverted_exit"] == "75"
+      assert r.facts["verdict"] == "inapplicable", r.out
+      assert r.facts["reason"] == "prerequisite-unavailable"
+      assert r.facts["pass"] == "measure"
+      refute r.out =~ "verdict=relevant"
+      assert r.code == 0
+    end
+
+    test "le code traverse une commande `## Test` de plusieurs lignes", %{tmp_dir: tmp} do
+      repo =
+        build_repo(
+          tmp,
+          %{"tests/run.sh" => @prereq_down},
+          %{"tests/run.sh" => @prereq_down, "hello.sh" => @deliverable}
+        )
+
+      r = sonde(tmp, repo, "tests/", "true\nsh tests/run.sh\ntrue")
+
+      assert r.facts["reason"] == "prerequisite-unavailable"
+      assert r.facts["pass"] == "witness"
+    end
+
+    test "un rouge sans le signal reste un rouge : autre code à la mesure → `relevant`", %{
+      tmp_dir: tmp
+    } do
+      # Témoin négatif du contrat : seul 75 est lu comme un prérequis, un échec voisin non.
+      red_without_deliverable = "#!/bin/sh\n[ -f ./hello.sh ] && exit 0\nexit 74\n"
+
+      repo =
+        build_repo(
+          tmp,
+          %{"tests/run.sh" => red_without_deliverable},
+          %{"tests/run.sh" => red_without_deliverable, "hello.sh" => @deliverable}
+        )
+
+      r = sonde(tmp, repo, "tests/", "sh tests/run.sh")
+
+      assert r.facts["reverted_exit"] == "74"
+      assert r.facts["verdict"] == "relevant"
+      refute Map.has_key?(r.facts, "pass")
     end
 
     test "un chemin déclaré ABSENT de la tête est dit, pas contourné", %{tmp_dir: tmp} do

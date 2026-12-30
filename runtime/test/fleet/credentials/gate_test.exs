@@ -11,6 +11,10 @@ defmodule Fleet.Credentials.GateTest do
     File.write!(Path.join(dir, ".credentials.json"), json)
   end
 
+  test "the pods' login lives next to ~/.claude, outside it" do
+    assert Gate.pods_login_dir("/home/zoe/.claude") == "/home/zoe/.claude-pods"
+  end
+
   @tag :tmp_dir
   test "valid login (claudeAiOauth with a non-empty accessToken) → :ok", %{tmp_dir: dir} do
     write_creds!(dir, ~s({"claudeAiOauth":{"accessToken":"tok-abc","subscriptionType":"max"}}))

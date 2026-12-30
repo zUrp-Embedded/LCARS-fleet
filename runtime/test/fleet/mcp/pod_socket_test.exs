@@ -24,6 +24,74 @@ defmodule Fleet.MCP.PodSocketTest.RecordingMutationTools do
   def handle_tool_call(_tool, _args, state), do: {:error, :unexpected_tool, state}
 end
 
+defmodule Fleet.MCP.PodSocketTest.ProbeForge do
+  @moduledoc false
+  # The judged PR, its CLAUDE.md and the shipped probe workflow, as Probe reads them.
+  def pr_refs(_repo, _pr, _opts),
+    do:
+      {:ok,
+       %{
+         head_sha: "head" <> String.duplicate("a", 36),
+         base_sha: "base" <> String.duplicate("b", 36),
+         merge_base: "base" <> String.duplicate("b", 36),
+         head_ref: "lcars/issue-4-engineer",
+         base_ref: "main"
+       }}
+
+  def repo_full_name(_id, _opts), do: {:ok, "fleet/chifoumi"}
+
+  def get_file(_repo, ".gitea/workflows/" <> _, _opts) do
+    template =
+      Path.join(
+        File.cwd!(),
+        "priv/catalogue/project_template/main/.gitea/workflows/probe-test-relevance.yml"
+      )
+
+    {:ok, %{content: File.read!(template), sha: "w"}}
+  end
+
+  def get_file(_repo, _path, _opts),
+    do: {:ok, %{content: "# p\n\n## Test\n\nsh test.sh\n\n## Harness\n\ntests/\n", sha: "x"}}
+end
+
+defmodule Fleet.MCP.PodSocketTest.ProbeActions do
+  @moduledoc false
+  # One run, 9. Its FIRST poll blocks until told `:proceed`: the first call stays in flight, so a
+  # duplicate can only be answered by its own expiry. Later polls read the run as the test sets it.
+  @world :probe_wait_world
+
+  def dispatch_workflow(_repo, _wf, _ref, _inputs, _opts) do
+    Agent.update(@world, &Map.update!(&1, :dispatches, fn n -> n + 1 end))
+    {:ok, %{run_id: 9}}
+  end
+
+  def run(_repo, 9, _opts) do
+    first? = Agent.get_and_update(@world, &{&1.first_poll?, %{&1 | first_poll?: false}})
+
+    if first? do
+      send(Process.whereis(:probe_wait_listener), {:first_poll_blocked, self()})
+
+      receive do
+        :proceed -> :ok
+      end
+    end
+
+    case Agent.get(@world, & &1.run) do
+      :queued -> {:ok, %{"id" => 9, "status" => "queued"}}
+      :completed -> {:ok, %{"id" => 9, "status" => "completed", "conclusion" => "success"}}
+    end
+  end
+
+  def run_logs(_repo, 9, _opts) do
+    {:ok,
+     """
+     LCARS-PROBE witness_exit=0
+     LCARS-PROBE reverted_exit=1
+     LCARS-PROBE verdict=relevant
+     """}
+  end
+end
+
 defmodule Fleet.MCP.PodSocketTest do
   @moduledoc """
   Real AF_UNIX JSON-RPC round trips through the socket acceptor and TaskQueue,
@@ -34,7 +102,10 @@ defmodule Fleet.MCP.PodSocketTest do
   """
   use ExUnit.Case, async: false
 
+  alias Fleet.MCP.PodSocketAcceptor
   alias Fleet.MCP.PodSocketSupervisor
+  alias Fleet.MCP.PodSocketTest.ProbeActions
+  alias Fleet.MCP.PodSocketTest.ProbeForge
   alias Fleet.MCP.PodTools
   alias Fleet.TaskQueue
 
@@ -246,6 +317,58 @@ defmodule Fleet.MCP.PodSocketTest do
         refute tool in annonces
         %{"result" => %{"content" => [%{"text" => text}]}} = call(path, 22, tool, %{})
         assert text =~ "tool_not_in_profile", "#{tool} n'est pas annonce et doit etre refuse"
+      end
+    end
+  end
+
+  # The MCP surface the spawn threads for `role`: `CapProfile.mcp_fleet_tools/1` of its canon.
+  defp threaded(role) do
+    canon =
+      ["catalogue-system", "catalogue"]
+      |> Enum.map(&Path.join(["priv", &1, "cap_profile", "cap-profiles", "#{role}.yaml"]))
+      |> Enum.find(&File.exists?/1)
+      |> YamlElixir.read_from_file!()
+
+    Fleet.CapProfile.mcp_fleet_tools(%Fleet.CapProfile{
+      kind: canon["kind"],
+      metadata: canon["metadata"],
+      spec: canon["spec"]
+    })
+  end
+
+  describe "the probe tools — the surface each canon profile threads" do
+    # The socket's surface as the spawn threads it: `CapProfile.mcp_fleet_tools/1` of the role's
+    # canon profile. Starfleet and the producers do not even reach the handler and its gate.
+    @probe_order %{"name" => "pi-bench", "verb" => "restart"}
+
+    for role <- ["engineer", "starfleet"] do
+      test "#{role}: probe_list and probe_order refused at the surface" do
+        pod = uniq(unquote(role))
+        {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod, threaded(unquote(role)))
+        on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+
+        for {tool, args} <- [{"probe_list", %{}}, {"probe_order", @probe_order}] do
+          assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+                   call(path, 1, tool, args)
+
+          assert text =~ "tool_not_in_profile", "#{tool}: #{text}"
+        end
+      end
+    end
+
+    test "architect: both tools pass the surface and are judged further on" do
+      pod = uniq("architect")
+      {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod, threaded("architect"))
+      on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+
+      assert %{"result" => %{"tools" => tools}} = rpc(path, 30, "tools/list")
+      names = Enum.map(tools, & &1["name"])
+      assert "probe_list" in names and "probe_order" in names
+
+      for {tool, args} <- [{"probe_list", %{}}, {"probe_order", @probe_order}] do
+        %{"result" => %{"content" => [%{"text" => text}]}} = call(path, 31, tool, args)
+        refute text =~ "tool_not_in_profile", "#{tool}: #{text}"
+        refute text =~ "invalid_arguments", "#{tool}: #{text}"
       end
     end
   end
@@ -572,6 +695,136 @@ defmodule Fleet.MCP.PodSocketTest do
     assert Agent.get(:idem_dup_count, & &1) == 1
   end
 
+  # PR #27 (2026-11-01): each judge's duplicate `run_probe` "crashed" at 210 s — the single-flight
+  # wait's GenServer.call timed out — while the identical first call waited its run, by design.
+  describe "a duplicate whose single-flight wait runs out" do
+    setup do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :mcp_single_flight_wait_ms, 300)
+      :ok
+    end
+
+    defp probe_world(run_state) do
+      Process.register(self(), :probe_wait_listener)
+
+      world = fn -> %{dispatches: 0, first_poll?: true, run: run_state} end
+
+      start_supervised!(%{
+        id: :probe_wait_world,
+        start: {Agent, :start_link, [world, [name: :probe_wait_world]]}
+      })
+
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :mcp_probe_forge_client, ProbeForge)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :forge_actions, ProbeActions)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :mcp_probe_max_wait_ms, 300)
+
+      resolver = fn _pod_id -> {:ok, %{role: "qualifier", repo: "fleet/chifoumi"}} end
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :mcp_pod_resolver, resolver)
+
+      Fleet.MCP.ProbeRuns.reset()
+      on_exit(&Fleet.MCP.ProbeRuns.reset/0)
+
+      pod = Fleet.PodId.for_pr("fleet/chifoumi", 5, "qualifier")
+      {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod, ["run_probe"])
+      on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+      path
+    end
+
+    # The first call dispatched run 9 and is blocked polling it: still in flight.
+    defp first_probe_in_flight(path) do
+      ta = Task.async(fn -> call(path, 1, "run_probe", %{"probe" => "test-relevance"}) end)
+
+      first =
+        receive do
+          {:first_poll_blocked, pid} -> pid
+        after
+          3_000 -> flunk("the first run_probe never polled its run")
+        end
+
+      {ta, first}
+    end
+
+    defp dispatches, do: Agent.get(:probe_wait_world, & &1.dispatches)
+
+    test "run_probe, run queued: `pending` with its phase, from the run in flight — no second dispatch" do
+      path = probe_world(:queued)
+      {ta, first} = first_probe_in_flight(path)
+
+      resp = call(path, 2, "run_probe", %{"probe" => "test-relevance"})
+
+      refute resp["result"]["isError"], "the duplicate failed: #{inspect(resp)}"
+      refute inspect(resp) =~ "tool_crashed"
+
+      assert {:ok, %{"status" => "pending", "phase" => "queued", "run_id" => 9} = facts} =
+               content(resp)
+
+      refute Map.has_key?(facts, "verdict")
+      assert dispatches() == 1
+
+      send(first, :proceed)
+      assert {:ok, %{"run_id" => 9}} = content(Task.await(ta, 5_000))
+      assert dispatches() == 1
+    end
+
+    test "run_probe, run finished: the run's verdict — no second dispatch" do
+      path = probe_world(:queued)
+      {ta, first} = first_probe_in_flight(path)
+
+      Agent.update(:probe_wait_world, &%{&1 | run: :completed})
+      resp = call(path, 2, "run_probe", %{"probe" => "test-relevance"})
+
+      refute inspect(resp) =~ "tool_crashed"
+      assert {:ok, %{"verdict" => "relevant", "run_id" => 9}} = content(resp)
+      assert dispatches() == 1
+
+      send(first, :proceed)
+      assert {:ok, %{"verdict" => "relevant", "run_id" => 9}} = content(Task.await(ta, 5_000))
+      assert dispatches() == 1
+    end
+
+    test "another mutation: an explicit `identical call in flight` error — not a crash, the handler ran ONCE" do
+      Process.register(self(), :idem_dup_listener)
+
+      start_supervised!(%{
+        id: :idem_dup_count,
+        start: {Agent, :start_link, [fn -> 0 end, [name: :idem_dup_count]]}
+      })
+
+      Fleet.TestEnv.put_env_restoring(
+        :lcars_fleet,
+        :mcp_tool_handler,
+        Fleet.MCP.PodSocketTest.RecordingMutationTools
+      )
+
+      pod = uniq("idemexp")
+      {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod, ["issue_create"])
+      on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+
+      args = %{"title" => "T", "brief" => "b"}
+      ta = Task.async(fn -> call(path, 1, "issue_create", args) end)
+
+      handler =
+        receive do
+          {:handling, pid} -> pid
+        after
+          3_000 -> flunk("the first issue_create never reached the handler")
+        end
+
+      # Answered while the first call is still blocked in its handler.
+      assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+               call(path, 2, "issue_create", args)
+
+      assert text =~ "identical_call_in_flight"
+      assert text =~ "issue_create"
+      refute text =~ "tool_crashed"
+      refute_received {:handling, _}
+
+      send(handler, :proceed)
+      assert %{"result" => %{"content" => _}} = Task.await(ta, 3_000)
+      refute_receive {:handling, _}, 200
+      assert Agent.get(:idem_dup_count, & &1) == 1
+    end
+  end
+
   test "6-106: le canal IN/OUT du pod n'est PAS arbitre ici — sa re-emission est concue" do
     # Queue protocol retries belong to TaskQueue, without a second single-flight coordinator.
     # These assertions check classification only, not resubmission behavior.
@@ -628,6 +881,103 @@ defmodule Fleet.MCP.PodSocketTest do
     {:ok, _} = TaskQueue.enqueue(victim, %{brief: "still served"})
     resp = call(victim_path, 1, "get_work_item", %{})
     assert {:ok, %{"work_item" => %{"brief" => "still served"}}} = content(resp)
+  end
+
+  test "a burst up to the per-pod cap reaches central while the acceptor is suspended" do
+    pod = uniq("burst")
+    {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod)
+    on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+
+    cap = PodSocketAcceptor.max_conns_per_pod()
+
+    # Suspended, the acceptor cannot loop back to accept: at most ONE connection leaves the listen
+    # queue (the accept already pending in the port), whatever the machine's load. The queue must
+    # hold the rest: gen_tcp's default of 5 lets 6 wait, so at best 7 of 8 are connected. The VM
+    # resumes the acceptor by itself if this test process dies first.
+    [{acceptor, _}] = Registry.lookup(Fleet.MCP.PodSocketRegistry, pod)
+    true = :erlang.suspend_process(acceptor)
+
+    socks =
+      for _ <- 1..cap do
+        {:ok, sock} =
+          :gen_tcp.connect({:local, path}, 0, [
+            :binary,
+            {:packet, :line},
+            {:active, false},
+            {:buffer, 1_048_576}
+          ])
+
+        sock
+      end
+
+    on_exit(fn -> Enum.each(socks, &:gen_tcp.close/1) end)
+
+    # gen_tcp.connect answers `{:ok, _}` even when the kernel refused the connection (full queue):
+    # only the peer name tells a connected socket from one that never was.
+    refused =
+      for {sock, i} <- Enum.with_index(socks, 1),
+          {:error, reason} <- [:inet.peername(sock)],
+          do: {i, reason}
+
+    assert refused == [],
+           "burst of #{cap}: connections the kernel refused (rank, reason): #{inspect(refused)}"
+
+    true = :erlang.resume_process(acceptor)
+
+    # Reaching central means being served, not only queued.
+    for {sock, i} <- Enum.with_index(socks, 1) do
+      req = Jason.encode!(%{"jsonrpc" => "2.0", "id" => i, "method" => "tools/list"})
+      :ok = :gen_tcp.send(sock, req <> "\n")
+      assert {:ok, answer} = :gen_tcp.recv(sock, 0, 5_000)
+      assert %{"id" => ^i, "result" => %{"tools" => _}} = Jason.decode!(answer)
+    end
+  end
+
+  test "a connection BEYOND the per-pod cap gets an error NAMING the cap, not a bare close" do
+    # The pod's bridge relays this frame to the agent: without it, the agent read « connection
+    # closed without a line » and could not tell the cap from a dead central.
+    pod = uniq("capped")
+    {:ok, path} = PodSocketSupervisor.ensure_pod_socket(pod)
+    on_exit(fn -> PodSocketSupervisor.release_pod_socket(pod) end)
+
+    cap = PodSocketAcceptor.max_conns_per_pod()
+
+    # `cap` connections, each one served (a tools/list answered) before the next is opened, then
+    # kept open: every slot is taken by a connection the acceptor counts, so the next one is the
+    # one beyond the cap.
+    holders =
+      for i <- 1..cap do
+        {:ok, sock} =
+          :gen_tcp.connect({:local, path}, 0, [
+            :binary,
+            {:packet, :line},
+            {:active, false},
+            {:buffer, 1_048_576}
+          ])
+
+        req = Jason.encode!(%{"jsonrpc" => "2.0", "id" => i, "method" => "tools/list"})
+        :ok = :gen_tcp.send(sock, req <> "\n")
+        assert {:ok, answer} = :gen_tcp.recv(sock, 0, 5_000)
+        assert %{"result" => %{"tools" => _}} = Jason.decode!(answer)
+        sock
+      end
+
+    on_exit(fn -> Enum.each(holders, &:gen_tcp.close/1) end)
+
+    {:ok, sock} =
+      :gen_tcp.connect({:local, path}, 0, [:binary, {:packet, :line}, {:active, false}])
+
+    # No request is sent: the acceptor writes its frame at accept, without reading the request,
+    # and closes — a request sent now may meet a closed peer, which this check does not need. The
+    # bridge reads the frame even when its send fails (fleet_mcp_stdio_bridge_test.py, Test H).
+    assert {:ok, line} = :gen_tcp.recv(sock, 0, 5_000)
+    :gen_tcp.close(sock)
+
+    assert %{"id" => nil, "error" => %{"code" => -32_000, "message" => message, "data" => data}} =
+             Jason.decode!(line)
+
+    assert message =~ "per-pod connection cap reached (#{cap} "
+    assert data == %{"reason" => "per_pod_connection_cap", "cap" => cap}
   end
 
   test "SOC-LEAK-001: opening/CLOSING serially BEYOND the cap does not lock the pod (slot freed)" do

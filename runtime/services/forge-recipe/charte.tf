@@ -1,7 +1,4 @@
-# SOURCE: runtime/services/forge-recipe/charte.tf
-# AUTHOR: consultant
-# STARDATE: 2026-08-01
-# STATUS: la charte graphique posee PAR `tofu apply` — un appel, pas une declaration
+# la charte graphique posee PAR `tofu apply` — un appel, pas une declaration
 #
 # ─── CE QUE CE FICHIER N'EST PAS ────────────────────────────────────────────────────────────────
 # Ce n'est PAS de l'etat convergent. Le provider go-gitea/gitea n'expose aucun attribut avatar
@@ -45,7 +42,7 @@ resource "terraform_data" "charte" {
     join(",", sort(var.system_roles)),
     var.system_account,
     # L'ORG, PAR SA RESSOURCE ET NON PAR `var.org`, ET LA DIFFERENCE EST UNE ARETE DE GRAPHE.
-    # Les deux valeurs sont identiques — `gitea_org.fleet.name = var.org` — mais une VARIABLE ne
+    # Les deux valeurs sont identiques — `gitea_org.this.name = var.org` — mais une VARIABLE ne
     # cree aucune dependance, alors qu'un attribut de ressource en cree une. Avec `var.org`, la
     # charte pouvait tourner AVANT que l'org existe : mesure sur banc du 2026-08-16,
     # `FAIL org:web-demo — POST avatar -> HTTP 404` sur un apply par ailleurs reussi, l'org etant
@@ -53,7 +50,7 @@ resource "terraform_data" "charte" {
     #
     # Meme piege que `data "gitea_teams"` lu au PLAN avant l'existence de l'org : dans cette
     # recette, tout ce qui nomme l'org sans passer par sa ressource est un ordre qu'on espere.
-    gitea_org.fleet.name,
+    gitea_org.this.name,
   ]
 
   provisioner "local-exec" {

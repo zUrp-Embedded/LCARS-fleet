@@ -31,6 +31,17 @@ defmodule Fleet.Pilot.StepDispatcher.ArchEscalationTest do
     def remove_label(_repo, _n, _label, _opts), do: {:error, {:http, 500, "remove boom"}}
   end
 
+  # Records the dedup marker the escalation is posted under.
+  defmodule SignatureForge do
+    def post_comment(_repo, _n, _body, opts) do
+      send(self(), {:signature, Keyword.fetch!(opts, :dedup_signature)})
+      {:ok, :posted}
+    end
+
+    def add_label(_repo, _n, _label, _opts), do: {:ok, :added}
+    def remove_label(_repo, _n, _label, _opts), do: {:ok, :removed}
+  end
+
   @head "lcars/issue-42-engineer"
 
   defp seams(forge), do: %Seams{forge: forge, repo: "fleet/proj", forge_opts: []}
@@ -131,11 +142,19 @@ defmodule Fleet.Pilot.StepDispatcher.ArchEscalationTest do
       refute body =~ "non classifié"
     end
 
+    test ":off_limits → a path the org holds, the way out named, no conflict asked" do
+      body = body_for(:off_limits, "LICENSE")
+      assert body =~ "`LICENSE`"
+      assert body =~ "DÉTIENT"
+      refute body =~ "non classifié"
+      refute body =~ ~r/fusionne `main`/
+    end
+
     test "an unknown class still lands in the catch-all (the floor is kept)" do
       assert body_for(:something_new, "?") =~ "non classifié"
     end
 
-    test "the gesture follows the cause: « rien à rebaser » is never followed by « rebase la PR »" do
+    test "the gesture follows the cause: a non-Git cause never asks for a conflict resolution" do
       for {class, reason} <- [
             {{:ci_stalled, :unclaimed}, "m."},
             {{:ci_impossible, :no_workflow}, "m."},
@@ -144,24 +163,172 @@ defmodule Fleet.Pilot.StepDispatcher.ArchEscalationTest do
           ] do
         body = body_for(class, reason)
 
-        # Non-Git causes must not also instruct a rebase.
-        refute body =~ ~r/rebase la PR|pour rebaser/,
-               "#{inspect(class)}: a cause with nothing to rebase names a rebase"
+        # Non-Git causes must not also instruct a merge of main.
+        refute body =~ ~r/fusionne `main`/,
+               "#{inspect(class)}: a cause with no conflict asks for a conflict resolution"
       end
 
-      assert body_for(:conflict, :real) =~ "rebase la PR"
+      conflict =
+        body_for(:conflict, {:conflict_rework_exhausted, ledger(2, 1, 0), :exception_pass_spent})
 
-      assert body_for(:conflict, {:conflict_rework_exhausted, 1, :exception_pass_disabled}) =~
-               "exception_pass_disabled"
+      # The architect cannot push: its gestures are the ones it has, a merge is its human's.
+      assert conflict =~ "tu n'as aucun outil qui pousse dans la branche"
+      assert conflict =~ "`issue_create` avec `supersedes`"
+      assert conflict =~ "`issue_retire`"
+      assert conflict =~ "ton humain, qui peut fusionner `main`"
+      assert conflict =~ "Lever le mandat sans l'un d'eux te rend cette escalade"
+      refute conflict =~ "Reprends : fusionne"
+      # The fleet does not rewrite history: no gesture it suggests is a rebase.
+      refute conflict =~ ~r/rebase/
+
+      assert body_for(
+               :conflict,
+               {:conflict_rework_exhausted, ledger(2, 1, 0), :exception_pass_disabled}
+             ) =~ "la passe chief n'est pas armée"
+    end
+
+    test "a forge that failed is not a conflict that does not converge: lifting resumes the ladder" do
+      body = body_for(:conflict, {:conflict_budget_unreadable, :forge_down})
+
+      assert body =~ "ILLISIBLE"
+      assert body =~ "lever le mandat relance l'échelle"
+      refute body =~ "te rend cette escalade"
     end
 
     test "the conflict ladder's own reasons are read, not replaced by a generic git conflict" do
-      assert body_for(:conflict, {:conflict_rework_exhausted, 2, :x}) =~ "2 passe(s)"
-      assert body_for(:conflict, {:conflict_budget_unreadable, :forge_down}) =~ "ILLISIBLE"
-      assert body_for(:conflict, {:conflict_marker_unpostable, :boom}) =~ "marqueur"
-      assert body_for(:conflict, {:conflict_exception_marker_unpostable, :boom}) =~ "marqueur"
+      assert body_for(
+               :conflict,
+               {:conflict_rework_exhausted, ledger(2, 1, 0), :exception_pass_spent}
+             ) =~
+               "2 passe(s) du producteur et 1 du chief"
+
       assert body_for(:rerequest_read_failed, :forge_down) =~ "re-demandés"
       refute body_for(:rerequest_read_failed, :forge_down) =~ "non classifié"
     end
+
+    # cyclops#310, 2026-10-23: three conflicts resolved in a row read « sans converger », and the
+    # merge refusal, quoted as the chief's outcome, read as a forge error the chief had tripped on.
+    test "an exhausted conflict says which conflict does not converge, and quotes no merge error" do
+      body =
+        body_for(
+          :conflict,
+          {:conflict_rework_exhausted, ledger(2, 1, 3), :exception_pass_spent}
+        )
+
+      assert body =~ "conflit git avec `main`, et ce conflit-ci ne converge pas"
+      assert body =~ "la passe chief de ce conflit est déjà jouée"
+      assert body =~ "3 passe(s) de cette PR ont intégré leur base"
+      refute body =~ "Please try again later"
+      refute body =~ "merge_blocked"
+    end
+
+    test "legacy markers are named apart: their outcome is unknown, never counted as resolved" do
+      body =
+        body_for(
+          :conflict,
+          {:conflict_rework_exhausted, %{ledger(2, 1, 0) | legacy: 3}, :exception_pass_spent}
+        )
+
+      assert body =~ "la PR porte 3 passe(s) d'avant l'enregistrement des bases, d'issue inconnue"
+      refute body =~ "ont intégré leur base"
+    end
+
+    test "a first conflict that does not converge names no earlier conflict" do
+      body =
+        body_for(:conflict, {:conflict_rework_exhausted, ledger(2, 1, 0), :exception_pass_spent})
+
+      refute body =~ "Avant lui"
+    end
+
+    test "the ceiling names the conflicts the PR resolved, not a conflict that does not converge" do
+      body = body_for(:conflict, {:conflict_ceiling, %{ledger(0, 0, 6) | episodes: 6}, 6})
+
+      assert body =~ "elle a déjà résolu 6 conflit(s) (plafond 6)"
+      assert body =~ "`main` l'a rattrapée après chacun"
+      refute body =~ "ne converge pas"
+    end
+
+    test "each cause gets its own marker, and a conflict its episode" do
+      assert {:skipped, {:merge_blocked_escalated, 6}} =
+               ArchEscalation.escalate_merge_blocked(
+                 seams(SignatureForge),
+                 6,
+                 @head,
+                 :conflict,
+                 :real,
+                 episode: "5ddf83bf"
+               )
+
+      assert_received {:signature, "[merge-blocked-escalation:pr-6:conflict:5ddf83bf]"}
+
+      assert {:skipped, {:merge_blocked_escalated, 6}} =
+               ArchEscalation.escalate_merge_blocked(seams(SignatureForge), 6, @head, :policy, :x)
+
+      assert_received {:signature, "[merge-blocked-escalation:pr-6:policy]"}
+
+      assert {:skipped, {:merge_blocked_escalated, 6}} =
+               ArchEscalation.escalate_merge_blocked(
+                 seams(SignatureForge),
+                 6,
+                 @head,
+                 {:ci_stalled, :unclaimed},
+                 "m."
+               )
+
+      assert_received {:signature, "[merge-blocked-escalation:pr-6:ci_stalled-unclaimed]"}
+    end
+
+    test "the architect's inbox reads these escalations: the marker is an escalation marker" do
+      assert Fleet.Forge.Protocol.escalation_marker?(body_for(:policy, :x))
+    end
+  end
+
+  defp ledger(rework, chief, resolved) do
+    %{
+      head: String.duplicate("a", 40),
+      base: String.duplicate("b", 40),
+      branch: "main",
+      base_held?: false,
+      rework: rework,
+      chief: chief,
+      resolved: resolved,
+      episodes: resolved,
+      legacy: 0,
+      stale: 0,
+      episode: "bbbbbbbb"
+    }
+  end
+
+  # Records what a foreign-assignee escalation posts and labels.
+  defmodule ForeignForge do
+    def post_comment(_repo, n, body, opts) do
+      send(self(), {:comment, n, body, Keyword.fetch!(opts, :dedup_signature)})
+      {:ok, :posted}
+    end
+
+    def add_label(_repo, n, label, _opts) do
+      send(self(), {:add_label, n, label})
+      {:ok, :added}
+    end
+
+    def remove_label(_repo, n, label, _opts) do
+      send(self(), {:remove_label, n, label})
+      {:ok, :removed}
+    end
+  end
+
+  test "a review PR assigned to another human: the parent issue awaits its architect, cause named" do
+    assert {:ok, {:foreign_assignee_escalated, 7}} =
+             ArchEscalation.escalate_foreign_assignee(seams(ForeignForge), 7, @head, %{
+               assignees: ["alice", "bob"],
+               human: "captain"
+             })
+
+    assert_received {:comment, 42, body, "[foreign-assignee-escalation:pr-7]"}
+    assert body =~ "PR #7 (issue #42)"
+    assert body =~ "`alice`, `bob`"
+    assert body =~ "`captain`"
+    assert_received {:add_label, 42, "lcars-awaits-arch"}
+    assert_received {:remove_label, 42, "lcars-in-flight"}
   end
 end

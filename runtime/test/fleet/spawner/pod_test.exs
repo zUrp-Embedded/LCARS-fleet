@@ -2,13 +2,17 @@ defmodule Fleet.Spawner.PodTest do
   use ExUnit.Case, async: false
 
   alias Fleet.EventRouter.Bus
+  alias Fleet.MCP.PodSocketSupervisor
   alias Fleet.Publish.InFlight
   alias Fleet.Spawner.LaunchBackend.StubBackend
   alias Fleet.Spawner.Pod
   alias Fleet.Spawner.Pod.Backend
   alias Fleet.Spawner.Pod.Kick
+  alias Fleet.Spawner.Pod.LaunchSpec
   alias Fleet.Spawner.Pod.StateFs
+  alias Fleet.Spawner.SeedStore
   alias Fleet.Spawner.SessionId
+  alias Fleet.Test.{Await, StatemProbe}
 
   # Minimum disallowedTools required for these fixtures to pass CapProfile.validate/1.
   @min_disallowed ~w(web_search web_fetch code_execution bash_code_execution text_editor_code_execution tool_search_web)
@@ -17,12 +21,31 @@ defmodule Fleet.Spawner.PodTest do
   # Use a neutral value distinct from the explicit session-identity cases below.
   @test_repo_id 7
 
+  # The ceiling of every awaited message: it only declares that the message never came, the
+  # success path never waits it out. A loaded machine stretches a pod's boot by seconds.
+  @ceil 30_000
+
+  # The `sleep 60` stand-ins outlive this ceiling: a process that was not signalled is still alive
+  # when the wait for its death gives up.
+  @os_death_ms 20_000
+
+  @result_deadline {:state_timeout, :result_deadline}
+
   @moduletag :tmp_dir
 
   # Simulates unavailable PubSub during pod.completed emission.
   defmodule RaiseBus do
     def broadcast(_topic, _ev),
       do: raise(Fleet.Event.UnregisteredError, "forced pod.completed fail")
+  end
+
+  # A socket provider that also serves its tool definitions, as the real one does.
+  defmodule ServingProvisioner do
+    alias Fleet.Spawner.MCPSocketStub
+
+    def ensure_pod_socket(pod_id, tools), do: MCPSocketStub.ensure_pod_socket(pod_id, tools)
+    def release_pod_socket(pod_id), do: MCPSocketStub.release_pod_socket(pod_id)
+    def served_tools(tools), do: PodSocketSupervisor.served_tools(tools)
   end
 
   # Fails the FIRST broadcast then delegates to the real Bus (state shared via an Agent in app-env).
@@ -47,13 +70,23 @@ defmodule Fleet.Spawner.PodTest do
       Path.join(setup_claude, ".credentials.json"),
       Jason.encode!(%{
         "claudeAiOauth" => %{
-          "accessToken" => "sk-ant-setup-tok",
+          # Split: the secret scan reads this file's text, and must not find the fake key whole.
+          "accessToken" => "sk-ant-" <> "setup-tok",
           "expiresAt" => 99_999_999_999_999,
           "refreshToken" => "rt",
           "scopes" => ["user:inference", "user:sessions:claude_code"],
           "subscriptionType" => "max"
         }
       })
+    )
+
+    # A sandboxed pod logs in with the login dedicated to the pods, next to `.claude`.
+    pods_login = Path.join(tmp_dir, ".claude-pods")
+    File.mkdir_p!(pods_login)
+
+    File.cp!(
+      Path.join(setup_claude, ".credentials.json"),
+      Path.join(pods_login, ".credentials.json")
     )
 
     Application.put_env(:lcars_fleet, :spawner_claude_dir, setup_claude)
@@ -89,8 +122,8 @@ defmodule Fleet.Spawner.PodTest do
     end
 
     test "REGRESSION — resume is NOT an input: an unarmed pod gets engage however it was started" do
-      # TurnFlag.reset clears the ACK even on resume. Bootstrap must follow the observable ACK
-      # state so a resumed pod can arm its Monitor again.
+      # TurnFlag.reset clears the ACK even on resume. Bootstrap follows the observable poll state:
+      # a resumed pod with a pending mandate is engaged like a fresh one.
       assert Kick.kick_keyword(false, true, true) == "engage"
       assert Kick.kick_keyword(true, true, true) == "wake"
 
@@ -210,6 +243,20 @@ defmodule Fleet.Spawner.PodTest do
   # kill -0 also succeeds for zombies; use the probe that distinguishes them.
   defp os_alive?(os_pid), do: Fleet.Test.OsProbe.alive?(os_pid)
 
+  # The SIGTERM is asynchronous: the wait is for the death itself, the assertion after it says
+  # whether it came.
+  defp await_os_death(os_pid), do: Await.until(fn -> not os_alive?(os_pid) end, @os_death_ms)
+
+  # Whether the result deadline has fired: no longer armed, or the pod is gone (which the
+  # assertions after the wait then report).
+  defp deadline_over?(pid) do
+    not StatemProbe.pending?(pid, @result_deadline)
+  catch
+    :exit, _ -> true
+  end
+
+  defp liveness_tick?(event), do: match?({:in, {{:timeout, :liveness}, :tick}, _state}, event)
+
   setup do
     case Registry.start_link(keys: :unique, name: Fleet.Spawner.Registry) do
       {:ok, _} -> :ok
@@ -228,16 +275,16 @@ defmodule Fleet.Spawner.PodTest do
 
       assert {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
 
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
       # CLAUDE_DIR supplies the credentials bind; OAuth is not injected into the environment.
       assert env["CLAUDE_DIR"] =~ ".claude"
 
       # Barrier: pod in :monitoring ⇒ do_monitor ran ⇒ subscribed to the Bus.
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"answer" => "OK"})
 
-      assert_receive {:EXIT, ^pid, :normal}, 3_000
+      assert_receive {:EXIT, ^pid, :normal}, @ceil
 
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
       assert content["phase"] == "succeeded"
@@ -255,7 +302,7 @@ defmodule Fleet.Spawner.PodTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           assert {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-          assert_receive {:launch_called, _args, _env}, 2_000
+          assert_receive {:launch_called, _args, _env}, @ceil
         end)
 
       assert log =~ "CORRUPT", "a corrupt pod state.json must be LOUD (error), not silent"
@@ -269,7 +316,7 @@ defmodule Fleet.Spawner.PodTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           assert {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-          assert_receive {:launch_called, _args, _env}, 2_000
+          assert_receive {:launch_called, _args, _env}, @ceil
         end)
 
       refute log =~ "CORRUPT"
@@ -287,15 +334,16 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-ma04-#{System.unique_integer([:positive])}"
 
       assert {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, _args, _env}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _args, _env}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"answer" => "OK"})
 
-      refute_receive {:EXIT, ^pid, :normal}, 800
-
+      # Barrier: the event comes from this process, and the pod runs its failed completion to its
+      # end before it reads its mailbox again — it answers this call after both.
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
+      refute_received {:EXIT, ^pid, :normal}
       assert Process.alive?(pid)
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
 
       GenServer.stop(pid)
     end
@@ -316,15 +364,15 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-ma04b-#{System.unique_integer([:positive])}"
 
       assert {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       # The incoming event uses Bus directly; the injected FlakyBus intercepts the pod’s outgoing
       # completion. The one-second extract retry must emit it again.
       submit_result_event(pod_id, %{"answer" => "OK"})
 
-      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, 5_000
-      assert_receive {:EXIT, ^pid, :normal}, 2_000
+      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, @ceil
+      assert_receive {:EXIT, ^pid, :normal}, @ceil
     end
 
     test "SLOT-FREEZE: the pod ADOPTS the TASK's issue_id -> the deliverable follows the RIGHT brick (not the spawn's)" do
@@ -335,8 +383,8 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-adopt-#{System.unique_integer([:positive])}"
 
       assert {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-4"))
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       Bus.broadcast_main(
         Fleet.Event.new(:task_queue, :"work_item.completed",
@@ -350,7 +398,7 @@ defmodule Fleet.Spawner.PodTest do
                        type: :"pod.completed",
                        payload: %{"issue_id" => "issue-3"}
                      },
-                     3_000
+                     @ceil
     end
 
     test "POD_DIR + artifacts created (pod in MONITORING as long as no deliverable)" do
@@ -358,9 +406,9 @@ defmodule Fleet.Spawner.PodTest do
 
       pod_id = "pod-dir-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       assert info.phase == :monitoring
       assert File.dir?(info.pod_dir)
       assert File.exists?(Path.join(info.pod_dir, ".cap-profile.json"))
@@ -378,19 +426,25 @@ defmodule Fleet.Spawner.PodTest do
       assert File.exists?(Path.join(info.pod_dir, ".lcars/protocole-user.md"))
       assert File.exists?(Path.join(info.pod_dir, "issues/issue-1.md"))
 
-      watch = Path.join(info.pod_dir, "watch.sh")
-      assert File.exists?(watch)
-      assert File.read!(watch) =~ "ton tour"
-      %File.Stat{mode: mode} = File.stat!(watch)
-      assert Bitwise.band(mode, 0o100) != 0, "watch.sh must be executable (owner)"
+      # the Monitor rail is gone: no watch.sh is provisioned any more
+      refute File.exists?(Path.join(info.pod_dir, "watch.sh"))
 
       # The composed prompt must carry the role identity and the runtime-contract protocol.
       sp = File.read!(Path.join(info.pod_dir, ".lcars/system-prompt.md"))
       assert sp =~ "System Prompt — engineer"
       assert sp =~ "submit_result"
       assert sp =~ "engage"
-      assert sp =~ "Monitor"
-      assert sp =~ "watch.sh"
+      # the long-lived engineer is woken by the harness: nothing to arm, the reminder is named
+      assert sp =~ "RÉVEIL LCARS"
+      refute sp =~ "watch.sh"
+
+      hook = Path.join(info.pod_dir, "wake_hook.sh")
+
+      assert File.read!(hook) ==
+               File.read!(Application.app_dir(:lcars_fleet, "priv/spawner/wake_hook.sh"))
+
+      %File.Stat{mode: hook_mode} = File.stat!(hook)
+      assert Bitwise.band(hook_mode, 0o100) != 0, "wake_hook.sh must be executable (owner)"
 
       Process.exit(pid, :kill)
     end
@@ -409,9 +463,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       # The brief is project content, avoiding direct REPL prompt injection.
       issue = File.read!(Path.join(info.pod_dir, "issues/issue-1.md"))
       assert issue =~ "LCARS pod (role engineer"
@@ -452,9 +506,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       mandate = File.read!(Path.join(info.pod_dir, "issues/mandate.md"))
       assert mandate == "MANDAT PINNÉ v1"
 
@@ -493,9 +547,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       # Per-role mounts can select brief.md or criteria.md through mount.filename.
       assert File.read!(Path.join(info.pod_dir, "issues/brief.md")) == "LE BRIEF"
       refute File.exists?(Path.join(info.pod_dir, "issues/mandate.md"))
@@ -518,7 +572,7 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
       assert [%{brief: ^brief}] =
                Enum.filter(Fleet.TaskQueue.list_pending(), &(&1.pod_id == pod_id))
@@ -543,7 +597,7 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
       assert [] = Enum.filter(Fleet.TaskQueue.list_pending(), &(&1.pod_id == pod_id))
 
@@ -571,9 +625,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       written = File.read!(Path.join(info.pod_dir, ".cap-profile.json")) |> Jason.decode!()
       disallowed = get_in(written, ["spec", "scope", "disallowedTools"])
 
@@ -592,10 +646,10 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-state-#{System.unique_integer([:positive])}"
       args = build_args(pod_id, "issue-1") |> Map.put(:opts, session_id: seed)
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
       # :launch_called is sent inside the backend before state.json is written. The synchronous
       # :info call waits for the pod’s launch transitions to finish.
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       # The recovery key is the state.json path; pod_id need not be duplicated in its contents.
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
@@ -664,10 +718,10 @@ defmodule Fleet.Spawner.PodTest do
 
       args = %{cap_profile: sf, issue_id: "issue-1", pod_id: pod_id, opts: [uid: 4242]}
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
       # sync barrier (state.json written at LAUNCH, after :launch_called) — cf. the state.json test
-      GenServer.call(pid, :info)
+      GenServer.call(pid, :info, @ceil)
 
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
       expected = SessionId.encode(0, Fleet.CapProfile.kill_class(sf), 4242, 0)
@@ -679,9 +733,9 @@ defmodule Fleet.Spawner.PodTest do
       # uid injected (hermetic — else the assert would depend on the runner's uid).
       args = gatekeeper_args(pod_id, uid: 4242, repo_id: 7)
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      GenServer.call(pid, :info)
+      GenServer.call(pid, :info, @ceil)
 
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
 
@@ -699,8 +753,8 @@ defmodule Fleet.Spawner.PodTest do
           gatekeeper_args(pod_id, session_id: "0badcafe-feed-4dad-babe-0000dec0de01")
         )
 
-      assert_receive {:launch_called, _args, _env}, 2_000
-      GenServer.call(pid, :info)
+      assert_receive {:launch_called, _args, _env}, @ceil
+      GenServer.call(pid, :info, @ceil)
 
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
       assert content["session_id"] == "0badcafe-feed-4dad-babe-0000dec0de01"
@@ -746,8 +800,8 @@ defmodule Fleet.Spawner.PodTest do
       # Inject uid for reproducibility; repo 161 tests decimal encoding.
       args = build_args(pod_id, "issue-1") |> Map.put(:opts, repo_id: 161, uid: 4242)
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
-      GenServer.call(pid, :info)
+      assert_receive {:launch_called, _args, _env}, @ceil
+      GenServer.call(pid, :info, @ceil)
 
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
 
@@ -775,7 +829,7 @@ defmodule Fleet.Spawner.PodTest do
       )
 
       {:ok, _pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _largs, env}, 2_000
+      assert_receive {:launch_called, _largs, env}, @ceil
 
       assert env["LCARS_POD_RESUME"] == "1"
 
@@ -790,13 +844,175 @@ defmodule Fleet.Spawner.PodTest do
       assert File.read!(restored) =~ "cse_01GRAINE"
     end
 
+    # ⚖ capitaine, 2026-10-10 : starfleet relancé reprenait la conversation de son slot (du 05/10),
+    # pas celle que l'humain avait ouverte par `/clear` à 16:27 ; l'ancienne doit rester à `/resume`.
+    test "a human's conversation: the NEWEST real transcript is resumed, the others are kept",
+         %{tmp_dir: tmp_dir} do
+      pod_id = "pod-latest-#{System.unique_integer([:positive])}"
+      args = gatekeeper_args(pod_id, uid: 4242, repo_id: 7)
+      slot = SessionId.encode(2, Fleet.CapProfile.kill_class(args.cap_profile), 4242, 7)
+      newer = "6a72cc6d-3d71-4732-aa23-c81188796eb2"
+      preamble_only = "11111111-2222-4333-8444-555555555555"
+
+      pod_dir = Path.join([tmp_dir, "pods", "pod_#{pod_id}"])
+      cwd = LaunchSpec.pod_cwd(args.opts, args.cap_profile, pod_dir)
+      dir = Path.join([pod_dir, ".claude", "projects", SeedStore.slugify(cwd)])
+      File.mkdir_p!(dir)
+
+      write = fn id, body, mtime ->
+        path = Path.join(dir, id <> ".jsonl")
+        File.write!(path, body)
+        File.touch!(path, mtime)
+      end
+
+      write.(slot, ~s({"type":"user","sessionId":"#{slot}"}\n), 1_000)
+      write.(newer, ~s({"type":"assistant","sessionId":"#{newer}"}\n), 2_000)
+      # newest of all, but no exchange in it: not a conversation
+      write.(preamble_only, ~s({"type":"mode","mode":"normal"}\n), 3_000)
+
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+
+      assert env["LCARS_POD_RESUME"] == "1"
+      assert env["LCARS_POD_SESSION_ID"] == newer
+      # nothing renamed or removed: the harness's `/resume` still lists the slot's conversation
+      assert File.exists?(Path.join(dir, slot <> ".jsonl"))
+      refute File.exists?(Path.join(dir, slot <> ".jsonl.dead"))
+    end
+
+    # ⚖ #419 : le 28/11, Claude Code a continué la conversation de l'architecte d'als-app dans une
+    # autre session ; l'ancien processus écrivait encore dans le transcript d'origine, devenu le plus
+    # récent du disque. La session vivante est le bout de la chaîne `continued-in`.
+    defp transcripts!(tmp_dir, prefix) do
+      pod_id = "#{prefix}-#{System.unique_integer([:positive])}"
+      args = gatekeeper_args(pod_id, uid: 4242, repo_id: 7)
+      pod_dir = Path.join([tmp_dir, "pods", "pod_#{pod_id}"])
+      cwd = LaunchSpec.pod_cwd(args.opts, args.cap_profile, pod_dir)
+      dir = Path.join([pod_dir, ".claude", "projects", SeedStore.slugify(cwd)])
+      File.mkdir_p!(dir)
+
+      write = fn id, lines, mtime ->
+        path = Path.join(dir, id <> ".jsonl")
+        File.write!(path, Enum.map(lines, &[&1, "\n"]))
+        File.touch!(path, mtime)
+      end
+
+      {args, dir, write}
+    end
+
+    defp exchange(id), do: ~s({"type":"user","sessionId":"#{id}","message":"bonjour"})
+    defp queue_op(id), do: ~s({"type":"queue-operation","sessionId":"#{id}"})
+
+    defp continued_in(id, target) do
+      ~s({"type":"continued-in","timestamp":"2026-11-28T20:55:49.000Z","sessionId":"#{id}",) <>
+        ~s("continuedInSessionId":"#{target}"})
+    end
+
+    defp resumed_session(args) do
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+      assert env["LCARS_POD_RESUME"] == "1"
+      env["LCARS_POD_SESSION_ID"]
+    end
+
+    @a "12aa3486-ff3a-49fd-ac00-6fd4d6c071ef"
+    @b "d4f924e4-073e-4b5d-bf4c-bd0f511dc757"
+    @c "3c3c3c3c-0000-4000-8000-00000000000c"
+    @x "5e5e5e5e-0000-4000-8000-00000000000e"
+
+    test "a conversation continued in another session is not resumed: its continuation is",
+         %{tmp_dir: tmp_dir} do
+      {args, dir, write} = transcripts!(tmp_dir, "pod-cont")
+
+      write.(@b, [exchange(@b)], 2_000)
+      # continued in B, and written after B by the old process's hook
+      write.(@a, [exchange(@a), continued_in(@a, @b), queue_op(@a)], 3_000)
+
+      assert resumed_session(args) == @b
+      # nothing renamed or removed
+      assert File.exists?(Path.join(dir, @a <> ".jsonl"))
+    end
+
+    test "the continued-in chain is followed to its end, past a newer uncontinued conversation",
+         %{tmp_dir: tmp_dir} do
+      {args, _dir, write} = transcripts!(tmp_dir, "pod-chain")
+
+      write.(@b, [exchange(@b), continued_in(@b, @c)], 1_000)
+      write.(@c, [exchange(@c)], 2_000)
+      # newer than the end of the chain, never continued: not the live session
+      write.(@x, [exchange(@x)], 3_000)
+      write.(@a, [exchange(@a), continued_in(@a, @b), queue_op(@a)], 4_000)
+
+      assert resumed_session(args) == @c
+    end
+
+    test "a continued-in target that is absent: the newest uncontinued conversation",
+         %{tmp_dir: tmp_dir} do
+      {args, _dir, write} = transcripts!(tmp_dir, "pod-gone")
+
+      write.(@x, [exchange(@x)], 1_000)
+      write.(@c, [exchange(@c)], 2_000)
+      write.(@a, [exchange(@a), continued_in(@a, @b)], 3_000)
+
+      assert resumed_session(args) == @c
+    end
+
+    test "a continued-in target without exchange, or a loop: the newest uncontinued one",
+         %{tmp_dir: tmp_dir} do
+      {args, _dir, write} = transcripts!(tmp_dir, "pod-empty")
+
+      write.(@x, [exchange(@x)], 1_000)
+      # A's last continued-in wins: B, which holds no exchange
+      write.(@b, [queue_op(@b)], 2_000)
+      # newer than X, but continued itself: not a fallback
+      write.(@c, [exchange(@c), continued_in(@c, @a)], 3_000)
+      write.(@a, [exchange(@a), continued_in(@a, @c), continued_in(@a, @b)], 4_000)
+
+      assert resumed_session(args) == @x
+
+      {args2, _dir, write2} = transcripts!(tmp_dir, "pod-loop")
+
+      # A → C → A: a loop
+      write2.(@x, [exchange(@x)], 1_000)
+      write2.(@c, [exchange(@c), continued_in(@c, @a)], 3_000)
+      write2.(@a, [exchange(@a), continued_in(@a, @c)], 4_000)
+
+      assert resumed_session(args2) == @x
+    end
+
+    test "a continued-in without target, a malformed one, an unreadable transcript: no crash",
+         %{tmp_dir: tmp_dir} do
+      {args, dir, write} = transcripts!(tmp_dir, "pod-odd")
+
+      write.(@c, [exchange(@c)], 1_000)
+      # no `continuedInSessionId`, a target that is no session id, a line that is no JSON:
+      # none of them is a continuation, A is an ordinary conversation
+      write.(
+        @a,
+        [
+          exchange(@a),
+          ~s({"type":"continued-in","sessionId":"#{@a}"}),
+          ~s({"type":"continued-in","continuedInSessionId":"pas-un-uuid"}),
+          ~s({"type":"continued-in","continuedInSessionId":)
+        ],
+        2_000
+      )
+
+      # newest of all, and unreadable
+      write.(@x, [exchange(@x)], 3_000)
+      File.chmod!(Path.join(dir, @x <> ".jsonl"), 0o000)
+      on_exit(fn -> File.chmod(Path.join(dir, @x <> ".jsonl"), 0o600) end)
+
+      assert resumed_session(args) == @a
+    end
+
     test "seed decision: NO sidecar, NO live jsonl → fresh create (resume 0)", %{tmp_dir: tmp_dir} do
       pod_id = "pod-noseed-#{System.unique_integer([:positive])}"
       Application.put_env(:lcars_fleet, :spawner_seed_store_root, Path.join(tmp_dir, "seeds"))
       on_exit(fn -> Application.delete_env(:lcars_fleet, :spawner_seed_store_root) end)
 
       {:ok, _pid} = spawn_via_supervisor(gatekeeper_args(pod_id, uid: 4242, repo_id: 7))
-      assert_receive {:launch_called, _largs, env}, 2_000
+      assert_receive {:launch_called, _largs, env}, @ceil
       assert env["LCARS_POD_RESUME"] == "0"
     end
 
@@ -835,7 +1051,7 @@ defmodule Fleet.Spawner.PodTest do
       )
 
       {:ok, _pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _largs, env}, 2_000
+      assert_receive {:launch_called, _largs, env}, @ceil
       assert env["LCARS_POD_RESUME"] == "1"
     end
 
@@ -874,7 +1090,134 @@ defmodule Fleet.Spawner.PodTest do
       )
 
       {:ok, _pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _largs, env}, 2_000
+      assert_receive {:launch_called, _largs, env}, @ceil
+      assert env["LCARS_POD_RESUME"] == "0"
+    end
+
+    # #220 — the 25/10 and 16/11 incidents: a login emptied for a while refused every relaunch of the
+    # long-lived pods, and the next attempt, in the same fleet life, recreated them fresh and moved
+    # their conversation to `.dead`. The refusal comes before the CLI: the session is not in cause.
+    defp long_lived_args(pod_id) do
+      args = gatekeeper_args(pod_id, uid: 4242, repo_id: 7)
+
+      forever =
+        args.cap_profile.spec
+        |> Map.put("lifetime_scope", "forever")
+        |> put_in(["invocation", "lifetime_scope"], "forever")
+        # a long-lived role declares its slot (g24_15), as architect and starfleet do
+        |> put_in(["invocation", "slot_scope"], "project")
+
+      %{args | cap_profile: %{args.cap_profile | spec: forever}}
+    end
+
+    # The pod's conversation, where the CLI writes it and where the launch decision reads it.
+    defp seed_conversation!(tmp_dir, args) do
+      # a failing remote-control pod checkpoints its seed: kept in this test's tree
+      Fleet.TestEnv.put_env_restoring(
+        :lcars_fleet,
+        :spawner_seed_store_root,
+        Path.join(tmp_dir, "seeds")
+      )
+
+      sid = SessionId.encode(2, Fleet.CapProfile.kill_class(args.cap_profile), 4242, 7)
+      pod_dir = Path.join([tmp_dir, "pods", "pod_#{args.pod_id}"])
+      cwd = LaunchSpec.pod_cwd(args.opts, args.cap_profile, pod_dir)
+      dir = Path.join([pod_dir, ".claude", "projects", SeedStore.slugify(cwd)])
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, sid <> ".jsonl"), ~s({"type":"user","sessionId":"#{sid}"}\n))
+      {sid, dir}
+    end
+
+    defp pods_login(tmp_dir), do: Path.join([tmp_dir, ".claude-pods", ".credentials.json"])
+
+    defp empty_login!(tmp_dir) do
+      good = File.read!(pods_login(tmp_dir))
+
+      File.write!(
+        pods_login(tmp_dir),
+        Jason.encode!(%{"claudeAiOauth" => %{"accessToken" => ""}})
+      )
+
+      good
+    end
+
+    test "#220: a refusal BEFORE the CLI (empty login) keeps the conversation — the next attempt " <>
+           "of the same fleet life resumes it, nothing goes to .dead",
+         %{tmp_dir: tmp_dir} do
+      Process.flag(:trap_exit, true)
+      pod_id = "pod-precli-#{System.unique_integer([:positive])}"
+      args = long_lived_args(pod_id)
+      {sid, dir} = seed_conversation!(tmp_dir, args)
+      good = empty_login!(tmp_dir)
+
+      {:ok, pid} = spawn_via_supervisor(args)
+      assert_receive {:EXIT, ^pid, {:shutdown, {:credentials_invalid, _}}}, @ceil
+      refute_received {:launch_called, _, _}
+
+      snap = pod_id |> state_fs_path() |> File.read!() |> Jason.decode!()
+      assert %{"phase" => "failed", "failed_before_cli" => true, "resume" => true} = snap
+      assert snap["boot_id"] == Fleet.Spawner.BootEpoch.id(), "the same fleet life"
+
+      # a second refusal, the gap still open: still nothing renamed
+      {:ok, pid} = spawn_via_supervisor(args)
+      assert_receive {:EXIT, ^pid, {:shutdown, {:credentials_invalid, _}}}, @ceil
+
+      File.write!(pods_login(tmp_dir), good)
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+
+      assert env["LCARS_POD_RESUME"] == "1"
+      assert env["LCARS_POD_SESSION_ID"] == sid
+      assert File.exists?(Path.join(dir, sid <> ".jsonl"))
+      assert Path.wildcard(Path.join(dir, "*.dead")) == []
+    end
+
+    test "#220: a CLI that RAN then died keeps the current rule — fresh session, no replay",
+         %{tmp_dir: tmp_dir} do
+      Process.flag(:trap_exit, true)
+      pod_id = "pod-postcli-#{System.unique_integer([:positive])}"
+      args = long_lived_args(pod_id)
+      {_sid, _dir} = seed_conversation!(tmp_dir, args)
+
+      fake_port = Port.open({:spawn, "/bin/sleep 60"}, [:binary, :exit_status])
+      StubBackend.set_reply(interactive_reply(port: fake_port))
+      {:ok, pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _, %{"LCARS_POD_RESUME" => "1"}}, @ceil
+
+      send(pid, {fake_port, {:exit_status, 1}})
+      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 1}}}, @ceil
+
+      refute Map.has_key?(
+               File.read!(state_fs_path(pod_id)) |> Jason.decode!(),
+               "failed_before_cli"
+             )
+
+      StubBackend.set_reply(interactive_reply())
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+      assert env["LCARS_POD_RESUME"] == "0"
+    end
+
+    test "#220: a failure of the launch BACKEND is not before the CLI — current rule (resume 0)",
+         %{tmp_dir: tmp_dir} do
+      Process.flag(:trap_exit, true)
+      pod_id = "pod-backendfail-#{System.unique_integer([:positive])}"
+      args = long_lived_args(pod_id)
+      {_sid, _dir} = seed_conversation!(tmp_dir, args)
+
+      StubBackend.set_reply({:error, :bwrap_failed})
+      {:ok, pid} = spawn_via_supervisor(args)
+      assert_receive {:EXIT, ^pid, {:shutdown, {:launch_failed, :bwrap_failed}}}, @ceil
+      assert_receive {:launch_called, _, _}, @ceil
+
+      refute Map.has_key?(
+               File.read!(state_fs_path(pod_id)) |> Jason.decode!(),
+               "failed_before_cli"
+             )
+
+      StubBackend.set_reply(interactive_reply())
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
       assert env["LCARS_POD_RESUME"] == "0"
     end
 
@@ -903,8 +1246,8 @@ defmodule Fleet.Spawner.PodTest do
       assert File.exists?(stale)
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
-      GenServer.call(pid, :info)
+      assert_receive {:launch_called, _args, _env}, @ceil
+      GenServer.call(pid, :info, @ceil)
 
       refute File.exists?(stale), "the stale jsonl should have been GC'd before the --session-id"
     end
@@ -919,7 +1262,7 @@ defmodule Fleet.Spawner.PodTest do
     test "default = 'default' (claude_launch → --permission-mode default, lists enforced)" do
       pod_id = "pod-perm-#{System.unique_integer([:positive])}"
       {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
       assert env["LCARS_PERMISSION_MODE"] == "default"
     end
 
@@ -949,7 +1292,7 @@ defmodule Fleet.Spawner.PodTest do
       {:ok, _pid} =
         spawn_via_supervisor(%{build_args(pod_id, "issue-1") | cap_profile: whitelisting})
 
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
 
       assert env["LCARS_SKILLS_PATHS"] ==
                "card-revision:#{Path.join(skills_root, "card-revision")}"
@@ -961,7 +1304,7 @@ defmodule Fleet.Spawner.PodTest do
       {:ok, pid2} = spawn_via_supervisor(%{build_args(ghost_id, "issue-2") | cap_profile: ghost})
 
       assert_receive {:EXIT, ^pid2, {:shutdown, {:project_failed, {:skills_missing, ["ghost"]}}}},
-                     2_000
+                     @ceil
 
       refute_received {:launch_called, _, _}
     end
@@ -980,7 +1323,7 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, _pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
       assert env["LCARS_PERMISSION_MODE"] == "bypassPermissions"
     end
   end
@@ -1003,7 +1346,7 @@ defmodule Fleet.Spawner.PodTest do
           opts: [repo_id: @test_repo_id]
         })
 
-      assert_receive {:launch_called, args, env}, 2_000
+      assert_receive {:launch_called, args, env}, @ceil
       assert String.ends_with?(args.launcher_path, "host_launch.sh")
 
       # The configured claudeDir is <tmp>/.claude; host HOME is its parent.
@@ -1017,7 +1360,7 @@ defmodule Fleet.Spawner.PodTest do
 
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "t1"))
 
-      assert_receive {:launch_called, args, env}, 2_000
+      assert_receive {:launch_called, args, env}, @ceil
       assert String.ends_with?(args.launcher_path, "bwrap_launch.sh")
       assert env["HOME"] == args.pod_dir
       Process.exit(pid, :kill)
@@ -1039,7 +1382,7 @@ defmodule Fleet.Spawner.PodTest do
 
       assert_receive {:EXIT, ^pid,
                       {:shutdown, {:allocate_failed, {:cap_profile_invalid, violations}}}},
-                     2_000
+                     @ceil
 
       assert :g24_1 in violations
       refute_received {:launch_called, _, _}
@@ -1066,9 +1409,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, 5_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, @ceil
     end
 
     test "result_timeout CHECKPOINTS the seed too — the agent that went silent keeps its memory" do
@@ -1090,9 +1433,9 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       jsonl_dir = Path.join([info.pod_dir, ".claude", "projects", "-x-poc8-engineer"])
       File.mkdir_p!(jsonl_dir)
 
@@ -1101,7 +1444,7 @@ defmodule Fleet.Spawner.PodTest do
         ~s({"type":"user","message":"r1"}\n{"type":"assistant","message":"ok"}\n)
       )
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, 5_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, @ceil
 
       seed = Path.join([root, "poc-8", "pods", "engineer-1.jsonl"])
       assert File.exists?(seed), "a pod that went SILENT must keep its seed"
@@ -1121,12 +1464,14 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
+      # In :monitoring, its deadline (response_sec, 1 s) is armed.
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
-      # Beyond response_sec (1s): the deadline fired, but idle → no kill.
-      Process.sleep(1_300)
+      # The deadline fired, but idle → no kill.
+      assert Await.until(fn -> deadline_over?(pid) end, @ceil), "the deadline never fired"
       assert Process.alive?(pid), "idle pod killed by :result_deadline (Z1 regression)"
-      assert GenServer.call(pid, :info).phase == :monitoring
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
       Process.exit(pid, :kill)
     end
@@ -1174,9 +1519,13 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
+      # In :monitoring: past its entry, where a deadline is armed.
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
-      Process.sleep(1_300)
+      refute StatemProbe.pending?(pid, @result_deadline),
+             "forever pod armed a :result_deadline (must NEVER arm)"
+
       assert Process.alive?(pid), "forever pod killed by :result_deadline (must NEVER arm)"
 
       Process.exit(pid, :kill)
@@ -1203,14 +1552,19 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
+      ticks = StatemProbe.forward_events(pid, &liveness_tick?/1)
 
-      Process.sleep(1_500)
+      # 15 ticks of 100 ms: 1.4 s at least of the pod's own time past its 1 s deadline, which
+      # fires before the last of them unless the movement re-arms it.
+      for _ <- 1..15 do
+        assert_receive {^ticks, _}, @ceil
+      end
 
       assert Process.alive?(pid),
              "MOVING engineer killed by the deadline (F-RESULT-DEADLINE-LOOP not fixed)"
 
-      assert GenServer.call(pid, :info).phase == :monitoring
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
       Process.exit(pid, :kill)
     end
@@ -1235,9 +1589,110 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, 5_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, @ceil
+    end
+
+    # Une sonde injectée compterait déjà comme un mouvement : ces deux-là passent par la vraie lecture
+    # de la session, et se répondent — seule la notification de fin les sépare.
+    defp write_real_session(pid, records) do
+      info = GenServer.call(pid, :info, @ceil)
+
+      file =
+        Path.join([info.pod_dir, ".claude", "projects", "-home-p", info.session_id <> ".jsonl"])
+
+      File.mkdir_p!(Path.dirname(file))
+      File.write!(file, Enum.map_join(records, "", &(JSON.encode!(&1) <> "\n")))
+    end
+
+    defp spawn_active_on_real_session(pod_id) do
+      Process.flag(:trap_exit, true)
+      StubBackend.set_reply(interactive_reply())
+
+      {:ok, _t} = Fleet.TaskQueue.enqueue(pod_id, %{brief: "juge cette PR", role: "engineer"})
+      on_exit(fn -> Fleet.TaskQueue.clear_for_pod(pod_id) end)
+
+      args = %{
+        cap_profile: short_timeout(valid_profile()),
+        issue_id: "t1",
+        pod_id: pod_id,
+        opts: [liveness_tick_ms: 100, repo_id: @test_repo_id]
+      }
+
+      {:ok, pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _, _}, @ceil
+      pid
+    end
+
+    defp background_bash_records do
+      started = DateTime.utc_now() |> DateTime.add(-600, :second) |> DateTime.to_iso8601()
+
+      [
+        %{
+          "type" => "assistant",
+          "timestamp" => started,
+          "message" => %{
+            "content" => [
+              %{
+                "type" => "tool_use",
+                "id" => "toolu_mutations",
+                "name" => "Bash",
+                "input" => %{"command" => "./mutate.sh", "run_in_background" => true}
+              }
+            ]
+          }
+        },
+        %{
+          "type" => "user",
+          "timestamp" => started,
+          "toolUseResult" => %{"stdout" => "", "backgroundTaskId" => "booidh9pw"},
+          "message" => %{
+            "content" => [
+              %{
+                "type" => "tool_result",
+                "tool_use_id" => "toolu_mutations",
+                "content" =>
+                  "Command running in background with ID: booidh9pw. Output is being written to: /t/o."
+              }
+            ]
+          }
+        }
+      ]
+    end
+
+    test "a session ending on a background task within its bound: the deadline kills nobody" do
+      pod_id = "pod-liveness-bg-wait-#{System.unique_integer([:positive])}"
+      pid = spawn_active_on_real_session(pod_id)
+      write_real_session(pid, background_bash_records())
+      ticks = StatemProbe.forward_events(pid, &liveness_tick?/1)
+
+      # 25 ticks of 100 ms once the session is written: 2.4 s at least of the pod's own time, past
+      # its 1 s deadline, which fires before the last of them unless each tick re-arms it.
+      for _ <- 1..25 do
+        assert_receive {^ticks, _}, @ceil
+      end
+
+      refute_received {:EXIT, ^pid, _}
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
+
+      Process.exit(pid, :kill)
+    end
+
+    test "the same session once the task has ended: silence again → result_timeout" do
+      pod_id = "pod-liveness-bg-done-#{System.unique_integer([:positive])}"
+      pid = spawn_active_on_real_session(pod_id)
+
+      notification = %{
+        "type" => "queue-operation",
+        "operation" => "enqueue",
+        "content" =>
+          "<task-notification>\n<task-id>booidh9pw</task-id>\n<status>completed</status>\n</task-notification>"
+      }
+
+      write_real_session(pid, background_bash_records() ++ [notification])
+
+      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, @ceil
     end
   end
 
@@ -1261,7 +1716,7 @@ defmodule Fleet.Spawner.PodTest do
 
       assert_receive {:EXIT, ^pid,
                       {:shutdown, {:allocate_failed, {:cap_profile_invalid, violations}}}},
-                     2_000
+                     @ceil
 
       assert :g24_9_strict in violations, "the gate must raise g24_9 (F-CONT-RISK)"
       refute_received {:launch_called, _, _}
@@ -1285,16 +1740,23 @@ defmodule Fleet.Spawner.PodTest do
           opts: [repo_id: @test_repo_id]
         })
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:launch_env_unresolved, _msg}}}, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:launch_env_unresolved, _msg}}}, @ceil
       refute_received {:launch_called, _, _}
     end
   end
 
   describe "Z2 — credentials gate at spawn (login-validity only, scope/plan nuked 2026-07-20)" do
+    # The login a sandboxed pod is gated on: the one dedicated to the pods, next to `.claude`.
     defp write_creds(dir, oauth) do
-      File.mkdir_p!(dir)
-      File.write!(Path.join(dir, ".credentials.json"), Jason.encode!(%{"claudeAiOauth" => oauth}))
-      Application.put_env(:lcars_fleet, :spawner_claude_dir, dir)
+      pods_login = Path.join(dir, ".claude-pods")
+      File.mkdir_p!(pods_login)
+
+      File.write!(
+        Path.join(pods_login, ".credentials.json"),
+        Jason.encode!(%{"claudeAiOauth" => oauth})
+      )
+
+      Application.put_env(:lcars_fleet, :spawner_claude_dir, Path.join(dir, ".claude"))
     end
 
     test "free plan + minimal scopes still LAUNCHES (login is enough — vendor enforces scope/plan)",
@@ -1312,7 +1774,7 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-free-#{System.unique_integer([:positive])}"
       {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "t1"))
 
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
     end
 
     test "no valid login (empty accessToken) → :failed, never launched", %{tmp_dir: tmp_dir} do
@@ -1325,7 +1787,7 @@ defmodule Fleet.Spawner.PodTest do
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "t1"))
 
       assert_receive {:EXIT, ^pid, {:shutdown, {:credentials_invalid, {:not_logged_in, _}}}},
-                     2_000
+                     @ceil
 
       refute_received {:launch_called, _, _}
     end
@@ -1339,7 +1801,7 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-launch-fail-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:launch_failed, :bwrap_failed}}}, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:launch_failed, :bwrap_failed}}}, @ceil
     end
   end
 
@@ -1352,11 +1814,11 @@ defmodule Fleet.Spawner.PodTest do
 
       pod_id = "pod-exit-noliv-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "t-exit"))
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
       send(pid, {fake_port, {:exit_status, 137}})
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, @ceil
     end
 
     test "exit_status without result CHECKPOINTS the seed — a suffered death keeps its memory" do
@@ -1372,10 +1834,10 @@ defmodule Fleet.Spawner.PodTest do
       args = build_args(pod_id, "issue-1")
       args = %{args | opts: Keyword.put(args.opts, :project_slug, "poc-8")}
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
       # Provide a transcript so checkpointing has actual content to preserve.
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       jsonl_dir = Path.join([info.pod_dir, ".claude", "projects", "-x-poc8-engineer"])
       File.mkdir_p!(jsonl_dir)
 
@@ -1385,7 +1847,7 @@ defmodule Fleet.Spawner.PodTest do
       )
 
       send(pid, {fake_port, {:exit_status, 137}})
-      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, @ceil
 
       # Instance slot scope keys this seed per ticket (<role>-<n>), not just per role.
       seed = Path.join([root, "poc-8", "pods", "engineer-1.jsonl"])
@@ -1403,9 +1865,9 @@ defmodule Fleet.Spawner.PodTest do
 
       pod_id = "pod-exit-tomb-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "t-exit"))
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
       send(pid, {fake_port, {:exit_status, 137}})
-      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:exited_before_result, 137}}}, @ceil
 
       # The write is SYNCHRONOUS before the stop → the post-EXIT disk assertion is deterministic.
       content = File.read!(state_fs_path(pod_id)) |> Jason.decode!()
@@ -1477,17 +1939,281 @@ defmodule Fleet.Spawner.PodTest do
           opts: [repo_id: @test_repo_id, project: project.(old_sha)]
         })
 
-      assert_receive {:launch_called, _, _}, 3_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       assert :ok = Fleet.Spawner.reprovision_pipe_workspace(pod_id, project.(new_sha))
 
       submit_result_event(pod_id, %{"answer" => "ok"})
 
-      assert_receive %Fleet.Event{type: :"pod.completed", payload: payload}, 2_000
+      assert_receive %Fleet.Event{type: :"pod.completed", payload: payload}, @ceil
 
       assert payload["base_sha"] == new_sha
       assert payload["gate_base_sha"] == new_sha
+    end
+
+    # A workspace the reset could not make anew (it may be emptied already) is not retried in
+    # place: the pod stops, and the next dispatch makes a fresh one.
+    test "a workspace LOST at reprovision stops the pod instead of jamming the role", %{
+      tmp_dir: tmp_dir
+    } do
+      src = Path.join(tmp_dir, "refused-src")
+      {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", src], stderr_to_stdout: true)
+
+      {_, 0} =
+        System.cmd(
+          "git",
+          ["-C", src, "-c", "user.email=t@lcars.local", "-c", "user.name=t", "commit", "-q"] ++
+            ["--allow-empty", "-m", "base"]
+        )
+
+      {sha_out, 0} = System.cmd("git", ["-C", src, "rev-parse", "HEAD"])
+      sha = String.trim(sha_out)
+
+      project = %{
+        "repo" => "fleet/refused-demo",
+        "repo_path" => src,
+        "base_branch" => "main",
+        "base_sha" => sha,
+        "gate_base_sha" => sha
+      }
+
+      StubBackend.set_reply(interactive_reply(session_id: "s-pipe-refused"))
+      pod_id = "pod-pipe-#{System.unique_integer([:positive])}"
+
+      {:ok, pid} =
+        spawn_via_supervisor(%{
+          cap_profile: pipe_profile(),
+          issue_id: "issue-1",
+          pod_id: pod_id,
+          opts: [repo_id: @test_repo_id, project: project]
+        })
+
+      assert_receive {:launch_called, _, _}, @ceil
+      # The real gesture, except its swap, which fails half way (this module is synchronous: the
+      # configuration change is restored on exit).
+      real = Application.fetch_env!(:lcars_fleet, :pod_repo_provision_path)
+      stand_in = Path.join(tmp_dir, "swap-fails.sh")
+
+      File.write!(stand_in, """
+      #!/bin/sh
+      if [ "$3" = swap ]; then echo 'swap failed half way' >&2; exit 1; fi
+      exec "#{real}" "$@"
+      """)
+
+      File.chmod!(stand_in, 0o755)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pod_repo_provision_path, stand_in)
+      ref = Process.monitor(pid)
+
+      assert {:error, {:workspace_lost, _}} =
+               Fleet.Spawner.reprovision_pipe_workspace(pod_id, project)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, @ceil
+    end
+
+    # Conflict rework keeps the live producer and refreshes its base: a pod that broke its own
+    # .git would fail every refresh; it stops the same way instead of failing at every tick.
+    test "an UNUSABLE workspace at base refresh stops the pod too", %{tmp_dir: tmp_dir} do
+      src = Path.join(tmp_dir, "refresh-src")
+      {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", src], stderr_to_stdout: true)
+
+      {_, 0} =
+        System.cmd(
+          "git",
+          ["-C", src, "-c", "user.email=t@lcars.local", "-c", "user.name=t", "commit", "-q"] ++
+            ["--allow-empty", "-m", "base"]
+        )
+
+      {sha_out, 0} = System.cmd("git", ["-C", src, "rev-parse", "HEAD"])
+      sha = String.trim(sha_out)
+
+      project = %{
+        "repo" => "fleet/refresh-demo",
+        "repo_path" => src,
+        "base_branch" => "main",
+        "base_sha" => sha,
+        "gate_base_sha" => sha,
+        "pr_base_branch" => "main"
+      }
+
+      StubBackend.set_reply(interactive_reply(session_id: "s-pipe-refresh"))
+      pod_id = "pod-pipe-#{System.unique_integer([:positive])}"
+
+      {:ok, pid} =
+        spawn_via_supervisor(%{
+          cap_profile: pipe_profile(),
+          issue_id: "issue-1",
+          pod_id: pod_id,
+          opts: [repo_id: @test_repo_id, project: project]
+        })
+
+      assert_receive {:launch_called, _, _}, @ceil
+      %{pod_dir: pod_dir} = GenServer.call(pid, :info, @ceil)
+      ws = Fleet.Layout.pod_workspace_path(pod_dir)
+      File.rm_rf!(Path.join(ws, ".git"))
+      File.write!(Path.join(ws, ".git"), "gitdir: /nowhere\n")
+      ref = Process.monitor(pid)
+
+      assert {:error, {:workspace_unusable, _}} =
+               Fleet.Spawner.refresh_work_base(pod_id, project)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, @ceil
+    end
+
+    # The base refresh downloads the whole forge: a large repository takes 25 to 44 s on the
+    # fleet's machine. The call that wraps the gesture must not give up before the gesture's own
+    # budget, or the producer's base is never refreshed and its project is skipped at every tick.
+    test "the base-refresh call outlives the gesture's budget" do
+      assert Pod.refresh_call_timeout_ms() > Pod.refresh_phase_ms()
+      assert Pod.refresh_phase_ms() == 90_000
+    end
+
+    # The real path: Fleet.Spawner's call to the registered pod, the pod's gesture, its sandboxed
+    # pass slowed past 30 s by a stand-in of the provision script.
+    @tag timeout: 180_000
+    test "a base refresh of 30 to 90 s is :ok through the pod's call", %{tmp_dir: tmp_dir} do
+      {pod_id, pid, project} = spawn_refresh_pod(tmp_dir, "s-pipe-refresh-long")
+      slow_refresh_pass(tmp_dir, 35)
+
+      started = System.monotonic_time(:millisecond)
+      assert :ok = Fleet.Spawner.refresh_work_base(pod_id, project)
+      elapsed = System.monotonic_time(:millisecond) - started
+
+      assert elapsed > 30_000, "the gesture did not run past 30 s (#{elapsed} ms)"
+      assert Process.alive?(pid)
+    end
+
+    # The guard: the budget still bounds the gesture, with the gesture's own typed refusal.
+    @tag timeout: 180_000
+    test "a base refresh past its budget is refused, not hung", %{tmp_dir: tmp_dir} do
+      {pod_id, pid, project} = spawn_refresh_pod(tmp_dir, "s-pipe-refresh-hung")
+      slow_refresh_pass(tmp_dir, 600)
+
+      started = System.monotonic_time(:millisecond)
+
+      assert {:error, {:refresh_fetch_failed, {:timeout, _}}} =
+               Fleet.Spawner.refresh_work_base(pod_id, project)
+
+      elapsed = System.monotonic_time(:millisecond) - started
+      assert elapsed < Pod.refresh_call_timeout_ms()
+      assert Process.alive?(pid)
+    end
+
+    # A resumption on a REUSED pod (#315): the forge's PR branch moved past what the pod pushed (a
+    # system merge of the base). Through the pod's call, the live workspace is made anew at the
+    # forge's head, and the pod lives on with its context.
+    test "a base refresh whose PR head the forge moved past reseeds the live workspace there", %{
+      tmp_dir: tmp_dir
+    } do
+      git = fn args, dir ->
+        {out, 0} =
+          System.cmd(
+            "git",
+            ["-C", dir, "-c", "user.email=t@lcars.local", "-c", "user.name=t" | args],
+            stderr_to_stdout: true
+          )
+
+        String.trim(out)
+      end
+
+      pr = "lcars/issue-1-engineer"
+      src = Path.join(tmp_dir, "resume-src")
+      {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", src], stderr_to_stdout: true)
+      git.(["commit", "-q", "--allow-empty", "-m", "base"], src)
+      git.(["checkout", "-q", "-b", pr], src)
+      git.(["commit", "-q", "--allow-empty", "-m", "the producer's H1"], src)
+      h1 = git.(["rev-parse", "HEAD"], src)
+      git.(["checkout", "-q", "main"], src)
+
+      project = %{
+        "repo" => "fleet/resume-demo",
+        "repo_path" => src,
+        "base_branch" => pr,
+        "base_sha" => h1,
+        "gate_base_sha" => h1,
+        "pr_base_branch" => "main"
+      }
+
+      StubBackend.set_reply(interactive_reply(session_id: "s-pipe-resume"))
+      pod_id = "pod-pipe-#{System.unique_integer([:positive])}"
+
+      {:ok, pid} =
+        spawn_via_supervisor(%{
+          cap_profile: pipe_profile(),
+          issue_id: "issue-1",
+          pod_id: pod_id,
+          opts: [repo_id: @test_repo_id, project: project]
+        })
+
+      assert_receive {:launch_called, _, _}, @ceil
+      %{pod_dir: pod_dir} = GenServer.call(pid, :info, @ceil)
+      ws = Fleet.Layout.pod_workspace_path(pod_dir)
+      assert git.(["rev-parse", "HEAD"], ws) == h1
+
+      git.(["commit", "-q", "--allow-empty", "-m", "the base moved"], src)
+      git.(["checkout", "-q", pr], src)
+      git.(["merge", "-q", "--no-ff", "-m", "system merge", "main"], src)
+      h2 = git.(["rev-parse", "HEAD"], src)
+      git.(["checkout", "-q", "main"], src)
+
+      assert :ok = Fleet.Spawner.refresh_work_base(pod_id, %{project | "base_sha" => h2})
+      assert git.(["rev-parse", "HEAD"], ws) == h2
+      assert Process.alive?(pid)
+    end
+
+    # A live pipe pod whose project's forge is a local repository with one commit on main.
+    defp spawn_refresh_pod(tmp_dir, session_id) do
+      src = Path.join(tmp_dir, "refresh-src")
+      {_, 0} = System.cmd("git", ["init", "-q", "-b", "main", src], stderr_to_stdout: true)
+
+      {_, 0} =
+        System.cmd(
+          "git",
+          ["-C", src, "-c", "user.email=t@lcars.local", "-c", "user.name=t", "commit", "-q"] ++
+            ["--allow-empty", "-m", "base"]
+        )
+
+      {sha_out, 0} = System.cmd("git", ["-C", src, "rev-parse", "HEAD"])
+      sha = String.trim(sha_out)
+
+      project = %{
+        "repo" => "fleet/refresh-demo",
+        "repo_path" => src,
+        "base_branch" => "main",
+        "base_sha" => sha,
+        "gate_base_sha" => sha,
+        "pr_base_branch" => "main"
+      }
+
+      StubBackend.set_reply(interactive_reply(session_id: session_id))
+      pod_id = "pod-pipe-#{System.unique_integer([:positive])}"
+
+      {:ok, pid} =
+        spawn_via_supervisor(%{
+          cap_profile: pipe_profile(),
+          issue_id: "issue-1",
+          pod_id: pod_id,
+          opts: [repo_id: @test_repo_id, project: project]
+        })
+
+      assert_receive {:launch_called, _, _}, @ceil
+      {pod_id, pid, project}
+    end
+
+    # The real provision script, its refresh-base pass delayed by `seconds` (this module is
+    # synchronous: the configuration change is restored on exit).
+    defp slow_refresh_pass(tmp_dir, seconds) do
+      real = Application.fetch_env!(:lcars_fleet, :pod_repo_provision_path)
+      stand_in = Path.join(tmp_dir, "refresh-slow.sh")
+
+      File.write!(stand_in, """
+      #!/bin/sh
+      if [ "$3" = refresh-base ]; then sleep #{seconds}; fi
+      exec "#{real}" "$@"
+      """)
+
+      File.chmod!(stand_in, 0o755)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :pod_repo_provision_path, stand_in)
     end
 
     test "cycle 1 submit_result → pod.completed broadcast, pod stays in :monitoring" do
@@ -1505,8 +2231,8 @@ defmodule Fleet.Spawner.PodTest do
       Bus.subscribe()
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"cycle" => 1, "answer" => "ok"})
 
@@ -1515,13 +2241,12 @@ defmodule Fleet.Spawner.PodTest do
                        type: :"pod.completed",
                        payload: payload
                      },
-                     2_000
+                     @ceil
 
       assert payload["pod_id"] == pod_id
       assert payload["result"]["cycle"] == 1
 
-      Process.sleep(50)
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       assert info.phase == :monitoring
       assert Process.alive?(pid)
 
@@ -1543,8 +2268,8 @@ defmodule Fleet.Spawner.PodTest do
       Bus.subscribe()
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"cycle" => 1})
 
@@ -1553,10 +2278,9 @@ defmodule Fleet.Spawner.PodTest do
                        type: :"pod.completed",
                        payload: %{"result" => %{"cycle" => 1}}
                      },
-                     2_000
+                     @ceil
 
-      Process.sleep(50)
-      assert GenServer.call(pid, :info).phase == :monitoring
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
       submit_result_event(pod_id, %{"cycle" => 2})
 
@@ -1565,10 +2289,10 @@ defmodule Fleet.Spawner.PodTest do
                        type: :"pod.completed",
                        payload: %{"result" => %{"cycle" => 2}}
                      },
-                     2_000
+                     @ceil
 
       assert Process.alive?(pid)
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       assert info.phase == :monitoring
       assert info.last_result == %{"cycle" => 2}
 
@@ -1591,15 +2315,14 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"cycle" => 1})
-      Process.sleep(50)
-      assert GenServer.call(pid, :info).phase == :monitoring
+      assert GenServer.call(pid, :info, @ceil).phase == :monitoring
 
       Process.exit(pid, :kill)
-      assert_receive {:EXIT, ^pid, :killed}, 2_000
+      assert_receive {:EXIT, ^pid, :killed}, @ceil
     end
 
     test "BL-6-06: launch-proven emits pod.spawned ONCE (the ArchFeed's milestone)" do
@@ -1616,19 +2339,22 @@ defmodule Fleet.Spawner.PodTest do
           opts: [repo_id: @test_repo_id]
         })
 
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
       assert_receive %Fleet.Event{
                        type: :"pod.spawned",
                        payload: %{"pod_id" => ^pod_id, "issue_id" => "issue-9", "issue" => 9}
                      },
-                     2_000
+                     @ceil
 
       submit_result_event(pod_id, %{"cycle" => 1})
-      assert_receive %Fleet.Event{type: :"pod.completed"}, 2_000
+      assert_receive %Fleet.Event{type: :"pod.completed"}, @ceil
 
-      # Pin the shared-bus assertion to this pod; unrelated pods may spawn during the window.
-      refute_receive %Fleet.Event{type: :"pod.spawned", payload: %{"pod_id" => ^pod_id}}, 200
+      # Barrier: the pod answers once back in :monitoring, and a second pod.spawned would come
+      # from that re-entry, before the answer.
+      _ = GenServer.call(pid, :info, @ceil)
+      # Pin the shared-bus assertion to this pod; unrelated pods may spawn meanwhile.
+      refute_received %Fleet.Event{type: :"pod.spawned", payload: %{"pod_id" => ^pod_id}}
 
       Process.exit(pid, :kill)
     end
@@ -1648,17 +2374,16 @@ defmodule Fleet.Spawner.PodTest do
       Bus.subscribe()
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"cycle" => 1})
 
-      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, 2_000
+      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, @ceil
 
       # publish_deadline is at 120s (never fires here) and deliverable.published is not emitted
       # (StepRunCompleter off in test) → :publishing stays present after the return to :monitoring.
-      Process.sleep(50)
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       assert info.phase == :monitoring
       assert :publishing in info.conditions
 
@@ -1757,6 +2482,28 @@ defmodule Fleet.Spawner.PodTest do
       assert log =~ "pod-a"
     end
 
+    test "work_item.enqueued / .assigned on its own topic are EXPECTED — no state change, no warning" do
+      # 61 such warnings on one bench day (2026-09-23): every dispatch emits them to the pod.
+      data = %{conditions: MapSet.new(), pod_id: "pod-a"}
+
+      for type <- [:"work_item.enqueued", :"work_item.assigned"] do
+        ev = %Fleet.Event{
+          source: :task_queue,
+          type: type,
+          timestamp: DateTime.utc_now(),
+          pod_id: "pod-a",
+          payload: %{}
+        }
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert :keep_state_and_data = Pod.handle_event(:info, ev, :monitoring, data)
+          end)
+
+        refute log =~ "no clause for it"
+      end
+    end
+
     # Payload completion has no deliverable.published event to lift a publishing guard.
     test "submit of a payload pipe → NO :publishing condition (nothing to protect)" do
       StubBackend.set_reply(interactive_reply(session_id: "s-pub-payload"))
@@ -1773,15 +2520,14 @@ defmodule Fleet.Spawner.PodTest do
       Bus.subscribe()
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"cycle" => 1})
 
-      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, 2_000
+      assert_receive %Fleet.Event{source: :spawner, type: :"pod.completed"}, @ceil
 
-      Process.sleep(50)
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       assert info.phase == :monitoring
       refute :publishing in info.conditions
 
@@ -1813,7 +2559,7 @@ defmodule Fleet.Spawner.PodTest do
       # This fixture has neither a resumable slot seed nor a valid previous session ID;
       # assert fresh launch without generalizing to every recovery epoch.
       {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, args, env}, 2_000
+      assert_receive {:launch_called, args, env}, @ceil
       refute args.session_id == "session-old"
       assert env["LCARS_POD_RESUME"] == "0"
     end
@@ -1827,7 +2573,7 @@ defmodule Fleet.Spawner.PodTest do
       assert os_alive?(os_pid)
 
       assert :ok = Backend.terminate_pod_port(port)
-      Process.sleep(400)
+      await_os_death(os_pid)
       refute os_alive?(os_pid)
     end
 
@@ -1869,11 +2615,11 @@ defmodule Fleet.Spawner.PodTest do
       }
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _, _}, 2_000
+      assert_receive {:launch_called, _, _}, @ceil
 
-      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, 5_000
+      assert_receive {:EXIT, ^pid, {:shutdown, {:result_timeout, _}}}, @ceil
 
-      Process.sleep(400)
+      await_os_death(os_pid)
 
       refute os_alive?(os_pid),
              "orphaned backend: terminate/2 did not tear down the port on transition_failed"
@@ -1892,14 +2638,14 @@ defmodule Fleet.Spawner.PodTest do
 
       pod_id = "pod-term-idem-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "t-idem"))
-      assert_receive {:launch_called, _, _}, 2_000
-      assert %{phase: :monitoring} = GenServer.call(pid, :info)
+      assert_receive {:launch_called, _, _}, @ceil
+      assert %{phase: :monitoring} = GenServer.call(pid, :info, @ceil)
 
       submit_result_event(pod_id, %{"answer" => "OK"})
 
-      assert_receive {:EXIT, ^pid, :normal}, 3_000
+      assert_receive {:EXIT, ^pid, :normal}, @ceil
 
-      Process.sleep(400)
+      await_os_death(os_pid)
 
       refute os_alive?(os_pid),
              "backend not torn down on the success path (do_release + terminate/2)"
@@ -1914,7 +2660,7 @@ defmodule Fleet.Spawner.PodTest do
 
       {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
 
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
       assert env["LCARS_AUTH_MODE"] == "bind"
       refute Map.has_key?(env, "LCARS_ANTHROPIC_AUTH_TOKEN")
 
@@ -1934,8 +2680,9 @@ defmodule Fleet.Spawner.PodTest do
       pod_id = "pod-cred-perhuman-#{System.unique_integer([:positive])}"
       {:ok, _pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
 
-      assert_receive {:launch_called, _args, env}, 2_000
+      assert_receive {:launch_called, _args, env}, @ceil
       assert env["CLAUDE_DIR"] == Path.join(tmp_dir, ".claude")
+      assert env["LCARS_PODS_LOGIN_DIR"] == Path.join(tmp_dir, ".claude-pods")
     end
   end
 
@@ -1962,7 +2709,7 @@ defmodule Fleet.Spawner.PodTest do
 
       assert_receive {:EXIT, ^pid,
                       {:shutdown, {:project_failed, {:mcp_server_spec_required, _backend}}}},
-                     2_000
+                     @ceil
 
       refute_received {:launch_called, _args, _env}
     end
@@ -1980,9 +2727,9 @@ defmodule Fleet.Spawner.PodTest do
       StubBackend.set_reply(interactive_reply())
       pod_id = "pod-mcp-ns-#{System.unique_integer([:positive])}"
       {:ok, pid} = spawn_via_supervisor(build_args(pod_id, "issue-1"))
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      %{pod_dir: pod_dir} = GenServer.call(pid, :info)
+      %{pod_dir: pod_dir} = GenServer.call(pid, :info, @ceil)
       config = Path.join(pod_dir, ".mcp-fleet.json") |> File.read!() |> Jason.decode!()
       [_, cmd] = get_in(config, ["mcpServers", "fleet", "args"])
 
@@ -2014,7 +2761,8 @@ defmodule Fleet.Spawner.PodTest do
         Path.join(fake_claude, ".credentials.json"),
         Jason.encode!(%{
           "claudeAiOauth" => %{
-            "accessToken" => "sk-ant-mundo-XYZ",
+            # Split: the secret scan reads this file's text, and must not find the fake key whole.
+            "accessToken" => "sk-ant-" <> "mundo-XYZ",
             "expiresAt" => 99_999_999_999_999,
             "refreshToken" => "rt",
             "scopes" => ["user:inference", "user:sessions:claude_code"],
@@ -2048,22 +2796,26 @@ defmodule Fleet.Spawner.PodTest do
           opts: [repo_id: @test_repo_id]
         })
 
-      assert_receive {:launch_called, _args, env}, 3_000
+      assert_receive {:launch_called, _args, env}, @ceil
 
       assert env["LCARS_AUTH_MODE"] == "bind"
       refute Map.has_key?(env, "LCARS_ANTHROPIC_AUTH_TOKEN")
 
       pod_dir = env["HOME"]
 
-      # Without rc_name, the relocated workspace is /home/.pod/workspace.
-      assert env["LCARS_POD_CWD"] == "/home/.pod/workspace"
+      # Without rc_name the workspace is seen at /home/.workspace (on the tmpfs /home, no mount
+      # point inside the pod directory), bound from beside the pod directory.
+      ws = Fleet.Layout.pod_workspace_path(pod_dir)
+      assert env["LCARS_POD_CWD"] == "/home/.workspace"
+      assert env["LCARS_POD_CWD_SRC"] == ws
 
-      assert File.exists?(Path.join([pod_dir, "workspace", "src.txt"]))
+      assert File.exists?(Path.join(ws, "src.txt"))
+      refute File.exists?(Path.join(pod_dir, "workspace"))
 
       # No `<pod_dir>/work`: the project doc is an RO bind of the runtime's worktree, never a clone.
       refute File.exists?(Path.join([pod_dir, "work"]))
 
-      assert File.exists?(Path.join([pod_dir, "workspace", "CLAUDE.md"]))
+      assert File.exists?(Path.join(ws, "CLAUDE.md"))
 
       # Launchers inject Git identity via environment, not workspace git config; this stub
       # does not exercise that enforcement.
@@ -2090,12 +2842,13 @@ defmodule Fleet.Spawner.PodTest do
 
       {:ok, _pid} = spawn_via_supervisor(args)
 
-      assert_receive {:launch_called, _args, env}, 3_000
+      assert_receive {:launch_called, _args, env}, @ceil
       pod_dir = env["HOME"]
 
-      # The project comes from opts; without rc_name its workspace uses /home/.pod/workspace.
-      assert env["LCARS_POD_CWD"] == "/home/.pod/workspace"
-      assert File.exists?(Path.join([pod_dir, "workspace", "src.txt"]))
+      # The project comes from opts; without rc_name its workspace is seen at /home/.workspace.
+      assert env["LCARS_POD_CWD"] == "/home/.workspace"
+      assert env["LCARS_POD_CWD_SRC"] == Fleet.Layout.pod_workspace_path(pod_dir)
+      assert File.exists?(Path.join(Fleet.Layout.pod_workspace_path(pod_dir), "src.txt"))
 
       # No `<pod_dir>/work`: the project doc is an RO bind of the runtime's worktree, never a clone.
       refute File.exists?(Path.join([pod_dir, "work"]))
@@ -2129,7 +2882,7 @@ defmodule Fleet.Spawner.PodTest do
                  brief: "fais X"
                )
 
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
       refute File.exists?(Path.join(pod_dir, "workspace_marker")),
              "le pod_dir rance survit au spawn : le pod repart sur l'etat d'un cycle mort"
@@ -2142,7 +2895,8 @@ defmodule Fleet.Spawner.PodTest do
       snap = write_snapshot!(tmp, pod_id, "succeeded")
       _pod_dir = seed_pod_dir!(tmp, pod_id)
 
-      # Make the pod parent unwritable to force partial cleanup: state_dir goes, pod_dir survives.
+      # Make the pod parent unwritable to force partial cleanup: pod_dir survives, so the tombstone
+      # (state_dir, removed last) survives too and the warden retries.
       pods_root = Path.join(tmp, "pods")
       File.chmod!(pods_root, 0o500)
       on_exit(fn -> File.chmod(pods_root, 0o700) end)
@@ -2160,11 +2914,17 @@ defmodule Fleet.Spawner.PodTest do
                  brief: "fais X"
                )
 
-      refute_receive {:launch_called, _args, _env},
-                     300,
-                     "un child a ete lance alors que la pierre tombale survit"
+      # spawn_pod refuses before it starts any child: nothing is registered under the pod's id,
+      # so nothing launches later, and a launch already made would be in the mailbox.
+      assert Registry.lookup(Fleet.Spawner.Registry, pod_id) == [],
+             "un child a ete lance alors que la pierre tombale survit"
 
-      refute File.exists?(snap), "le state_dir, lui, a bien ete efface (effacement PARTIEL)"
+      # Pinned to this pod: a pod another test left booting launches into the same stub parent.
+      refute_received {:launch_called, %{pod_id: ^pod_id}, _env},
+                      "un child a ete lance alors que la pierre tombale survit"
+
+      assert File.exists?(snap),
+             "la pierre tombale part EN DERNIER : tant que le pod_dir survit, elle reste"
     end
   end
 
@@ -2225,8 +2985,14 @@ defmodule Fleet.Spawner.PodTest do
       File.mkdir_p!(victim)
       File.write!(Path.join(victim, "precious"), "keep")
 
-      assert {:error, [error: {:state_dir, :path_escape}, error: {:pod_dir, :path_escape}]} =
-               StateFs.rm_terminal_artifacts(victim, victim)
+      # The tombstone (state_dir) is not even attempted while the rest failed.
+      assert {:error,
+              [
+                error: {:workspace, :path_escape},
+                error: {:workspace_kept, :path_escape},
+                error: {:workspace_morgue, :path_escape},
+                error: {:pod_dir, :path_escape}
+              ]} = StateFs.rm_terminal_artifacts(victim, victim)
 
       assert File.exists?(Path.join(victim, "precious")),
              "rm_terminal_artifacts erased a dir OUTSIDE the root — the path-escape guard does not hold"
@@ -2239,10 +3005,61 @@ defmodule Fleet.Spawner.PodTest do
       snap = write_snapshot!(tmp, pod_id, "succeeded")
       pod_dir = seed_pod_dir!(tmp, pod_id)
       state_dir = Path.dirname(snap)
+      # The workspace and its salvage copy live beside the pod directory: they go with it.
+      ws = Fleet.Layout.pod_workspace_path(pod_dir)
+      morgue = Fleet.Layout.pod_workspace_morgue_path(pod_dir)
+      File.mkdir_p!(Path.join(ws, ".git"))
+      File.mkdir_p!(morgue)
 
       assert :ok = StateFs.rm_terminal_artifacts(state_dir, pod_dir)
       refute File.exists?(state_dir)
       refute File.exists?(pod_dir)
+      refute File.exists?(ws)
+      refute File.exists?(morgue)
+    end
+
+    test "a workspace the pod locked is removed all the same — emptied in the sandbox first", %{
+      tmp_dir: tmp
+    } do
+      pod_id = "issue-lockedws-engineer"
+      snap = write_snapshot!(tmp, pod_id, "succeeded")
+      pod_dir = seed_pod_dir!(tmp, pod_id)
+      state_dir = Path.dirname(snap)
+      ws = Fleet.Layout.pod_workspace_path(pod_dir)
+      File.mkdir_p!(Path.join(ws, "locked"))
+      File.write!(Path.join([ws, "locked", "f"]), "x")
+      File.chmod!(Path.join(ws, "locked"), 0o500)
+      on_exit(fn -> File.chmod(Path.join(ws, "locked"), 0o700) end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = StateFs.rm_terminal_artifacts(state_dir, pod_dir)
+      end)
+
+      refute File.exists?(Fleet.Layout.pod_workspace_home(pod_dir))
+      refute File.exists?(state_dir)
+    end
+
+    test "a workspace that cannot be removed keeps the tombstone, so the warden retries", %{
+      tmp_dir: tmp
+    } do
+      pod_id = "issue-stuckws-engineer"
+      snap = write_snapshot!(tmp, pod_id, "succeeded")
+      pod_dir = seed_pod_dir!(tmp, pod_id)
+      state_dir = Path.dirname(snap)
+      home = Fleet.Layout.pod_workspace_home(pod_dir)
+      File.mkdir_p!(Path.join(home, "tree"))
+      # Its parent unwritable: the home itself cannot be unlinked, whatever the purge does.
+      workspaces = Path.dirname(home)
+      File.chmod!(workspaces, 0o500)
+      on_exit(fn -> File.chmod(workspaces, 0o700) end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, [error: {:workspace, _}]} =
+                 StateFs.rm_terminal_artifacts(state_dir, pod_dir)
+      end)
+
+      assert File.exists?(state_dir)
+      File.chmod!(workspaces, 0o700)
     end
 
     test "B-#6 — rm_rf FAILS (I/O) → {:error} surfaced (non-fatal to the caller) AND LOUD log (surviving tombstone = loop)",
@@ -2396,9 +3213,9 @@ defmodule Fleet.Spawner.PodTest do
         |> Map.update!(:opts, &Keyword.put(&1, :project_slug, "kill-seed"))
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
 
       # Provide a live transcript so the post-kill seed assertion observes checkpointing.
       jsonl_dir = Path.join([info.pod_dir, ".claude", "projects", "-home-x-kill-seed"])
@@ -2412,7 +3229,7 @@ defmodule Fleet.Spawner.PodTest do
       assert Path.wildcard(Path.join([root, "**", "*.jsonl"])) == [],
              "aucune graine avant le kill — sinon l'assertion d'apres ne prouve rien"
 
-      assert :ok = GenServer.call(pid, :kill)
+      assert :ok = GenServer.call(pid, :kill, @ceil)
 
       assert Path.wildcard(Path.join([root, "**", "*.jsonl"])) != [],
              "le kill doit graver la graine : sans elle, un pod tue pour silence perd son travail"
@@ -2433,9 +3250,9 @@ defmodule Fleet.Spawner.PodTest do
         |> Map.update!(:opts, &Keyword.put(&1, :project_slug, "release-seed"))
 
       {:ok, pid} = spawn_via_supervisor(args)
-      assert_receive {:launch_called, _args, _env}, 2_000
+      assert_receive {:launch_called, _args, _env}, @ceil
 
-      info = GenServer.call(pid, :info)
+      info = GenServer.call(pid, :info, @ceil)
       jsonl_dir = Path.join([info.pod_dir, ".claude", "projects", "-home-x-release-seed"])
       File.mkdir_p!(jsonl_dir)
 
@@ -2447,10 +3264,332 @@ defmodule Fleet.Spawner.PodTest do
       assert Path.wildcard(Path.join([root, "**", "*.jsonl"])) == []
 
       submit_result_event(pod_id, %{"answer" => "fini"})
-      assert_receive {:EXIT, ^pid, :normal}, 2_000
+      assert_receive {:EXIT, ^pid, :normal}, @ceil
 
       assert Path.wildcard(Path.join([root, "**", "*.jsonl"])) != [],
              "une fin nominale doit graver la graine : c'est elle qui porte le setup du pod"
+    end
+  end
+
+  # A project's pod: `repo` names its project; the ledger's roots and identity are the test's.
+  defp cost_args(tmp, pod_id, profile) do
+    %{
+      cap_profile: profile,
+      issue_id: "issue-31",
+      pod_id: pod_id,
+      opts: [
+        repo_id: @test_repo_id,
+        repo: "org/proj",
+        session_cost_root: Path.join(tmp, "ledger"),
+        session_cost_ops_root: Path.join(tmp, "ops"),
+        session_cost_human: "alice",
+        session_cost_host: "machine-a"
+      ]
+    }
+  end
+
+  # The pod's status line snapshot, written after its session started (a later mtime).
+  defp cost_snapshot(pod_dir, sid, usd) do
+    path = Path.join([pod_dir, ".lcars", "statusline.json"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, Jason.encode!(%{"session_id" => sid, "cost" => %{"total_cost_usd" => usd}}))
+    File.touch!(path, System.os_time(:second) + 5)
+  end
+
+  defp cost_records(tmp) do
+    tmp
+    |> Path.join("ledger")
+    |> Fleet.Spawner.CostLedger.outbox_entries()
+    |> Enum.map(&(&1.path |> File.read!() |> Jason.decode!()))
+  end
+
+  # The project's ops face under the test's ops_root, and the bare forge it pushes to.
+  defp cost_ops_face(tmp) do
+    face = Path.join([tmp, "ops", "proj"])
+    forge = Path.join(tmp, "forge.git")
+    File.mkdir_p!(face)
+    {_, 0} = System.cmd("git", ["init", "-q", "-b", "ops", face])
+    {_, 0} = System.cmd("git", ["init", "-q", "--bare", "-b", "ops", forge])
+    {_, 0} = System.cmd("git", ["-C", face, "remote", "add", "origin", forge])
+    {face, forge}
+  end
+
+  defp on_forge?(forge, ref),
+    do: match?({_, 0}, System.cmd("git", ["--git-dir", forge, "cat-file", "-e", "ops:" <> ref]))
+
+  defp until_true(fun), do: Await.until(fun, @ceil)
+
+  describe "le relevé de coût d'une session de pod (CostLedger)" do
+    @tag :tmp_dir
+    test "critère 2 — un pod tué laisse son relevé fermé ; l'effaceur passé, il est écrit dans ops",
+         %{tmp_dir: tmp} do
+      StubBackend.set_reply(interactive_reply())
+      pod_id = "pod-cost-kill-#{System.unique_integer([:positive])}"
+      {:ok, pid} = spawn_via_supervisor(cost_args(tmp, pod_id, valid_profile()))
+      assert_receive {:launch_called, _args, _env}, @ceil
+
+      info = GenServer.call(pid, :info, @ceil)
+      cost_snapshot(info.pod_dir, info.session_id, 1.25)
+
+      assert cost_records(tmp) == [],
+             "rien avant la fin du pod — sinon l'assertion d'après ne prouve rien"
+
+      assert :ok = GenServer.call(pid, :kill, @ceil)
+
+      assert [rec] = cost_records(tmp)
+      assert {rec["closed"], rec["cost_usd"], rec["session_id"]} == {true, 1.25, info.session_id}
+
+      assert {rec["project"], rec["role"], rec["issue"], rec["pod_id"]} ==
+               {"org/proj", "engineer", 31, pod_id}
+
+      assert :ok = StateFs.clear_terminal_snapshot(pod_id, valid_profile(), [])
+      refute File.exists?(info.pod_dir)
+
+      {face, forge} = cost_ops_face(tmp)
+
+      assert %{written: 1, kept: 0} =
+               Fleet.Workflow.SessionCostWriter.flush(
+                 root: Path.join(tmp, "ledger"),
+                 ops_root: Path.join(tmp, "ops")
+               )
+
+      ref = "metrics/sessions/alice@machine-a/#{pod_id}/#{info.session_id}-1.json"
+      assert on_forge?(forge, ref)
+
+      assert %{"closed" => true, "cost_usd" => 1.25} =
+               face |> Path.join(ref) |> File.read!() |> Jason.decode!()
+    end
+
+    @tag :tmp_dir
+    test "critère 5 — un pod forever laisse un relevé à chaque période, sans finir", %{
+      tmp_dir: tmp
+    } do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :spawner_session_cost_interval_ms, 300)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :spawner_session_cost_observe_ms, 100)
+      StubBackend.set_reply(interactive_reply())
+
+      profile =
+        put_in(valid_profile().spec["invocation"], %{
+          "lifetime_scope" => "forever",
+          "slot_scope" => "project",
+          "remote_control" => false
+        })
+
+      pod_id = "pod-cost-forever-#{System.unique_integer([:positive])}"
+      {:ok, pid} = spawn_via_supervisor(cost_args(tmp, pod_id, profile))
+      assert_receive {:launch_called, _args, _env}, @ceil
+
+      info = GenServer.call(pid, :info, @ceil)
+      cost_snapshot(info.pod_dir, info.session_id, 0.4)
+
+      assert until_true(fn -> match?([%{"cost_usd" => 0.4}], cost_records(tmp)) end),
+             "aucun relevé périodique : #{inspect(cost_records(tmp))}"
+
+      assert [%{"closed" => false}] = cost_records(tmp)
+      assert Process.alive?(pid)
+
+      cost_snapshot(info.pod_dir, info.session_id, 0.9)
+      assert until_true(fn -> match?([%{"cost_usd" => 0.9}], cost_records(tmp)) end)
+      assert :ok = GenServer.call(pid, :kill, @ceil)
+      assert [%{"closed" => true, "cost_usd" => 0.9}] = cost_records(tmp)
+    end
+
+    @tag :tmp_dir
+    test "critère 5 — à l'arrêt de la fleet, un pod borné vivant laisse le relevé de son segment ; écrit après le redémarrage",
+         %{tmp_dir: tmp} do
+      Process.flag(:trap_exit, true)
+      StubBackend.set_reply(interactive_reply())
+      pod_id = "pod-cost-stop-#{System.unique_integer([:positive])}"
+      {:ok, pid} = spawn_via_supervisor(cost_args(tmp, pod_id, valid_profile()))
+      assert_receive {:launch_called, _args, _env}, @ceil
+
+      info = GenServer.call(pid, :info, @ceil)
+      cost_snapshot(info.pod_dir, info.session_id, 0.75)
+
+      # The supervisor's stop, as at the fleet's stop.
+      :ok = :gen_statem.stop(pid, :shutdown, 10_000)
+
+      # Composed at the stop, not written: no writer runs.
+      assert [%{"closed" => false, "cost_usd" => 0.75}] = cost_records(tmp)
+
+      # The fleet comes back: its writer's first pass writes it.
+      {_face, forge} = cost_ops_face(tmp)
+
+      start_supervised!(
+        {Fleet.Workflow.SessionCostWriter,
+         name: :"cost_writer_#{System.unique_integer([:positive])}",
+         first_ms: 0,
+         root: Path.join(tmp, "ledger"),
+         ops_root: Path.join(tmp, "ops")}
+      )
+
+      ref = "metrics/sessions/alice@machine-a/#{pod_id}/#{info.session_id}-1.json"
+
+      assert until_true(fn -> on_forge?(forge, ref) end),
+             "le relevé composé à l'arrêt n'a pas été écrit après le redémarrage"
+
+      assert until_true(fn -> cost_records(tmp) == [] end)
+    end
+  end
+
+  # #310 — a resumed session receives the tool definitions the server serves NOW, not the copy its
+  # transcript recorded (Pod.ToolPins, in :launching, before the client starts). #327 — and the
+  # system prompt composed for this launch, not the one it recorded (Pod.PromptPins, right after).
+  describe "la reprise reçoit la définition courante des outils (ToolPins) et son prompt (PromptPins)" do
+    @resumed "6a72cc6d-3d71-4732-aa23-c81188796eb2"
+
+    setup do
+      Application.put_env(:lcars_fleet, :spawner_mcp_socket_provisioner, ServingProvisioner)
+
+      on_exit(fn ->
+        Application.put_env(
+          :lcars_fleet,
+          :spawner_mcp_socket_provisioner,
+          Fleet.Spawner.MCPSocketStub
+        )
+      end)
+    end
+
+    # The fleet's tools as the client records them: `prompt_snapshot.tools`, `…` written `...`.
+    # `system_prompt` is the record's `systemPrompt`, `nil` for none. The prompt the pod composes
+    # is stamped at its launch (`**Spawned at**`): a recorded one is never it, here.
+    defp pinned_transcript(served, system_prompt \\ ["sp"]) do
+      client = &String.replace(&1, "…", "...")
+
+      entries =
+        for t <- served do
+          name = "mcp__fleet__" <> t["name"]
+          schema = t["inputSchema"] |> Jason.encode!() |> client.() |> Jason.decode!()
+
+          %{
+            "name" => name,
+            "description" => client.(t["description"]),
+            "schema" => %{
+              "name" => name,
+              "description" => client.(t["description"]),
+              "input_schema" => schema,
+              "eager_input_streaming" => true
+            },
+            "server" => "fleet"
+          }
+        end
+
+      [
+        %{
+          "type" => "user",
+          "uuid" => "u1",
+          "parentUuid" => nil,
+          "message" => %{"content" => "engage"}
+        },
+        %{
+          "type" => "attachment",
+          "uuid" => "a1",
+          "parentUuid" => "u1",
+          "attachment" =>
+            %{"type" => "prompt_snapshot", "tools" => entries}
+            |> then(&if(system_prompt, do: Map.put(&1, "systemPrompt", system_prompt), else: &1))
+        }
+      ]
+      |> Enum.map_join(&(Jason.encode!(&1) <> "\n"))
+    end
+
+    defp write_transcript(tmp_dir, args, session, body) do
+      pod_dir = Path.join([tmp_dir, "pods", "pod_#{args.pod_id}"])
+      cwd = LaunchSpec.pod_cwd(args.opts, args.cap_profile, pod_dir)
+      dir = Path.join([pod_dir, ".claude", "projects", SeedStore.slugify(cwd)])
+      File.mkdir_p!(dir)
+      path = Path.join(dir, session <> ".jsonl")
+      File.write!(path, body)
+      path
+    end
+
+    defp resumed_args(pod_id) do
+      build_args(pod_id, "issue-1")
+      |> Map.put(:opts, repo_id: @test_repo_id, resume: true, session_id: @resumed)
+    end
+
+    test "définitions inchangées : le transcript repris est le même, octet pour octet",
+         %{tmp_dir: tmp_dir} do
+      pod_id = "pod-pins-same-#{System.unique_integer([:positive])}"
+      args = resumed_args(pod_id)
+      {:ok, served} = PodSocketSupervisor.served_tools([])
+      # No prompt recorded: PromptPins has nothing to drop, the tools are ToolPins' alone.
+      body = pinned_transcript(served, nil)
+      path = write_transcript(tmp_dir, args, @resumed, body)
+
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+
+      assert env["LCARS_POD_RESUME"] == "1"
+      assert File.read!(path) == body
+    end
+
+    test "définitions inchangées, prompt ancien : seul le prompt enregistré part, octet pour octet",
+         %{tmp_dir: tmp_dir} do
+      pod_id = "pod-prompt-stale-#{System.unique_integer([:positive])}"
+      args = resumed_args(pod_id)
+      {:ok, served} = PodSocketSupervisor.served_tools([])
+      path = write_transcript(tmp_dir, args, @resumed, pinned_transcript(served, ["sp"]))
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          {:ok, _pid} = spawn_via_supervisor(args)
+          assert_receive {:launch_called, _largs, env}, @ceil
+          assert env["LCARS_POD_RESUME"] == "1"
+        end)
+
+      # The tools stay as recorded, byte for byte; the record has lost its prompt and nothing else.
+      assert File.read!(path) == pinned_transcript(served, nil)
+      # Compared with the prompt composed for this launch, which was read.
+      assert log =~ "pod #{pod_id} resume: 1 system prompt record(s) refreshed"
+      assert log =~ "the recorded prompt is not this launch's"
+    end
+
+    test "une définition changée : retirée du transcript avant le lancement du client",
+         %{tmp_dir: tmp_dir} do
+      pod_id = "pod-pins-changed-#{System.unique_integer([:positive])}"
+      args = resumed_args(pod_id)
+      {:ok, served} = PodSocketSupervisor.served_tools([])
+
+      stale =
+        Enum.map(served, fn
+          %{"name" => "submit_result"} = t -> %{t | "description" => "an older description"}
+          t -> t
+        end)
+
+      path = write_transcript(tmp_dir, args, @resumed, pinned_transcript(stale))
+
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+
+      assert env["LCARS_POD_RESUME"] == "1"
+      [user, snapshot, ""] = path |> File.read!() |> String.split("\n")
+      assert Jason.decode!(user)["message"] == %{"content" => "engage"}
+      # Both passes on the same record: the definitions emptied, the stale prompt dropped.
+      assert %{"type" => "prompt_snapshot", "tools" => []} =
+               att = Jason.decode!(snapshot)["attachment"]
+
+      refute Map.has_key?(att, "systemPrompt")
+    end
+
+    test "une création (--session-id) n'est pas touchée : son transcript laissé part tel quel",
+         %{tmp_dir: tmp_dir} do
+      pod_id = "pod-pins-fresh-#{System.unique_integer([:positive])}"
+      args = build_args(pod_id, "issue-1") |> Map.put(:opts, repo_id: @test_repo_id, uid: 4242)
+      sid = SessionId.encode(3, Fleet.CapProfile.kill_class(valid_profile()), 4242, @test_repo_id)
+      {:ok, served} = PodSocketSupervisor.served_tools([])
+
+      stale = Enum.map(served, &%{&1 | "description" => "an older description"})
+      body = pinned_transcript(stale)
+      path = write_transcript(tmp_dir, args, sid, body)
+
+      {:ok, _pid} = spawn_via_supervisor(args)
+      assert_receive {:launch_called, _largs, env}, @ceil
+
+      assert env["LCARS_POD_RESUME"] == "0"
+      assert env["LCARS_POD_SESSION_ID"] == sid
+      refute File.exists?(path)
+      assert File.read!(path <> ".dead") == body
     end
   end
 end

@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/git-hooks/tests/date_stamp.bats
-# AUTHOR: drdree
-# STARDATE: 2026-08-14
-# STATUS: bats tests for pre-commit pass 1 — 6-116, le tampon de date ne publie plus le hors-index
+# bats tests for pre-commit pass 1 — 6-116, le tampon de date ne publie plus le hors-index
 #
 # CE QUE CE HOOK NE DOIT PAS FAIRE. La passe 1 met a jour un tampon de date. Un `sed -i` sur le
 # fichier de l'ARBRE DE TRAVAIL suivi de `git add "$file"` embarquerait TOUT le contenu courant —
@@ -125,42 +122,51 @@ TRAVAIL-NON-STAGE"
   [ "$obtenu" -eq "$attendu" ]
 }
 
-@test "6-116: le tampon STARDATE ne publie pas davantage le hors-index" {
-  # La fiche note que le chemin ISO repete la sequence du chemin stardate. Les deux se mesurent.
-  mkdir -p "$REPO/runtime"
-  # ⚠ LA MISE EN SCENE POSE L'IDENTITE DE L'APP, celle que `hook-config.sh` lit vraiment (6-117) —
-  # pas un marqueur (`fleet/fleet-env.sh`) qui N'EXISTE NULLE PART dans le depot reel : ce serait
-  # exercer la branche stardate par un monde qui ne se produit jamais, un vert sur une fixture
-  # impossible.
-  # Un `.exs` n'est pas soumis a l'en-tete de la passe 2 : rien a mettre en scene de ce cote.
-  printf 'def project do\n  [\n    app: :lcars_fleet\n  ]\nend\n' > "$REPO/runtime/mix.exs"
-  git -C "$REPO" add runtime/mix.exs
-  git -C "$REPO" commit -q -m "repo lcars"
-
-  # ⚠ LA VIEILLE STARDATE PASSE PAR UNE VARIABLE, ET C'EST LOAD-BEARING. Ce fichier de test est
-  # lui-meme commite dans LCARS, et la branche stardate du hook est VIVANTE (6-117) : ecrite en
-  # clair, une vieille stardate se ferait tamponner a la date du jour DANS LA FIXTURE, le temoin
-  # deviendrait egal a l'attendu et le test passerait sans rien mesurer. Le motif du hook exige des
-  # chiffres (`[0-9]{4}\.[0-9]{3}`), donc `%s` lui echappe — y compris dans ce commentaire, qu'un
-  # exemple ecrit en clair ferait reecrire au prochain commit.
-  local vieux="2020.001"
-  mkdir -p "$REPO/bin"
-  printf '#!/bin/bash\n# SOURCE: bin/x.sh\n# STARDATE: %s\n# STATUS: actif\necho stable\n' \
-    "$vieux" > "$REPO/bin/x.sh"
-  git -C "$REPO" add bin/x.sh
+# cyclops PR #317, 2026-10-23: the revision line had become a log — « 2026-10-21 (#321: …); before,
+# 2026-10-21 (#307: …) » — and two tickets on the same doc conflicted on it every time.
+@test "a revision line is a date: what an agent appended to it goes with the old date" {
+  doc_with_date "doc.md" "$HIER"
+  git -C "$REPO" add doc.md
   git -C "$REPO" commit -q -m base
 
-  printf '#!/bin/bash\n# SOURCE: bin/x.sh\n# STARDATE: %s\n# STATUS: actif\necho stable\necho STAGE\n' \
-    "$vieux" > "$REPO/bin/x.sh"
-  git -C "$REPO" add bin/x.sh
-  printf '#!/bin/bash\n# SOURCE: bin/x.sh\n# STARDATE: %s\n# STATUS: actif\necho stable\necho STAGE\necho NON-STAGE\n' \
-    "$vieux" > "$REPO/bin/x.sh"
+  doc_with_date "doc.md" "$HIER" "CHANGEMENT"
+  sed -i "s/^\(\*\*Dernière révision\*\* : $HIER\)$/\1 (#321: the survivors closed); before, 2026-01-01 (#307)/" \
+    "$REPO/doc.md"
+  git -C "$REPO" add doc.md
 
   run git -C "$REPO" commit -q -m "tampon"
   [ "$status" -eq 0 ]
 
-  committe="$(git -C "$REPO" show HEAD:bin/x.sh)"
-  [[ "$committe" == *"echo STAGE"* ]]
-  [[ "$committe" != *"NON-STAGE"* ]]
-  [[ "$committe" == *"STARDATE: $(date '+%Y.%j')"* ]]
+  ligne="$(git -C "$REPO" show HEAD:doc.md | grep '^\*\*Dernière révision\*\*')"
+  [ "$ligne" = "**Dernière révision** : $AUJOURDHUI" ]
+}
+
+@test "a template's placeholder is not a date: it stays as written" {
+  mkdir -p "$REPO/tpl"
+  printf '# ${REPO_NAME}\n\n**Date** : ${YEAR}-${MONTH}-${DAY}\n**Dernière révision** : ${YEAR}-${MONTH}-${DAY}\n' \
+    > "$REPO/tpl/CLAUDE.md"
+  git -C "$REPO" add tpl/CLAUDE.md
+
+  run git -C "$REPO" commit -q -m "gabarit"
+  [ "$status" -eq 0 ]
+  [[ "$(git -C "$REPO" show HEAD:tpl/CLAUDE.md)" == *'**Dernière révision** : ${YEAR}-${MONTH}-${DAY}'* ]]
+}
+
+@test "the LCARS repository follows the same rule: its documents are dated, its code is not" {
+  mkdir -p "$REPO/runtime"
+  # The app's identity, the one `hook-config.sh` reads (6-117): the hook no longer reads it, and
+  # this test proves the regime does not depend on it.
+  printf 'def project do\n  [\n    app: :lcars_fleet\n  ]\nend\n' > "$REPO/runtime/mix.exs"
+  git -C "$REPO" add runtime/mix.exs
+  git -C "$REPO" commit -q -m "repo lcars"
+
+  doc_with_date "doc.md" "$HIER" "CHANGEMENT"
+  mkdir -p "$REPO/bin"
+  printf '#!/bin/bash\n# What x does, said once.\necho stable\n' > "$REPO/bin/x.sh"
+  git -C "$REPO" add doc.md bin/x.sh
+
+  run git -C "$REPO" commit -q -m "tampon"
+  [ "$status" -eq 0 ]
+  [[ "$(git -C "$REPO" show HEAD:doc.md)" == *"**Dernière révision** : $AUJOURDHUI"* ]]
+  [ "$(git -C "$REPO" show HEAD:bin/x.sh)" = "$(cat "$REPO/bin/x.sh")" ]
 }

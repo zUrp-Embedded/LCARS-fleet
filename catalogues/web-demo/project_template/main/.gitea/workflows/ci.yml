@@ -36,10 +36,12 @@ name: CI
 # `actions/checkout` et npm), ajoutez le checkout, puis vos commandes. A ce moment-la seulement les
 # deux pieges ci-dessus cessent de vous concerner.
 
+# `workflow_dispatch` : l'essai CI du producteur (`ci_trial`) lance ce workflow sur sa branche avant la PR.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   verifier:

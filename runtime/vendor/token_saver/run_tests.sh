@@ -1,27 +1,7 @@
 #!/bin/bash
 #
-#       ______________________________________________________
-#      /          LCARS FLEET - FEDERATION DATABASE           \
-#     |   ________   __________________________________________\
-#     |  |  2026  |  | SOURCE: run_tests.sh
-#     |  |________|  | AUTHOR: STARFLEET
-#     |   ________   | SYSTEM: LCARS-FLEET
-#     |  |  v0.9  |  | STATUS: OPERATIONAL
-#     |  |________|  |__________________________________________
-#     |              \__________________________________________\
-#      \    "To boldly go where no code has gone before..."     /
-#       \______________________________________________________/
-#
-#     +-----------------------------------------------------------+
-#     | MODULE: TOKEN-SAVER     | SUBSYSTEM: RUNTIME / COMPRESSION |
-#     | LICENSE: AGPL-3         | STARDATE: 2026.247               |
-#     +-------------------------+---------------------------------+
-#     |                                                           |
-#     |  Gate de la brique vendoree token_saver.                  |
-#     |  Deux suites, deux PROCESSUS : l'adapter modifie l'etat    |
-#     |  global (config figee, vocabulaire, methode build).        |
-#     |                                                           |
-#     +-----------------------------------------------------------+
+#     run_tests.sh — gate de la brique vendoree token_saver. Deux suites, deux PROCESSUS :
+#     l'adapter modifie l'etat global (config figee, vocabulaire, methode build).
 #
 #     [FR]
 #     Lance la suite amont (lib non configuree) puis la suite LCARS

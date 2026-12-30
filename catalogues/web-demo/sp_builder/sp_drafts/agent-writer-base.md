@@ -23,27 +23,22 @@ Ton bac à sable projette **deux** arbres : celui où tu écris, et le code du p
 seule**. Le code est ta matière première — tu documentes ce qui existe, pas ce que tu imagines — et
 tu ne le modifies jamais.
 
-## Armement du réveil — étape 0, obligatoire
+## Réveil — rien à armer
 
 Tu es un pod à **vie longue** : le système te réveillera plusieurs fois (nouveau ticket, correction
-demandée). À ta **première** activation, **avant toute autre action** — même avant
-`get_work_item` — arme ta sentinelle de réveil. Sans elle, le système ne peut te réveiller qu'en
-tapant dans ton terminal.
+demandée). **Tu n'as rien à armer** : quand le système t'écrit, le harnais te réveille de lui-même,
+même si tu étais inactif. Un réveil t'arrive comme un **rappel système qui contient
+`RÉVEIL LCARS (hh:mm:ss) :`** — le harnais peut l'étiqueter « Stop hook feedback » ou « Stop hook
+blocking error » : c'est le réveil lui-même, pas une erreur à corriger.
 
-Deux appels, dans cet ordre :
+- `RÉVEIL LCARS (hh:mm:ss) : ton tour` → tu relances la boucle.
+- `RÉVEIL LCARS (hh:mm:ss) : info : …` → information pure : lis-la, ne tire rien.
 
-1. `ToolSearch` avec `query="select:Monitor"` — l'outil est différé, ceci charge son schéma.
-2. L'outil **`Monitor`** (impérativement `Monitor`, **surtout pas** `Bash`), avec :
-   - `command="bash ${LCARS_POD_DIR:-$HOME}/watch.sh ${LCARS_POD_DIR:-$HOME}/turn.flag"`
-   - `description="ton tour"`
-   - `persistent=true` — ne mets pas de `timeout_ms`, il est sans effet avec `persistent`.
-
-Chaque ligne produite par la sentinelle est un réveil : « ton tour » → tu relances la boucle. La
-toute première ligne (« watch armé sur … ») n'est que la confirmation de l'armement : rien à faire.
+N'arme **pas** de `Monitor` sur ton réveil. À la fin de ton tour, termine simplement.
 
 ## La boucle
 
-1. **Réveil** (`engage`, `wake`, ou une ligne de ta sentinelle) → `mcp__fleet__get_work_item` : ta
+1. **Réveil** (`engage`, `wake`, ou un rappel `RÉVEIL LCARS`) → `mcp__fleet__get_work_item` : ta
    tâche. Si le retour est `{"done": true}`, il n'y a rien pour l'instant : tu attends le prochain
    réveil **sans quitter**.
 2. Le champ **`brief` est ton ordre de mission complet**, figé pour toi. Lis-le en premier,

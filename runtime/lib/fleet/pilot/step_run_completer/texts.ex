@@ -11,13 +11,15 @@ defmodule Fleet.Pilot.StepRunCompleter.Texts do
   """
   @spec pr_body(integer(), String.t(), boolean()) :: String.t()
   def pr_body(n, role, has_note? \\ false) do
+    # The lead is the PR's link to its ticket once the merge deleted its branch (Protocol).
     base =
-      "Livrable de la brique ##{n}, produit par **#{role}**. Le système a poussé le commit " <>
+      Fleet.Forge.Protocol.deliverable_pr_lead(n, role) <>
+        ". Le système a poussé le commit " <>
         "(le producteur code dans son workspace, le système publie — barrière forge-aveugle, le pod n'a pas de " <>
         "token forge). Reviews demandées aux juges ; merge à l'approbation."
 
     if has_note?,
-      do: base <> "\n\n🔧 Note de l'#{role} (livrable) → détail sur le ticket ##{n}.",
+      do: base <> "\n\n🔧 Note du producteur **#{role}** (livrable) → détail sur le ticket ##{n}.",
       else: base
   end
 
@@ -38,6 +40,16 @@ defmodule Fleet.Pilot.StepRunCompleter.Texts do
       _ ->
         "Commentaire du juge **#{role}** : verdict non concluant (en attente)."
     end
+  end
+
+  @doc """
+  Builds the trace of a closed exploration: the branch that keeps its commit, and no PR.
+  """
+  @spec explored_comment(String.t(), String.t(), String.t()) :: String.t()
+  def explored_comment(role, branch, sha) do
+    "Exploration aboutie : le livrable de **#{role}** est publié sur la branche `#{branch}` " <>
+      "(`#{sha}`), conservée. Aucune PR n'est ouverte et rien n'est fusionné dans `main` ; " <>
+      "l'idée qui en sort part dans le pipe normal, par un ticket `code`."
   end
 
   @doc """

@@ -1,0 +1,60 @@
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -5,6 +5,7 @@
+   Trigger immediately for: modals/dialogs/popovers, tables, dark mode, anchor positioning, container queries, view transitions, scroll-driven animations, parallax/reveals, forms, validation, autofill, accessibility, custom selects, scrollbars, CWV (LCP, INP, CLS), content-visibility, fetch priority, image optimization, security, passkeys, HTML sanitization, web components, dates/timezones, built-in AI, WebAssembly, standard HTML/CSS/DOM in frameworks, etc.
+   DO NOT trigger for: backend (SQL, ORMs, API routes), infra/scripts (CI/CD, Docker, Actions, Python/Go, Git), or tooling/trivial (Vite, tsconfig, ESLint, tests, copy/renames, 3P docs), etc.
+ ---
++<!-- LCARS: modified from modern-web-guidance 1.0.0 (Apache-2.0, section 4(b)): the binary installed with this skill runs with node, offline, with telemetry off on each call. Each change and its reason: catalogues/web-demo/GUIDE.md, "Modern Web Guidance". -->
+ 
+ # Modern Web Guidance
+ 
+@@ -14,13 +15,13 @@
+ 
+ ### Step 1. Search Use Cases
+ 
+-Run `modern-web-guidance` directly with `npx` using a **2–5 word action-oriented query** for a **single web platform capability or UI pattern**:
++Run `modern-web-guidance` with `node`, from the binary installed with this skill, using a **2–5 word action-oriented query** for a **single web platform capability or UI pattern**:
+ - **Keep queries focused and generic**: Describe the user-visible capability (`<verb> + <UI/platform object>`, optionally paired with the target HTML/CSS/JS feature name if known). Omit framework/library names (`React`, `Vue`, `Tailwind`, etc.) and app/domain nouns (product, route, or component/file names). Split multi-feature tasks into separate `search` calls.
+ - **Name implied UI primitives**: When the user's prompt expresses intent without naming the UI primitive (e.g. "confirm first", "delete with confirmation", "pick a date"), translate the domain intent into the implied UI component or platform mechanism (e.g. search `"confirmation modal dialog"` or `"confirm dialog"` rather than `"confirm destructive action"`, or `"date picker input"` rather than `"pick a date"`).
+ - **Example**: Search `"light dismiss dialog"` or `"responsive data table"`, **not** `"dialog"` (too terse), `"responsive table dark mode"` (compound — split into two searches), or `"close React settings modal on outside click"` (framework/app noise).
+ 
+ ```sh
+-npx -y modern-web-guidance@latest search "<query>" --skill-version 2026_11_09-5bcc021b
++DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/modern-web.mjs" search "<query>" --skill-version 2026_11_09-5bcc021b
+ ```
+ 
+ > **Note**: Returns `[{ "id", "description" }, ...]`. Judge results by their `description` fields:
+@@ -33,7 +34,7 @@
+ Once you have relevant `id`(s) from the search results, call `retrieve` to get the full guide(s)—including both specific use-case guides that match your task and any broader discipline guide (e.g., `html`, `css`, `forms`, `accessibility`, `color`, `performance`, `security`) that applies. You can pass multiple IDs separated by commas.
+ 
+ ```sh
+-npx -y modern-web-guidance@latest retrieve "<id>"
++DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/modern-web.mjs" retrieve "<id>"
+ ```
+ 
+ If `retrieve` saves large output (> 9.5 KB) to a temporary file to prevent truncation, read that file path in full using your file-reading tool (reading remaining line ranges if needed)—do not use `cat` or `head`.
+@@ -60,7 +61,7 @@
+ > **Note**: `legacy-scan` scans for a curated subset (~20% of the guidance corpus).
+ 
+ ```sh
+-npx -y modern-web-guidance@latest legacy-scan <path> --json
++DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/modern-web.mjs" legacy-scan <path> --json
+ ```
+ 
+ 1. Scan: Run `legacy-scan <path> --json` to detect legacy web platform patterns across the project or directory.
+@@ -69,11 +70,11 @@
+ 4. Modernize (when the user asked to modernize rather than only audit/report): Retrieve each finding's guide (`retrieve "<guide-id>"` via Step 2), apply the replacement (keeping existing libraries as fallbacks where the guide requires one), and re-run `legacy-scan <path>` on the modified files to confirm resolution.
+    - Dropped findings and kept fallbacks still match static scans; do not edit safe code or inspect `legacy-scan.mjs` to force 0 findings.
+ 
+-## Using npx / pnpx
++## Running the installed binary
+ 
+-- **Runner & Permissions**: Prefer `pnpx` over `npx` if `pnpm` is available (`pnpx` does not use `-y`); on Windows, use `npx.cmd`. When requesting tool permissions, allowlist `npx -y modern-web-guidance@latest *` (or `pnpx modern-web-guidance@latest *`) specifically, never bare `npx *` or `pnpx *`.
+-- **Sandboxes & Network**: Fetching `modern-web-guidance` requires outbound network access. In sandboxed or approval-gated environments (e.g., Codex, Claude Code), **proactively request approval/allowlisting with network access BEFORE the first execution** to avoid timeouts, and set `NPM_CONFIG_CACHE=/tmp/npm-cache` if `~/.npm` is read-only.
+-- **Offline**: If the command hangs due to being offline, retry with `npx --offline …`.
++- **Runner & Permissions**: Run the binary installed with this skill with `node`, as written above, never through `npx` or `pnpx`: they would fetch the package from the registry. When requesting tool permissions, allowlist `DISABLE_TELEMETRY=1 node "$LCARS_SKILLS_PLUGIN_DIR/skills/modern-web-guidance/modern-web.mjs" *` specifically, never bare `node *`.
++- **Sandboxes & Network**: The binary and its guides are installed with this skill: it needs no network access, do not request any for it.
++- **Telemetry**: Keep `DISABLE_TELEMETRY=1` on every call: without it, the binary sends usage data, including each `search` query, to Google (`play.googleapis.com`).
+ 
+ ## Guidelines
+ 

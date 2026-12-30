@@ -14,6 +14,10 @@ defmodule Fleet.MCP.CreateIssueLotTest do
   alias Fleet.TestEnv
 
   @moduletag :tmp_dir
+  # The face's HEAD is read by the sandboxed upload-pack into an engine quarantine.
+  @moduletag :requires_git
+  @moduletag :requires_bwrap
+  @moduletag :requires_prlimit
   @repo "fleet/demo"
 
   defmodule Forge do
@@ -54,8 +58,20 @@ defmodule Fleet.MCP.CreateIssueLotTest do
   defp g(dir, args), do: System.cmd("git", ["-C", dir] ++ args, stderr_to_stdout: true)
 
   # Use the runtime human identity so the fixture matches Deliverable's identity check.
+  # The forge where the configuration names it (an absolute path: what the engine's quarantine
+  # reads in tests); the face is a clone of it.
   defp workshop_fixture(tmp, human) do
-    origin = Path.join(tmp, "origin.git")
+    forge_root = Path.join(tmp, "forge")
+    origin = Path.join([forge_root | String.split(@repo, "/")]) <> ".git"
+    File.mkdir_p!(Path.dirname(origin))
+    forge = Application.get_env(:lcars_fleet, :pilot_forge, [])
+
+    TestEnv.put_env_restoring(
+      :lcars_fleet,
+      :pilot_forge,
+      Keyword.put(forge, :base_url, forge_root)
+    )
+
     clone = Path.join([tmp, "workshop", "demo"])
     face = Fleet.Layout.workshop_branch()
 
@@ -139,6 +155,19 @@ defmodule Fleet.MCP.CreateIssueLotTest do
       assert {:ok, {"lcars/lot-morse-ui-v2", ^sha}} = Fleet.Forge.Protocol.parse_lot_pointer(body)
     end
 
+    # A lot already on the forge holds that matter too: only the workshop holding it means no lot.
+    test "two lots from the same matter are both published", %{origin: origin, clone: clone} do
+      sha = commit_matter(clone)
+
+      assert {:ok, _, _} = create(%{"lot" => "premier"})
+      assert {:ok, _, _} = create(%{"lot" => "second", "title" => "un autre ticket"})
+
+      for lot <- ["lcars/lot-premier", "lcars/lot-second"] do
+        {out, 0} = g(origin, ["rev-parse", lot])
+        assert String.trim(out) == sha
+      end
+    end
+
     test "a ticket WITHOUT a lot carries no lot line and pushes nothing", %{origin: origin} do
       assert {:ok, _result, _state} = create(%{})
 
@@ -179,7 +208,8 @@ defmodule Fleet.MCP.CreateIssueLotTest do
     } do
       # The point of publishing through `Deliverable` rather than pushing here: the world-side gate
       # binds matter exactly as it binds code.
-      File.write!(Path.join(clone, "notes.md"), "token: sk-ant-abcdef0123456789\n")
+      # Split: the secret scan reads this file's text, and must not find the fake key whole.
+      File.write!(Path.join(clone, "notes.md"), "token: sk-ant-" <> "abcdef0123456789\n")
       {_, 0} = g(clone, ["add", "."])
       {_, 0} = g(clone, ["commit", "-q", "-m", "notes"])
 

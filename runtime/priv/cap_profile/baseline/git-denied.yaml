@@ -15,8 +15,13 @@
 #
 # Policy: patterns that are universally destructive for the shared git
 # history (main/master) or lose local work without recovery. Outside this
-# baseline, git operations are legitimate: a worker MAY commit, push
-# (plain), and rebase its own feature branch.
+# baseline, git operations are legitimate: a worker MAY commit on its own
+# feature branch; a sandboxed (bwrap) worker cannot push, holding no forge
+# credential (the system pushes). A `containment: none` pod (admiral) is
+# outside this (`Fleet.CapProfile.DisallowedTools`). Rewriting what it already delivered
+# (rebase, amend) is not denied here but never lands: the engine never forces
+# a push, so such a delivery is refused as not extending the branch. A
+# conflict with main is resolved by merging main into the branch.
 
 git_ops_denied:
   - push --force            # destructive remote (rewrites shared history)

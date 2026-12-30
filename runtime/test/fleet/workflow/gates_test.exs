@@ -71,7 +71,7 @@ defmodule Fleet.Workflow.GatesTest do
     end
 
     test "terminal WITHOUT rules key + human_approval (canon `finish` gate) → {:human_approval, _}, no crash" do
-      # standard-qa `finish`: terminal + human_approval, NO rules.
+      # A `finish` gate: terminal + human_approval, NO rules.
       step = %{"gate" => %{"type" => "terminal", "human_approval_required" => true}}
       assert {:human_approval, reason} = Gates.evaluate(step, %{}, %{})
       assert reason =~ "human_approval_required"
@@ -175,6 +175,27 @@ defmodule Fleet.Workflow.GatesTest do
 
       assert msg =~ "unsatisfied string rule"
       refute msg =~ "malformed"
+    end
+
+    test "an unsatisfied rule is named by its text, terminal or hard" do
+      rule = "outputs_exist AND outputs_non_empty"
+      facts = %{"outputs_exist" => false, "outputs_non_empty" => false}
+
+      assert {:fail, "terminal gate: unsatisfied string rule `" <> ^rule <> "`"} =
+               Gates.evaluate(terminal([rule]), facts, %{})
+
+      assert {:fail, "hard gate: unsatisfied string rule `all_tests_pass`"} =
+               Gates.evaluate(hard(["all_tests_pass"]), %{}, %{})
+    end
+
+    test "only the rules left unsatisfied are named, each of them" do
+      rules = ["all_tests_pass", "severity_max != critical", "tasks_count >= 1"]
+      facts = %{"all_tests_pass" => true, "severity_max" => "critical", "tasks_count" => 0}
+
+      assert {:fail, msg} = Gates.evaluate(hard(rules), facts, %{})
+      assert msg =~ "hard gate: unsatisfied string rules `severity_max != critical`, "
+      assert msg =~ ", `tasks_count >= 1`"
+      refute msg =~ "all_tests_pass"
     end
 
     test "INVERSE TWIN — a satisfied hard gate still passes" do

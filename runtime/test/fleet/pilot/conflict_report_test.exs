@@ -6,8 +6,8 @@ defmodule Fleet.Pilot.ConflictReportTest do
   """
   use ExUnit.Case, async: true
 
-  alias Fleet.Conflict.{ConfidenceScore, DecisionTrace, Hunk}
-  alias Fleet.Pilot.ConflictReport
+  alias Fleet.Conflict.{ConfidenceScore, DecisionTrace, Hunk, Report}
+  alias Fleet.Pilot.{ConflictProbe, ConflictReport}
 
   defp hunk(opts \\ []) do
     %Hunk{
@@ -32,6 +32,16 @@ defmodule Fleet.Pilot.ConflictReportTest do
       files: %{"lib/a.ex" => %{hunks: hunks}},
       totals: Map.merge(%{total: length(hunks), trivial: 0, complex: 0, writable: 0}, totals)
     }
+  end
+
+  defp clean_report, do: %Report{hunks: [], stats: %{trivial: 0, complex: 0, total: 0}}
+  defp residual_report, do: %Report{hunks: [], stats: %{trivial: 0, complex: 1, total: 1}}
+
+  defp hunk_report,
+    do: %Report{hunks: [hunk(line: 7)], stats: %{trivial: 0, complex: 1, total: 1}}
+
+  defp probe_diagnosis(files) do
+    %{files: files, totals: ConflictProbe.aggregate(files)}
   end
 
   describe "what the report carries" do
@@ -94,6 +104,15 @@ defmodule Fleet.Pilot.ConflictReportTest do
       assert body =~ "Aucune écriture n'a été faite"
       refute body =~ "résolu automatiquement"
     end
+
+    test "a conflict with no recognised hunk goes to the producer — the report no longer skips it" do
+      body = [hunk()] |> diagnosis() |> ConflictReport.render(:all_semantic)
+
+      assert body =~ "il part au producteur"
+      assert body =~ "**producteur**, qui a le brief et le code"
+      assert body =~ "la passe d'exception puis l'architecte"
+      refute body =~ ~r/sauté/i
+    end
   end
 
   describe "it must never break the act it describes" do
@@ -116,6 +135,55 @@ defmodule Fleet.Pilot.ConflictReportTest do
 
       assert body =~ "lib/x.ex"
       assert body =~ "rien à détailler"
+    end
+  end
+
+  # The probe reports every path changed on both sides: clean merges come back as
+  # `hunks: []` with a zero total, its residual as `hunks: []` with a total of one.
+  describe "which files the report lists" do
+    test "a file that merges clean is not listed" do
+      body =
+        %{"lib/clean.ex" => clean_report(), "lib/a.ex" => hunk_report()}
+        |> probe_diagnosis()
+        |> ConflictReport.render(:all_semantic)
+
+      refute body =~ "lib/clean.ex"
+      assert body =~ "### `lib/a.ex`"
+    end
+
+    test "a conflict the probe could not analyse is listed and says to resolve it by hand" do
+      body =
+        %{"lib/residual.ex" => residual_report(), "lib/clean.ex" => clean_report()}
+        |> probe_diagnosis()
+        |> ConflictReport.render(:all_semantic)
+
+      assert body =~ "### `lib/residual.ex`\n\n- **conflit non analysé**"
+      assert body =~ "à résoudre à la main"
+      refute body =~ "rien à détailler"
+    end
+
+    test "the count line matches the listed files, and all-clean shows no empty file section" do
+      mixed =
+        %{
+          "lib/a.ex" => hunk_report(),
+          "lib/residual.ex" => residual_report(),
+          "lib/clean.ex" => clean_report()
+        }
+        |> probe_diagnosis()
+        |> ConflictReport.render(:all_semantic)
+
+      assert mixed =~ "**2 hunk(s)**"
+      assert length(Regex.scan(~r/^### /m, mixed)) == 2
+
+      all_clean =
+        %{"lib/clean.ex" => clean_report(), "lib/other.ex" => clean_report()}
+        |> probe_diagnosis()
+        |> ConflictReport.render(:all_semantic)
+
+      assert all_clean =~ "**0 hunk(s)**"
+      refute all_clean =~ "### "
+      refute all_clean =~ "lib/clean.ex"
+      assert all_clean =~ "aucun fichier en conflit"
     end
   end
 end

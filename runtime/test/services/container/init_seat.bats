@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/container/init_seat.bats
-# AUTHOR: bob
-# STARDATE: 2026-09-04
-# STATUS: bats tests for container/init.sh seat — le siege se DERIVE, il ne s'invente pas
+# bats tests for container/init.sh seat — le siege se DERIVE, il ne s'invente pas
 #
 # Ces temoins vivaient dans `deploy/tests/docker/entrypoint_seat.bats` et jouaient `resolve_admiral`,
 # une fonction de l'entrypoint qui sourcait la lib de l'installeur. Lot 6 (⚖ user 2026-09-04, Q1) :
@@ -31,8 +28,9 @@ setup() {
   chmod 0755 "$BIN/curl"
 }
 
-forge_answers() { # forge_answers <json> — la forge repond ce json a tout GET
-  printf '%s\n' '#!/usr/bin/env bash' "printf '%s' '$1'" > "$BIN/curl"; chmod 0755 "$BIN/curl"
+forge_answers() { # forge_answers <json> — la forge repond ce json a tout GET, et l'URL est notee
+  printf '%s\n' '#!/usr/bin/env bash' "printf '%s\n' \"\$*\" >> \"$BATS_TEST_TMPDIR/curl.args\"" \
+    "printf '%s' '$1'" > "$BIN/curl"; chmod 0755 "$BIN/curl"
 }
 seat() { run bash "$SUT" seat; }
 seat_login() { cat "$LCARS_SEAT_LOGIN_FILE" 2>/dev/null || true; }
@@ -55,17 +53,31 @@ seat_login() { cat "$LCARS_SEAT_LOGIN_FILE" 2>/dev/null || true; }
 @test "siege : sans table, il se DERIVE du #1 de la forge — et s'enregistre au format du convergeur" {
   printf 'jeton\n' > "$TOKF"
   export FORGE_BASE_URL="http://forge:3000"
-  forge_answers '[{"id":2,"login":"bob"},{"id":1,"login":"lordzurp"}]'
+  forge_answers '{"ok":true,"data":[{"id":1,"login":"lordzurp"}]}'
   seat
   [ "$status" -eq 0 ]
   [ "$(seat_login)" = lordzurp ]
   [ "$(cat "$MAP")" = "$(printf '1\t1000\tlordzurp')" ]
 }
 
+# L'annuaire d'admin est TRIE PAR LOGIN : au-dela d'une page, le #1 peut ne pas y figurer. Il se
+# demande par son id.
+@test "siege : le #1 est DEMANDE par son id (users/search?uid=1), jamais cherche dans une page d'annuaire" {
+  printf 'jeton\n' > "$TOKF"
+  export FORGE_BASE_URL="http://forge:3000"
+  forge_answers '{"ok":true,"data":[{"id":1,"login":"zoe"}]}'
+  seat
+  [ "$status" -eq 0 ]
+  [ "$(seat_login)" = zoe ]
+  grep -q '/api/v1/users/search?uid=1' "$BATS_TEST_TMPDIR/curl.args"
+  run grep -c 'admin/users' "$BATS_TEST_TMPDIR/curl.args"
+  [ "$output" = "0" ]
+}
+
 @test "siege : le #1 est resolu par son ID, jamais par son rang ni par son nom" {
   printf 'jeton\n' > "$TOKF"
   export FORGE_BASE_URL="http://forge:3000"
-  forge_answers '[{"id":7,"login":"admiral"},{"id":1,"login":"renomme"}]'
+  forge_answers '{"ok":true,"data":[{"id":7,"login":"admiral"},{"id":1,"login":"renomme"}]}'
   seat
   [ "$status" -eq 0 ]
   [ "$(seat_login)" = renomme ]
@@ -78,9 +90,11 @@ seat_login() { cat "$LCARS_SEAT_LOGIN_FILE" 2>/dev/null || true; }
   [ "$(cat "$LCARS_SEAT_UID_FILE")" = 1005 ]
 }
 
-@test "siege : ni semence, ni table, ni forge → rc 3, jamais un nom invente" {
+@test "siege : ni semence, ni table, ni forge → rc 4 (en attente de configuration), jamais un nom invente" {
   seat
-  [ "$status" -eq 3 ]
+  # 4 et non 3 : 3 est la mort avant verdict, et le boot en ferait « init plante » au lieu de
+  # « en attente de configuration » — deux conduites opposees pour le meme conteneur
+  [ "$status" -eq 4 ]
   [[ "$output" == *"IMPOSSIBLE a determiner"* ]]
   [ ! -s "$MAP" ]
   [ ! -e "$LCARS_SEAT_LOGIN_FILE" ]
@@ -91,7 +105,7 @@ seat_login() { cat "$LCARS_SEAT_LOGIN_FILE" 2>/dev/null || true; }
   export FORGE_BASE_URL="http://forge:3000"
   printf '%s\n' '#!/usr/bin/env bash' 'exit 7' > "$BIN/curl"; chmod 0755 "$BIN/curl"
   seat
-  [ "$status" -eq 3 ]
+  [ "$status" -eq 4 ]
   [[ "$output" == *"forge muette"* ]]
   [ ! -e "$LCARS_SEAT_LOGIN_FILE" ]
 }
@@ -129,4 +143,19 @@ seat_login() { cat "$LCARS_SEAT_LOGIN_FILE" 2>/dev/null || true; }
   [ "$status" -eq 0 ]
   [ "$(seat_login)" = zoe ]
   [[ "$output" != *"DIVERGENCE"* ]]
+}
+
+# ⚠ LE NOM DU SIEGE EST LU PAR LE BOOT JUSTE APRES, et un echec d'ecriture y passait en silence :
+# c'est le boot qui le rattrapait trois etapes plus loin, par un « incoherent » qui ne dit pas d'ou
+# il vient. Un echec de publication SE COMPTE ici, avec le nom du fichier.
+@test "le nom du siege qu'on ne peut pas ecrire est un ECHEC nomme, pas un silence" {
+  local ferme="$BATS_TEST_TMPDIR/ferme"
+  mkdir -p "$ferme"; chmod 0500 "$ferme"
+  export LCARS_SEAT_LOGIN_FILE="$ferme/lcars-seat.login"
+  export LCARS_ADMIRAL=amiral
+  seat
+  [ "$status" -eq 1 ] || { echo "rc=$status : $output"; return 1; }
+  [[ "$output" == *"FAIL"*"$LCARS_SEAT_LOGIN_FILE NON pose"* ]] || { echo "$output"; return 1; }
+  [[ "$output" == *"sous quel nom jouer les gestes de forge"* ]]
+  chmod 0700 "$ferme"
 }

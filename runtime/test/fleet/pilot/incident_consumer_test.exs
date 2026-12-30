@@ -1,3 +1,26 @@
+defmodule Fleet.Pilot.IncidentConsumerTest.FakeForge do
+  @moduledoc false
+  # The forge calls of `IncidentConsumer.default_brake/4`, sent to the calling test process;
+  # the process dictionary under this module names the call to fail.
+
+  def add_label(_repo, n, label, _opts), do: answer(:add_label, {:forge, :add_label, n, label})
+
+  def remove_label(_repo, n, label, _opts),
+    do: answer(:remove_label, {:forge, :remove_label, n, label})
+
+  def post_comment(_repo, n, body, _opts),
+    do: answer(:post_comment, {:forge, :post_comment, n, body})
+
+  defp answer(call, msg) do
+    send(self(), msg)
+
+    case Map.get(Process.get(__MODULE__, %{}), call, {:ok, :done}) do
+      :raise -> raise "forge #{call} a leve"
+      other -> other
+    end
+  end
+end
+
 defmodule Fleet.Pilot.IncidentConsumerTest do
   use ExUnit.Case, async: true
 
@@ -51,77 +74,144 @@ defmodule Fleet.Pilot.IncidentConsumerTest do
   defp failed_event(type, payload),
     do: Fleet.Event.new(:spawner, type, payload: payload)
 
-  describe "LE FREIN (BL-6-37.6) — detecter la recurrence sans debrancher fabriquait un compteur" do
+  describe "LE FREIN — la recurrence d'UN ticket et d'UN role, pas celle de la signature" do
     defp brake_spy do
       me = self()
-      fn repo, number, reason -> send(me, {:brake, repo, number, reason}) end
+      fn repo, number, detail -> send(me, {:brake, repo, number, detail}) end
     end
 
-    defp brake_event(payload),
-      do: failed_event(:"pod.failed", Map.merge(%{"pod_id" => "pod_1"}, payload))
+    @repo "fleet/demo"
 
-    defp start_with(outcome, extra \\ []) do
-      start(fn _op, _s, _r, _o -> outcome end, [brake_fun: brake_spy()] ++ extra)
+    defp issue_pod(n, role), do: Fleet.PodId.for_issue(@repo, n, role)
+    defp pr_pod(n, role), do: Fleet.PodId.for_pr(@repo, n, role)
+
+    defp timeout(pod_id, issue_n, reason \\ "result_timeout") do
+      failed_event(:"pod.failed", %{
+        "pod_id" => pod_id,
+        "repo" => @repo,
+        "issue_id" => "issue-#{issue_n}",
+        "reason" => reason
+      })
     end
 
-    test "recurrence ESCALADEE sur un result_timeout → le ticket sort du dispatch" do
-      pid = start_with({:escalated, 77})
-
-      send(
-        pid,
-        brake_event(%{
-          "repo" => "fleet/demo",
-          "issue_id" => "issue-42",
-          "reason" => "result_timeout"
-        })
-      )
-
-      assert_receive {:brake, "fleet/demo", 42, "result_timeout"}, 500
+    # The registry answers what the per-role signature would: seen, cooldown elapsed (escalated)
+    # or not (suppressed). The brake must not read it.
+    defp start_with(outcome) do
+      start(fn _op, _s, _r, _o -> outcome end, brake_fun: brake_spy())
     end
 
-    test "recurrence SOUS COOLDOWN → le frein s'applique AUSSI (c'est la que vit la boucle)" do
-      # Cooldown suppresses sysadmin issue creation, not the work-ticket brake.
-      pid = start_with({:escalation_suppressed, 77})
+    test "critere 1 — UN delai depasse ne freine pas, meme si la signature recidive hors cooldown" do
+      # One ticket per registry outcome; escalated is the signature seen with its cooldown elapsed.
+      outcomes = %{
+        issue_pod(41, "engineer") => {:escalated, 77},
+        issue_pod(42, "engineer") => {:escalation_suppressed, 77},
+        issue_pod(43, "engineer") => :recorded
+      }
 
-      send(
-        pid,
-        brake_event(%{
-          "repo" => "fleet/demo",
-          "issue_id" => "issue-42",
-          "reason" => "result_timeout"
-        })
-      )
+      pid = start(fn _op, pod, _r, _o -> Map.fetch!(outcomes, pod) end, brake_fun: brake_spy())
 
-      assert_receive {:brake, "fleet/demo", 42, _}, 500
-    end
-
-    test "PREMIERE occurrence → AUCUN frein (une panne isolee peut etre du hasard)" do
-      pid = start_with(:recorded)
-
-      send(
-        pid,
-        brake_event(%{
-          "repo" => "fleet/demo",
-          "issue_id" => "issue-42",
-          "reason" => "result_timeout"
-        })
-      )
+      for n <- [41, 42, 43], do: send(pid, timeout(issue_pod(n, "engineer"), n))
 
       refute_receive {:brake, _, _, _}, 200
     end
 
-    test "recurrence sur une AUTRE categorie → aucun frein (restriction deliberee)" do
-      # Other failures may be recoverable through rework; braking is deliberately narrow.
+    test "critere 2 — le 3e delai depasse du meme ticket et du meme role freine, cooldown ou pas" do
+      pid = start_with({:escalation_suppressed, 77})
+
+      send(pid, timeout(issue_pod(42, "engineer"), 42))
+      send(pid, timeout(issue_pod(42, "engineer"), 42))
+      refute_receive {:brake, _, _, _}, 150
+
+      send(pid, timeout(issue_pod(42, "engineer"), 42))
+
+      assert_receive {:brake, "fleet/demo", 42, detail}, 500
+
+      assert detail == %{
+               reason: "result_timeout",
+               role: "engineer",
+               count: 3,
+               pod_id: issue_pod(42, "engineer")
+             }
+    end
+
+    test "critere 2 — un pod de PR compte pour le ticket de la PR (payload issue_id)" do
+      pid = start_with(:recorded)
+
+      for _ <- 1..3, do: send(pid, timeout(pr_pod(157, "qualifier"), 151))
+
+      assert_receive {:brake, "fleet/demo", 151, %{role: "qualifier", count: 3}}, 500
+    end
+
+    test "critere 2 — le registre en panne n'empeche pas le frein" do
+      pid = start_with({:record_failed, :down})
+
+      for _ <- 1..3, do: send(pid, timeout(issue_pod(42, "engineer"), 42))
+
+      assert_receive {:brake, "fleet/demo", 42, %{count: 3}}, 500
+    end
+
+    test "critere 3 — deux tickets du meme role, deux delais chacun : aucun frein" do
       pid = start_with({:escalated, 77})
+
+      for n <- [42, 43], _ <- 1..2, do: send(pid, timeout(issue_pod(n, "qualifier"), n))
+
+      refute_receive {:brake, _, _, _}, 200
+    end
+
+    test "critere 4 — deux delais de l'engineer puis un du qualifier sur le meme ticket : aucun frein" do
+      # Le cas de #151 : la PR 157 qualifiee une fois apres deux engineers morts.
+      pid = start_with({:escalated, 77})
+
+      send(pid, timeout(issue_pod(151, "engineer"), 151))
+      send(pid, timeout(issue_pod(151, "engineer"), 151))
+      send(pid, timeout(pr_pod(157, "qualifier"), 151))
+
+      refute_receive {:brake, _, _, _}, 200
+    end
+
+    test "le frein remet le compteur a zero : trois nouveaux delais pour un second frein" do
+      pid = start_with(:recorded)
+
+      for _ <- 1..3, do: send(pid, timeout(issue_pod(42, "engineer"), 42))
+      assert_receive {:brake, _, 42, %{count: 3}}, 500
+
+      for _ <- 1..2, do: send(pid, timeout(issue_pod(42, "engineer"), 42))
+      refute_receive {:brake, _, _, _}, 150
+
+      send(pid, timeout(issue_pod(42, "engineer"), 42))
+      assert_receive {:brake, _, 42, %{count: 3}}, 500
+    end
+
+    test "un resultat rendu par un pod du ticket et du role remet son compteur a zero" do
+      pid = start_with(:recorded)
+      pod = issue_pod(42, "engineer")
+
+      for _ <- 1..2, do: send(pid, timeout(pod, 42))
 
       send(
         pid,
-        brake_event(%{
-          "repo" => "fleet/demo",
-          "issue_id" => "issue-42",
-          "reason" => "exited_before_result"
-        })
+        Fleet.Event.new(:spawner, :"pod.completed",
+          payload: %{
+            "pod_id" => pod,
+            "issue_id" => "issue-42",
+            "repository" => %{"full_name" => @repo},
+            "result" => %{}
+          }
+        )
       )
+
+      for _ <- 1..2, do: send(pid, timeout(pod, 42))
+      refute_receive {:brake, _, _, _}, 150
+
+      send(pid, timeout(pod, 42))
+      assert_receive {:brake, _, 42, %{count: 3}}, 500
+    end
+
+    test "une AUTRE categorie ne compte pas → aucun frein (restriction deliberee)" do
+      # Other failures may be recoverable through rework; braking is deliberately narrow.
+      pid = start_with({:escalated, 77})
+
+      for _ <- 1..3, do: send(pid, timeout(issue_pod(42, "engineer"), 42, "exited_before_result"))
 
       refute_receive {:brake, _, _, _}, 200
     end
@@ -130,10 +220,79 @@ defmodule Fleet.Pilot.IncidentConsumerTest do
       # An issue number without a repository cannot identify the ticket to brake.
       pid = start_with({:escalated, 77})
 
-      send(pid, brake_event(%{"issue_id" => "issue-42", "reason" => "result_timeout"}))
+      for _ <- 1..3 do
+        send(
+          pid,
+          failed_event(:"pod.failed", %{
+            "pod_id" => issue_pod(42, "engineer"),
+            "issue_id" => "issue-42",
+            "reason" => "result_timeout"
+          })
+        )
+      end
 
       refute_receive {:brake, _, _, _}, 200
       assert Process.alive?(pid)
+    end
+  end
+
+  describe "default_brake/4 — le label, puis le commentaire qui dit la cause" do
+    alias Fleet.Pilot.IncidentConsumerTest.FakeForge
+
+    @detail %{
+      reason: "result_timeout",
+      role: "qualifier",
+      count: 3,
+      pod_id: "fleet-demo-pr-157-qualifier"
+    }
+
+    defp brake_with(behaviour) do
+      Process.put(FakeForge, behaviour)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = IncidentConsumer.default_brake("fleet/demo", 151, @detail, FakeForge)
+      end)
+    end
+
+    test "critere 5 — le commentaire nomme cause, role, nombre, dernier pod, et porte le marqueur" do
+      brake_with(%{})
+
+      assert_received {:forge, :add_label, 151, "lcars-awaits-arch"}
+      assert_received {:forge, :post_comment, 151, body}
+      assert_received {:forge, :remove_label, 151, "lcars-in-flight"}
+
+      assert body =~ "result_timeout"
+      assert body =~ "`qualifier`"
+      assert body =~ "3 fois"
+      assert body =~ "fleet-demo-pr-157-qualifier"
+      assert body == IncidentConsumer.brake_comment(151, @detail)
+      assert Fleet.Forge.Protocol.escalation_marker?(body)
+      assert body =~ Fleet.Forge.Protocol.result_timeout_brake_marker(151, "qualifier")
+    end
+
+    test "critere 7 — un commentaire qui ECHOUE n'empeche pas le label (ni le retrait in-flight)" do
+      log = brake_with(%{post_comment: {:error, :boom}})
+
+      assert_received {:forge, :add_label, 151, "lcars-awaits-arch"}
+      assert_received {:forge, :post_comment, 151, _}
+      assert_received {:forge, :remove_label, 151, "lcars-in-flight"}
+      assert log =~ "commentaire NON poste"
+    end
+
+    test "critere 7 — un commentaire qui LEVE n'empeche pas le label (ni le retrait in-flight)" do
+      log = brake_with(%{post_comment: :raise})
+
+      assert_received {:forge, :add_label, 151, "lcars-awaits-arch"}
+      assert_received {:forge, :remove_label, 151, "lcars-in-flight"}
+      assert log =~ "commentaire a leve"
+    end
+
+    test "critere 7 — un label qui echoue reste BRUYANT, et rien n'est commente" do
+      log = brake_with(%{add_label: {:error, :forge_down}})
+
+      assert log =~ "FREIN NON POSE"
+      refute_received {:forge, :post_comment, _, _}
+      refute_received {:forge, :remove_label, _, _}
     end
   end
 
@@ -295,12 +454,12 @@ defmodule Fleet.Pilot.IncidentConsumerTest do
       send(
         consumer,
         Fleet.Event.new(:workflow, :"workflow_map.failed",
-          payload: %{"workflow_map" => "standard-qa", "reason" => "yaml illisible"}
+          payload: %{"workflow_map" => "carte-cassee", "reason" => "yaml illisible"}
         )
       )
 
-      assert_receive {:escalated, :workflow_map_failed, "standard-qa", "yaml illisible",
-                      "workflow_map:standard-qa"},
+      assert_receive {:escalated, :workflow_map_failed, "carte-cassee", "yaml illisible",
+                      "workflow_map:carte-cassee"},
                      500
     end
 

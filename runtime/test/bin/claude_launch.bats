@@ -1,14 +1,12 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/bin/claude_launch.bats
-# AUTHOR: engineer
-# STARDATE: 2026-06-01
-# STATUS: bats tests for bin/claude_launch.sh (ADR-G, interactive RC)
+# bats tests for bin/claude_launch.sh (ADR-G, interactive RC)
 #
 # Integration tests for bin/claude_launch.sh (the N1 vendor frontier) against the CURRENT ADR-G
 # contract: 3 positional args <role> <pod_id> <pod_dir>. The SP is NOT an arg any more — it was pulled
 # out of the argv to stop it leaking through /proc/cmdline. The launcher reads it from
 # $POD_DIR/.lcars/system-prompt.md (written by the spawner in `:projecting`) and passes it through
-# --system-prompt-file (replace + TRUSTED). The pre-allocated session UUID and the RC name prefix travel
+# --system-prompt-file (replace + TRUSTED), or --append-system-prompt-file when the profile declares
+# spec.invocation.system_prompt_mode: append. The pre-allocated session UUID and the RC name prefix travel
 # through the ENV (LCARS_POD_SESSION_ID / _RESUME / _SESSION_NAME_PREFIX). Permissions default to
 # --permission-mode default (#kill-yolo: the lists are ENFORCED, no more --dangerously-skip). It execs
 # `claude --remote-control` interactively (NOT -p/stream-json/budget). Since the launcher execs
@@ -238,9 +236,17 @@ teardown() {
   [[ "$status" -eq 1 ]]
 }
 
-@test "flags: --remote-control present (RC-at-startup)" {
-  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+@test "flags: --remote-control present (RC-at-startup) when the runtime makes the pod visible" {
+  LCARS_POD_REMOTE_CONTROL=true run "$SCRIPT" engineer pod-1 "$POD_DIR"
   [[ "$output" == *"--remote-control"* ]]
+}
+
+# ⚖ capitaine, 2026-10-11 : TOUS les pods étaient dans Claude Desktop (des milliers d'entrées) — la
+# décision du runtime n'entrait pas dans le bac à sable, et ce repli rendait visible un profil muet.
+@test "RC: no env, a profile that says nothing → INVISIBLE (the direction that costs nothing)" {
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" != *"--remote-control"* ]]
 }
 
 # Rewrites the fixture profile with an explicit spec.invocation.remote_control. The setup fixture
@@ -305,8 +311,23 @@ EOF
   [[ "$output" == *"STUB_ENV: ENABLE_TOOL_SEARCH=unset"* ]]
 }
 
+# ⚖ capitaine, 2026-11-29 : the three session launchers (bwrap_launch.sh, host_launch.sh,
+# probe_launch.sh) pose CLAUDE_CODE_THRIFTY_SONIC=0 and CLAUDE_CODE_DISABLE_AGENT_VIEW=1. This stage
+# runs between them and the vendor: it must hand them to the claude process it execs, untouched.
+@test "env: the launchers' vendor switches reach the claude process itself (exec, no env scrub)" {
+  cat > "$CLAUDE_STUB" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then echo "2.1.159 (Claude Code)"; exit 0; fi
+printf 'STUB_ENV: THRIFTY_SONIC=%s AGENT_VIEW=%s\n' "${CLAUDE_CODE_THRIFTY_SONIC:-unset}" "${CLAUDE_CODE_DISABLE_AGENT_VIEW:-unset}"
+exit 0
+EOF
+  CLAUDE_CODE_THRIFTY_SONIC=0 CLAUDE_CODE_DISABLE_AGENT_VIEW=1 run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"STUB_ENV: THRIFTY_SONIC=0 AGENT_VIEW=1"* ]]
+}
+
 @test "F115/F157: the provisioned .claude.json carries the 3 remote-control keys (single N1 writer)" {
-  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  LCARS_POD_REMOTE_CONTROL=true run "$SCRIPT" engineer pod-1 "$POD_DIR"
   [[ "$status" -eq 0 ]]
   # The launcher is the ONLY writer of .claude.json: without these keys the RC dialog blocks the boot
   # again (pod.ex N0 no longer sets them — its version was clobbered by this `cat >`).
@@ -380,7 +401,7 @@ EOF
   # The Desktop-readable RC name is --remote-control's positional (= SESSION_NAME_PREFIX =
   # <project>_<role>), NOT --remote-control-session-name-prefix, which would glue on a random auto
   # suffix that stacks up.
-  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  LCARS_POD_REMOTE_CONTROL=true run "$SCRIPT" engineer pod-1 "$POD_DIR"
   [[ "$output" == *"--remote-control lordzurp_engineer"* ]]
 }
 
@@ -392,42 +413,81 @@ EOF
 }
 
 # =============================================================
-# DEBUG EXCEPTION — A/B ON THE ARCHITECT'S SP — POSTED 2026-08-21 — LEAVES WITH IT
+# THE SP MODE IS A CONTRACT OF THE PROFILE — `spec.invocation.system_prompt_mode`, `replace|append`
 #
-# These two witnesses do not defend a contract, they stop an EMPTY TRIAL: an A/B whose two arms
-# pass the same flag measures nothing, and its conclusion — whatever it is — would be noise taken
-# for a result. The measured block lives in `claude_launch.sh`, just above the `exec`; when it
-# goes, these two tests go with it.
+# The launcher picks `--system-prompt-file` (replace) or `--append-system-prompt-file` (append) from
+# that field and from nothing else: not the positional role, not `metadata.name`. Absent = replace.
+# A profile posted without the fleet's runtime (the probe's) reads this same field, so these tests
+# pin the interface, not one role: append is a declared behaviour, the architect is one of its users.
 # =============================================================
 
-@test "DEBUG A/B: the architect gets --append-system-prompt-file (vendor SP stays upstream)" {
-  # ⚠ THE ARM IS CHOSEN ON THE CAP-PROFILE'S `metadata.name`, not on the positional — so it is the
-  # PROFILE we flip here, and the positional stays `engineer` to prove exactly that.
-  cat > "$POD_DIR/.cap-profile.json" <<'EOF'
+# Writes a profile named $1 whose `spec.invocation` is $2 (a JSON object).
+sp_mode_profile() {
+  cat > "$POD_DIR/.cap-profile.json" <<EOF
 {
   "api_version": "lcars/v2.5",
   "kind": "CapabilityProfile",
-  "metadata": {"name": "architect"},
-  "spec": {"scope": {"allowedTools": ["Read"], "disallowedTools": ["web_search"]}}
+  "metadata": {"name": "$1"},
+  "spec": {"scope": {"allowedTools": ["Read"], "disallowedTools": ["web_search"]}, "invocation": $2}
 }
 EOF
+}
+
+@test "SP mode: a profile declaring append launches in append — whatever its name" {
+  # Named `probe`, not `architect`: the name plays no part, the field alone decides.
+  sp_mode_profile probe '{"lifetime_scope": "forever", "system_prompt_mode": "append"}'
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [ "$status" -eq 0 ]
   [[ "$output" == *"--append-system-prompt-file $POD_DIR/.lcars/system-prompt.md"* ]]
 
-  # THE TWO ARMS ARE EXCLUSIVE. Passing both flags would let the vendor arbitrate an order we did
-  # not choose, and the trial would no longer say which one it measured.
+  # THE TWO FLAGS ARE EXCLUSIVE. Passing both would let the vendor arbitrate an order nobody chose.
   [[ "$output" != *" --system-prompt-file "* ]]
 
-  # The SP still does not leak into the argv — the exception changes the flag, never the doctrine.
+  # The SP still does not leak into the argv — the mode changes the flag, never the doctrine.
+  [[ "$output" != *"Engineer test SP"* ]]
+
+  # The journal says the mode it read from the profile, not an exception tied to a name.
+  [[ "$output" == *"system_prompt_mode=append (read from the profile)"* ]]
+  [[ "$output" != *"DEBUG EXCEPTION"* ]]
+}
+
+@test "SP mode: replace declared → --system-prompt-file, never the append flag" {
+  sp_mode_profile probe '{"lifetime_scope": "forever", "system_prompt_mode": "replace"}'
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--system-prompt-file $POD_DIR/.lcars/system-prompt.md"* ]]
+  [[ "$output" != *"--append-system-prompt-file"* ]]
   [[ "$output" != *"Engineer test SP"* ]]
 }
 
-@test "DEBUG A/B: every other role keeps --system-prompt-file — the exception does not spread" {
-  # The half that counts. An exception biting on the other roles would not be an A/B, it would be a
-  # fleet-wide behaviour change posted without being named.
+@test "SP mode: a profile that declares nothing stays in replace" {
+  # The default profile of this file has no `spec.invocation` at all — every role but the architect.
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [ "$status" -eq 0 ]
   [[ "$output" == *"--system-prompt-file $POD_DIR/.lcars/system-prompt.md"* ]]
   [[ "$output" != *"--append-system-prompt-file"* ]]
+}
+
+@test "SP mode: the name no longer suffices — an architect that declares nothing launches in replace" {
+  # Until the field existed, `metadata.name == "architect"` alone switched to append. It must not.
+  sp_mode_profile architect '{"lifetime_scope": "forever"}'
+  run "$SCRIPT" architect pod-1 "$POD_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--system-prompt-file $POD_DIR/.lcars/system-prompt.md"* ]]
+  [[ "$output" != *"--append-system-prompt-file"* ]]
+}
+
+@test "SP mode: a value outside replace|append is refused — no launch, never a silent append" {
+  # The schema refuses it at load for a fleet pod; a profile posted without the runtime reaches the
+  # launcher unvalidated, and a typo must not pick a mode.
+  for bad in '"Append"' '"appendd"' '""' 'true' 'false'; do
+    sp_mode_profile probe "{\"lifetime_scope\": \"forever\", \"system_prompt_mode\": $bad}"
+    run "$SCRIPT" engineer pod-1 "$POD_DIR"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"system_prompt_mode"*"expected replace or append"* ]]
+    [[ "$output" != *"--append-system-prompt-file"* ]]
+    [[ "$output" != *"--system-prompt-file"* ]]
+  done
 }
 
 @test "flags: --permission-mode default by default (#kill-yolo: lists ENFORCED, no skip)" {
@@ -453,6 +513,93 @@ EOF
   # otherwise an unlisted MCP tool PROMPTS under --permission-mode default, which hangs headless.
   [[ "$output" == *"mcp__fleet__get_work_item"* ]]
   [[ "$output" == *"mcp__fleet__submit_result"* ]]
+}
+
+# =============================================================
+# --tools: a pod with no human gets its profile's built-in tools and no other. `--allowedTools`
+# pre-approves without restricting; `--tools` bounds the built-in set, loaded AND deferred. The
+# shipped cards are walked one by one in ExUnit (claude_launch_tools_test.exs); these pin the jq.
+# =============================================================
+
+set_interlocutor() {
+  jq --arg who "$1" '.spec.interlocutor = $who' "$POD_DIR/.cap-profile.json" > "$POD_DIR/cap.tmp"
+  mv "$POD_DIR/cap.tmp" "$POD_DIR/.cap-profile.json"
+}
+
+@test "tools: interlocutor fleet → --tools = the profile's native tools, MCP still pre-approved" {
+  jq '.spec.interlocutor = "fleet"
+      | .spec.scope.allowedTools = ["Read", "Bash(git status:*)", "Bash", "ToolSearch", "mcp__fleet__ci_trial"]' \
+    "$POD_DIR/.cap-profile.json" > "$POD_DIR/cap.tmp"
+  mv "$POD_DIR/cap.tmp" "$POD_DIR/.cap-profile.json"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  # `mcp__*` out (not a built-in), `Tool(pattern)` cut to `Tool`, duplicates folded, order kept.
+  [[ "$output" == *" --tools Read,Bash,ToolSearch --allowedTools "* ]]
+  [[ "$output" == *"--allowedTools Read,Bash(git status:*),Bash,ToolSearch,mcp__fleet__ci_trial,mcp__fleet__get_work_item,mcp__fleet__submit_result "* ]]
+  [[ "$output" == *"--disallowedTools web_search,tool_search_internal"* ]]
+}
+
+@test "tools: interlocutor both / human / absent → no --tools, the argv of before" {
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$output" != *" --tools "* ]]
+  for who in both human; do
+    set_interlocutor "$who"
+    run "$SCRIPT" engineer pod-1 "$POD_DIR"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" != *" --tools "* ]]
+    [[ "$output" == *"--allowedTools Read,Glob,Grep,mcp__fleet__get_work_item,mcp__fleet__submit_result "* ]]
+  done
+}
+
+# =============================================================
+# spec.scope.fleet_tools: the fleet's pair (get_work_item, submit_result) is pre-approved unless the
+# profile says `false` — the probe's, posted without the fleet's runtime (the catalogue schema refuses
+# the key: claude_launch_tools_test.exs). Absent or `true`, the argv is the one a fleet pod always had.
+# =============================================================
+
+set_fleet_tools() {
+  jq --argjson v "$1" '.spec.scope.fleet_tools = $v' "$POD_DIR/.cap-profile.json" > "$POD_DIR/cap.tmp"
+  mv "$POD_DIR/cap.tmp" "$POD_DIR/.cap-profile.json"
+}
+
+@test "fleet_tools: absent or true → the argv of before, byte for byte, the pair appended" {
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  absent="$output"
+  [[ "$absent" == *"--allowedTools Read,Glob,Grep,mcp__fleet__get_work_item,mcp__fleet__submit_result --disallowedTools "* ]]
+  set_fleet_tools true
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == "$absent" ]]
+}
+
+@test "fleet_tools: false → the profile's tools only, no mcp__fleet__ anywhere in the argv" {
+  set_fleet_tools false
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--allowedTools Read,Glob,Grep --disallowedTools web_search,tool_search_internal"* ]]
+  [[ "$output" != *"mcp__fleet__"* ]]
+}
+
+@test "fleet_tools: false with an empty allowedTools (the probe) → no --allowedTools at all" {
+  jq '.spec.scope.allowedTools = [] | .spec.scope.disallowedTools = [] | .spec.scope.fleet_tools = false' \
+    "$POD_DIR/.cap-profile.json" > "$POD_DIR/cap.tmp"
+  mv "$POD_DIR/cap.tmp" "$POD_DIR/.cap-profile.json"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" != *"--allowedTools"* ]]
+  [[ "$output" != *"mcp__fleet__"* ]]
+  [[ "$output" == *"--permission-mode default --disallowedTools  --setting-sources"* ]]
+}
+
+@test "fleet_tools: a value that is not a boolean is REFUSED, never read as true or false" {
+  for v in '"false"' '"true"' '0' '""' '[]'; do
+    set_fleet_tools "$v"
+    run "$SCRIPT" engineer pod-1 "$POD_DIR"
+    [[ "$status" -eq 1 ]]
+    [[ "$output" == *"spec.scope.fleet_tools"*"expected true or false"* ]]
+    [[ "$output" != *"STUB_ARGS"* ]]
+  done
 }
 
 @test "flags: --disallowedTools extracted from the cap-profile JSON" {
@@ -589,58 +736,117 @@ EOF
 }
 
 # =============================================================
-# Standard LCARS header
+# Les skills du catalogue : `--plugin-dir`, et plus aucune coupure de la surface vendor
 # =============================================================
+#
+# Mesure du 2026-11-12 (Claude Code 2.1.321) : une skill montee dans `~/.claude/skills` est au niveau
+# `user`, que `--setting-sources project,local` ne charge pas — `card-revision` etait montee chez
+# starfleet et absente de sa liste. Un repertoire passe par `--plugin-dir` est charge sous n'importe
+# quel `--setting-sources`. Et `/init`, qu'on coupait avec TOUTES les skills par
+# `--disable-slash-commands` des qu'un depot etait au cwd, est refuse au modele par un refus cible
+# dans les settings du pod (`Assets.pod_settings_json/4`, teste cote Elixir) — le flag est retire.
 
-@test "LCARS header: SOURCE/AUTHOR/STARDATE/STATUS present" {
-  grep -q "^# SOURCE:" "$SCRIPT"
-  grep -q "^# AUTHOR:" "$SCRIPT"
-  grep -q "^# STARDATE:" "$SCRIPT"
-  grep -q "^# STATUS:" "$SCRIPT"
+@test "skills : le plugin du catalogue compose par le lanceur sandbox part en --plugin-dir" {
+  mkdir -p "$TMP_BASE/plugin/lcars-catalogue/skills/card-revision"
+  export LCARS_SKILLS_PLUGIN_DIR="$TMP_BASE/plugin/lcars-catalogue"
+  run "$SCRIPT" starfleet pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--plugin-dir $TMP_BASE/plugin/lcars-catalogue "* ]]
 }
 
-# =============================================================
-# Surface vendor — `/init` et les skills sont DANS LE BINAIRE, pas dans un montage
-# =============================================================
-#
-# Mesure du 2026-08-12 : `~/.local` ne porte que `bin/claude`, et le prompt de `/init` est compile
-# dans l'executable. Le mecanisme qui borne tout le reste ici — les droits vivent dans le montage —
-# ne peut structurellement pas l'atteindre ; le seul levier est `--disable-slash-commands`.
-#
-# Le predicat teste est « ce pod a un depot sous la main », PAS « il ne declare aucune skill ». Les
-# deux coincident aujourd'hui (9 roles canon sur 10 ont `skills: []`, et le seul qui en declare une
-# n'entre dans aucun projet), mais coincider n'est pas causer : equiper un producteur d'une skill de
-# catalogue est legitime et rouvrirait `/init` sur le role le plus dangereux, en silence.
-
-@test "vendor: un pod SANS depot au cwd garde sa surface (starfleet, l'arch)" {
+# L'etat d'avant ce rail : un producteur avec un depot ET une skill refusait de demarrer. Il demarre,
+# avec sa skill, et sans que la surface vendor soit coupee.
+@test "skills : un producteur avec un depot au cwd ET une skill demarre, sa skill en --plugin-dir" {
+  mkdir -p "$TMP_BASE/.workspace/.git" "$TMP_BASE/plugin/lcars-catalogue/skills/card-revision"
+  export LCARS_POD_CWD="$TMP_BASE/.workspace" LCARS_SKILLS_PLUGIN_DIR="$TMP_BASE/plugin/lcars-catalogue"
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"--plugin-dir $TMP_BASE/plugin/lcars-catalogue "* ]]
+  [[ "$output" != *"--disable-slash-commands"* ]]
+}
+
+@test "skills : un depot au cwd ne coupe plus la surface vendor — /init est refuse par les settings" {
+  mkdir -p "$TMP_BASE/.workspace/.git"
+  export LCARS_POD_CWD="$TMP_BASE/.workspace"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"STUB_ARGS:"* ]]
+  [[ "$output" != *"--disable-slash-commands"* ]]
+}
+
+# ⚖ capitaine, 2026-10-24 : le siege de la fleet tourne comme la session d'un admin.
+@test "skills : le siege de la fleet n'est pas coupe non plus" {
+  mkdir -p "$TMP_BASE/.workspace/.git"
+  export LCARS_POD_CWD="$TMP_BASE/.workspace" LCARS_SYSTEM_SEAT=1
+  run "$SCRIPT" architect pod-1 "$POD_DIR"
   [[ "$status" -eq 0 ]]
   [[ "$output" != *"--disable-slash-commands"* ]]
 }
 
-@test "vendor: un depot au cwd coupe la surface — c'est la ou /init ferait des degats" {
-  mkdir -p "$POD_DIR/workspace/.git"
-  export LCARS_POD_CWD="$POD_DIR/workspace"
+@test "skills : sans plugin compose, aucun --plugin-dir (les pods sans skill inchanges)" {
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
   [[ "$status" -eq 0 ]]
-  [[ "$output" == *"--disable-slash-commands"* ]]
+  [[ "$output" != *"--plugin-dir"* ]]
 }
 
-@test "vendor: un cwd SANS .git ne coupe rien, meme si LCARS_POD_CWD est pose" {
-  # Le cas de l'arch : son cwd est son propre pod_dir remonte sous le nom du projet, il n'y a
-  # aucun depot dedans. `LCARS_POD_CWD` pose ne prouve donc pas qu'un depot est la.
-  mkdir -p "$POD_DIR/chifoumi"
-  export LCARS_POD_CWD="$POD_DIR/chifoumi"
+@test "skills : une skill laissee dans ~/.claude/skills n'est NI chargee NI un motif de refus" {
+  # Le niveau `user` reste exclu : ce repertoire n'est pas un vehicule, il ne bloque rien non plus.
+  mkdir -p "$TMP_BASE/.workspace/.git" "$POD_DIR/.claude/skills/card-revision"
+  export LCARS_POD_CWD="$TMP_BASE/.workspace"
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
   [[ "$status" -eq 0 ]]
-  [[ "$output" != *"--disable-slash-commands"* ]]
+  [[ "$output" != *"--plugin-dir"* ]]
+  [[ "$output" == *"--setting-sources project,local"* ]]
 }
 
-@test "vendor: depot ET skill montee = REFUS loud (le flag coupe tout, il ne sert pas ce cas)" {
-  mkdir -p "$POD_DIR/workspace/.git" "$POD_DIR/.claude/skills/card-revision"
-  export LCARS_POD_CWD="$POD_DIR/workspace"
+@test "skills : un plugin nomme mais sans skills/ = REFUS loud (decalage projection/lancement)" {
+  export LCARS_SKILLS_PLUGIN_DIR="$TMP_BASE/absent"
   run "$SCRIPT" engineer pod-1 "$POD_DIR"
-  [[ "$status" -ne 0 ]]
-  [[ "$output" == *"card-revision"* ]]
-  [[ "$output" == *"coupe TOUTES les skills"* ]]
+  [[ "$status" -eq 1 ]]
+  [[ "$output" == *"LCARS_SKILLS_PLUGIN_DIR=$TMP_BASE/absent"* ]]
+  [[ "$output" != *"STUB_ARGS:"* ]]
+}
+
+# =============================================================
+# La barre du pod : ce lanceur est l'etage que bwrap_launch et host_launch partagent, il tourne dans
+# le pane de la session — la barre s'y pose une fois pour tous les pods (capitaine, 2026-10-23 : le
+# siege de la fleet, lance par host_launch, avait garde la barre verte de tmux).
+# =============================================================
+
+bar_tmux() { # un tmux qui note ses appels ; BAR_RC, son code de sortie
+  mkdir -p "$TMP_BASE/bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/tmux.calls"\nexit "${BAR_RC:-0}"\n' \
+    "$TMP_BASE" > "$TMP_BASE/bin/tmux"
+  chmod +x "$TMP_BASE/bin/tmux"
+  export PATH="$TMP_BASE/bin:$PATH"
+}
+
+@test "barre : dans une session tmux, la palette du deck est posee sur le pane, avant l'exec" {
+  bar_tmux
+  export TMUX="/tmp/sock,1,0" TMUX_PANE="%3"
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  local calls; calls="$(cat "$TMP_BASE/tmux.calls")"
+  [[ "$calls" == *'set-option -t %3 status-style bg=colour234,fg=colour223'* ]]
+  [[ "$calls" == *'set-option -t %3 status-left-length 48'* ]]
+  [[ "$calls" == *'set-option -w -t %3 window-status-format'* ]]
+  [[ "$calls" == *'#{=/64/…:pane_title}'* ]]
+  [[ "$calls" == *'set-option -t %3 status-right-length 100'* ]]
+  [[ "$output" == *"STUB_ARGS:"* ]]
+}
+
+@test "barre : un tmux qui refuse l'option laisse la barre par defaut — le pod demarre quand meme" {
+  bar_tmux
+  export TMUX="/tmp/sock,1,0" TMUX_PANE="%3" BAR_RC=1
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"STUB_ARGS:"* ]]
+}
+
+@test "barre : hors de tmux, rien n'est tente" {
+  bar_tmux
+  unset TMUX TMUX_PANE
+  run "$SCRIPT" engineer pod-1 "$POD_DIR"
+  [[ "$status" -eq 0 ]]
+  [ ! -e "$TMP_BASE/tmux.calls" ]
 }

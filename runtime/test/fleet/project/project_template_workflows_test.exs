@@ -104,9 +104,142 @@ defmodule Fleet.Project.TemplateWorkflowsTest do
       end
     end
 
+    test "la sonde tourne dans l'image de `ci.yml` — sinon une suite bash y est rouge au témoin",
+         %{
+           wf: wf
+         } do
+      image = fn text ->
+        Regex.scan(~r/^\s+container:\s*(\S+)\s*$/m, text, capture: :all_but_first)
+        |> List.flatten()
+      end
+
+      ci_images = image.(read_wf("ci.yml"))
+
+      assert ci_images != [], "ci.yml ne nomme aucune image — l'instrument mesure le vide"
+      assert image.(wf) == Enum.uniq(ci_images)
+    end
+
+    # Actions interpolates expressions in the WHOLE `run:` text, comments included: one it cannot
+    # read killed the probe before its first line on every project (2026-09-23 → 2026-10-02).
+    test "aucune expression d'Actions hors des affectations `env:` — pas même en commentaire", %{
+      wf: wf
+    } do
+      env_mapping = ~r/^\s*[A-Z_][A-Z0-9_]*:\s*\$\{\{\s*[a-z_.]+\s*\}\}\s*$/
+
+      stray =
+        wf
+        |> String.split("\n")
+        |> Enum.filter(&String.contains?(&1, "${{"))
+        |> Enum.reject(&Regex.match?(env_mapping, &1))
+
+      assert stray == [], "expression(s) hors env: #{inspect(stray)}"
+    end
+
+    test "la commande `## Test` est jouée comme un `run:` de la CI : bash, -eo pipefail", %{
+      wf: wf
+    } do
+      assert wf =~ ~s(bash --noprofile --norc -eo pipefail "$cmd_file")
+      refute wf =~ ~s(sh -e "$cmd_file")
+    end
+
     test "le TÉMOIN existe : une suite déjà rouge rend `inapplicable`, pas `relevant`", %{wf: wf} do
       # Une suite deja rouge doit rendre la mesure inapplicable ; ici on cherche le marqueur.
       assert wf =~ "verdict=inapplicable reason=head-suite-red"
+    end
+  end
+
+  # The template's executed behaviour is proved by ProbePredicateTest; LCARS's copy cannot run
+  # outside its privileged runner, so its agreement with the template is read here, on the text.
+  @lcars_copy "../.gitea/workflows/probe-test-relevance.yml"
+
+  # From the contract's banner to the closing brace of `prereq_unavailable`.
+  defp prereq_block(text) do
+    case Regex.run(~r/^ *# ── LE CONTRAT « PRÉREQUIS INDISPONIBLE ».*?\n *\}\n/ms, text) do
+      [block] -> block
+      nil -> nil
+    end
+  end
+
+  describe "le contrat « prérequis indisponible » — gabarit et copie de LCARS ensemble" do
+    setup do
+      %{
+        copies: %{
+          "gabarit" => read_wf("probe-test-relevance.yml"),
+          "copie de LCARS" => File.cwd!() |> Path.join(@lcars_copy) |> File.read!()
+        }
+      }
+    end
+
+    test "le bloc qui lit le signal est le même, octet pour octet", %{copies: copies} do
+      blocks = Map.new(copies, fn {name, text} -> {name, prereq_block(text)} end)
+
+      for {name, block} <- blocks do
+        assert block =~ "prereq_exit=75", "#{name} : pas de bloc du contrat"
+        assert block =~ "reason=prerequisite-unavailable"
+      end
+
+      assert blocks["gabarit"] == blocks["copie de LCARS"]
+    end
+
+    test "chaque passe lit le signal AVANT de lire un rouge", %{copies: copies} do
+      for {name, text} <- copies,
+          {var, pass} <- [{"witness", "witness"}, {"reverted", "measure"}] do
+        signal = ~s(if [ "$#{var}" -eq "$prereq_exit" ]; then)
+        red = ~s(if [ "$#{var}" -ne 0 ]; then)
+
+        parts = String.split(text, signal, parts: 2)
+        assert length(parts) == 2, "#{name} : la passe #{pass} ne lit pas le signal"
+        [_, after_signal] = parts
+
+        next_line = after_signal |> String.split("\n", parts: 3) |> Enum.at(1) |> String.trim()
+        assert next_line == "prereq_unavailable #{pass}"
+
+        assert String.contains?(after_signal, red), "#{name} : le signal est lu après le rouge"
+      end
+    end
+  end
+
+  # From a block's banner to the line that closes it.
+  defp shared_block(text, banner, last) do
+    case Regex.run(
+           ~r/^ *# ── #{Regex.escape(banner)}.*?\n[^\n]*#{Regex.escape(last)}[^\n]*\n/ms,
+           text
+         ) do
+      [block] -> block
+      nil -> nil
+    end
+  end
+
+  describe "le sceau des faits et la relecture de la sortie — gabarit et copie de LCARS ensemble" do
+    setup do
+      %{
+        copies: %{
+          "gabarit" => read_wf("probe-test-relevance.yml"),
+          "copie de LCARS" => File.cwd!() |> Path.join(@lcars_copy) |> File.read!()
+        }
+      }
+    end
+
+    test "leurs deux blocs sont les mêmes, octet pour octet", %{copies: copies} do
+      for {banner, last} <- [
+            {"LE SCEAU DES FAITS", "seal=${seal}\""},
+            {"LA SORTIE DU CODE DE LA TÊTE", "replay() {"}
+          ] do
+        blocks = Map.new(copies, fn {name, text} -> {name, shared_block(text, banner, last)} end)
+
+        for {name, block} <- blocks, do: assert(block, "#{name} : pas de bloc « #{banner} »")
+        assert blocks["gabarit"] == blocks["copie de LCARS"], banner
+      end
+    end
+
+    test "chaque passe de la suite écrit dans le fichier relu, jamais au journal", %{
+      copies: copies
+    } do
+      for {name, text} <- copies do
+        assert text =~ ~s(run_suite >"$head_out" 2>&1 ; witness=$?\n), name
+        assert text =~ ~s(run_suite >"$head_out" 2>&1 ; reverted=$?\n), name
+        refute text =~ ~r/run_suite ;/, "#{name} : une passe écrit encore au journal"
+      end
     end
   end
 

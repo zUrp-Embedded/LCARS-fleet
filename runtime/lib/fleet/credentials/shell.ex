@@ -4,23 +4,28 @@ defmodule Fleet.Credentials.Shell do
   unbounded waits in bootstrap, pod and poller callers. This common credentials dependency
   keeps bootstrap independent of workflow/spawner compilation.
 
-  Linux setsid -w isolates the command group. Depending on the port driver's initial group,
-  setsid execs in place or forks a child session leader. Teardown looks up a child's group in
-  /proc, then signals that group, -os_pid and os_pid. Retain both paths: port group behaviour
-  differs across environments. The -- separator in kill arguments protects negative targets
-  from option parsing. Killing only the parent can leave credential-bearing helpers running.
+  Linux setsid -w isolates the command in a group of its own, led by a guard shell (setsid
+  execs it in place or forks it, depending on the port driver's initial group; it leads the
+  group either way). The guard ends the group, TERM then KILL, when the port closes: the
+  command ended, the deadline or the output cap closed it, the process waiting for it died, or
+  the node did. A pod killed during a clone takes its clone with it, a script's cleanup trap
+  runs, and nothing left in the group outlives the port. Killing only the parent could leave
+  credential-bearing helpers running. The command reads /dev/null, never the port. A command
+  that vanished or lost its execute bit after resolution is reported by the guard's shell, in
+  the output (`lcars-shell: ...`), with status 126 or 127.
 
-  Teardown is best effort: kill results are ignored, /proc lookup can fail, and descendants
-  that leave the discovered groups may survive. Successful command exit does not trigger
-  group cleanup. This is not process-tree containment or proof that all descendants died.
+  Teardown is asynchronous and best effort: the caller does not wait for proof of death, and
+  descendants that leave the group survive (a daemon makes its own session; a sandbox that does
+  follows its bwrap through --die-with-parent). This is not process-tree containment.
 
   Output does not rearm the deadline. It starts after launch setup; auth resolution and cleanup
   are outside it, and queued port messages can still be handled after it expires. The output cap
   bounds accumulated bytes, not transient chunks, mailbox backlog or total BEAM memory.
 
   git/2 adds ForgeAuth env unless explicitly supplied; run/3 does not. Env pairs modify the
-  inherited environment, so env: [] is not an empty environment. Neither function automatically
-  adds git_safe_config_args/0: callers must compose those flags for pod-writable workspaces.
+  inherited environment, so env: [] is not an empty environment; a pair whose value is false
+  removes that variable from what the command inherits. Neither function automatically
+  adds git_safe_config_args/0: callers compose those flags for every Git of the engine.
   Match result errors explicitly and inspect the exit code even on {:ok, {output, code}}.
   """
 
@@ -35,10 +40,13 @@ defmodule Fleet.Credentials.Shell do
           | {:error, {:exit, term()}}
           | {:error, {:bad_opt, term()}}
 
-  # Caller-composed overrides for hooks, index fsmonitor, SSH command, external diff and global
-  # attributes. These are not a complete Git sandbox: in-tree .gitattributes/filter drivers remain.
-  # PayloadGuard separately rejects payload writes to .git and dangerous filter/diff attributes;
-  # that content check does not validate every pre-existing or git-native workspace.
+  # Caller-composed overrides for hooks, index fsmonitor, SSH command, external diff, global
+  # attributes, commit signing, credential prompts and submodule recursion. These are not a
+  # complete Git sandbox: a repository's own .git/config can still name textconv, filter or
+  # receive-pack commands, which no -c override can list, and the local transport drops -c for the
+  # repository it pushes to. So Git never runs on the host in a repository a pod can write: the
+  # engine reads it through a sandboxed upload-pack or runs Git there in a sandbox that sees only
+  # it (`Fleet.PodRepo`); UntrustedRepo.check/1 is a first refusal before either.
   @git_safe_config_args [
     "-c",
     "core.hooksPath=/dev/null",
@@ -49,13 +57,32 @@ defmodule Fleet.Credentials.Shell do
     "-c",
     "diff.external=",
     "-c",
-    "core.attributesFile=/dev/null"
+    "core.attributesFile=/dev/null",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "core.askPass=",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "submodule.recurse=false",
+    # Replacement objects would let a repository show one history and push another.
+    "-c",
+    "core.useReplaceRefs=false",
+    # No template directory in the clones the engine makes: a host template with symlinked hooks
+    # would make every fresh clone fail its admission check. The trailer hook is installed after.
+    "-c",
+    "init.templateDir="
   ]
 
   @doc """
-  Returns shared -c overrides for system-side Git on pod-writable workspaces.
-  Callers must prepend them; git/2 does not. In-tree filters require separate content controls
-  (see the list's comment and PayloadGuard), not just these config overrides.
+  Returns shared -c overrides for the engine's Git. Callers must prepend them; git/2 does not.
+  They do not cover a pod-written .git/config (textconv, filters, receive-pack): such a
+  repository is never Git's working place on the host (`Fleet.PodRepo`).
   """
   @spec git_safe_config_args() :: [String.t()]
   def git_safe_config_args, do: @git_safe_config_args
@@ -63,8 +90,8 @@ defmodule Fleet.Credentials.Shell do
   @doc """
   Runs Git with merged stdout/stderr. Options are timeout_ms (default #{@default_timeout_ms}),
   max_output_bytes (default #{@default_max_output_bytes}), cd, and env.
-  Timeout/output limits must be positive integers. Timeout/overflow attempts group teardown
-  and returns a typed error; non-zero command exits remain {:ok, {output, code}}.
+  Timeout/output limits must be positive integers. Timeout/overflow closes the port (the guard
+  ends the group) and returns a typed error; non-zero command exits remain {:ok, {output, code}}.
 
   Missing env uses ForgeAuth.git_env/0 (terminal anti-prompt plus optional auth). Supplying env,
   including [], bypasses that default but retains inherited process variables. Default auth
@@ -74,6 +101,17 @@ defmodule Fleet.Credentials.Shell do
   @spec git([String.t()], keyword()) :: result()
   def git(args, opts \\ []) when is_list(args) do
     env = Keyword.get_lazy(opts, :env, &Fleet.Credentials.ForgeAuth.git_env/0)
+
+    # Never a lazy fetch: the engine's partial copies of the forge are filled explicitly
+    # (`Fleet.PodRepo.Fetch`), and a repository that declares one would turn a plain object read
+    # into a transfer run with that repository's configuration.
+    # No template from the host environment either (init.templateDir= is in the safe args, and
+    # GIT_TEMPLATE_DIR would override it). A malformed env stays run/3's typed refusal.
+    env =
+      if is_list(env),
+        do: env ++ [{"GIT_NO_LAZY_FETCH", "1"}, {"GIT_TEMPLATE_DIR", ""}],
+        else: env
+
     run("git", args, Keyword.put(opts, :env, env))
   end
 
@@ -92,35 +130,64 @@ defmodule Fleet.Credentials.Shell do
     end
   end
 
-  # Require setsid rather than silently launching without an isolated group.
+  # The guard's shell by its path, never found through the PATH of the environment.
+  @sh "/bin/sh"
+
+  # Require setsid and the guard's shell rather than silently launching without an isolated group.
   defp resolve_executables(cmd) do
-    case {System.find_executable(cmd), System.find_executable("setsid")} do
-      {nil, _} -> {:error, {:exit, {:enoent, cmd}}}
-      {_exe, nil} -> {:error, {:exit, {:enoent, "setsid"}}}
-      {exe, setsid} -> {:ok, exe, setsid}
+    case {System.find_executable(cmd), System.find_executable("setsid"), File.regular?(@sh)} do
+      {nil, _, _} -> {:error, {:exit, {:enoent, cmd}}}
+      {_exe, nil, _} -> {:error, {:exit, {:enoent, "setsid"}}}
+      {_exe, _, false} -> {:error, {:exit, {:enoent, @sh}}}
+      {exe, setsid, true} -> {:ok, exe, {setsid, @sh}}
     end
   end
 
-  # -w keeps a forking setsid wrapper alive so its child can be discovered for teardown.
-  defp launch(setsid, exe, args, {timeout_ms, max_output_bytes, env, cd}) do
+  # The command runs under a guard shell, leader of the setsid group, in the foreground: an
+  # asynchronous command of a shell without job control would inherit SIGINT and SIGQUIT ignored.
+  # Only the BEAM holds the write end of the port's stdin, and it closes it when the port closes:
+  # the command ended, the caller closed it, the process waiting for it died, or the node did. A
+  # watcher, in the group and deaf to TERM, waits for that end of file, then sends the group TERM
+  # (a script's cleanup trap runs) and KILL a second later; without the second when the guard has
+  # already exited (a normal end, where only leftovers remain). It lives until the port closes, so
+  # a descendant left in the group after the command, or holding its output, does not outlive the
+  # port either. The
+  # command reads /dev/null (nothing is ever written to the port). The guard's own stderr goes to
+  # /dev/null, the command keeps the port's: dash reports a job killed by a signal on its stderr,
+  # and that line would join the command's output. Hence a subshell: dash applies a simple
+  # command's redirections in the parent while it waits, a subshell's in the child. The final
+  # exit keeps the subshell forked, so the guard never becomes the command, whose children the
+  # watcher would then be.
+  @guard """
+  exec 3<&0 0</dev/null 4>&2 2>/dev/null
+  { trap '' TERM
+    while read -r _ <&3; do :; done
+    kill -s TERM -- -$$
+    if kill -0 "$$"; then /bin/sleep 1; fi
+    kill -s KILL -- -$$
+  } >/dev/null 4>&- &
+  exec 3<&-
+  ( exec "$@" ) 2>&4 4>&-
+  exit "$?"
+  """
+
+  # -w keeps a forking setsid wrapper alive until the guard ends: its exit status is the command's.
+  defp launch({setsid, sh}, exe, args, {timeout_ms, max_output_bytes, env, cd}) do
     port_opts =
       [
         :binary,
         :exit_status,
         :stderr_to_stdout,
         :hide,
-        {:args, ["-w", exe | args]},
+        {:args, ["-w", sh, "-c", @guard, "lcars-shell", exe | args]},
         {:env, to_charlist_env(env)}
       ]
       |> maybe_put_cd(cd)
 
     with {:ok, port} <- safe_port_open(setsid, port_opts) do
-      # An already-closed port may have no os_pid but still have data/exit messages to collect.
-      os_pid = os_pid(port)
-
       # Compute once so sparse progress output cannot rearm an idle timeout.
       deadline = System.monotonic_time(:millisecond) + timeout_ms
-      collect(port, os_pid, timeout_ms, deadline, [], 0, max_output_bytes)
+      collect(port, timeout_ms, deadline, [], 0, max_output_bytes)
     end
   end
 
@@ -156,8 +223,10 @@ defmodule Fleet.Credentials.Shell do
 
   defp entier_positif?(v), do: is_integer(v) and v > 0
 
+  # A value is a string, or false to remove the variable from the inherited environment.
   defp paires_de_binaires?(env) do
-    is_list(env) and Enum.all?(env, &match?({k, v} when is_binary(k) and is_binary(v), &1))
+    is_list(env) and
+      Enum.all?(env, &match?({k, v} when is_binary(k) and (is_binary(v) or v == false), &1))
   end
 
   # `Port.open` can still raise (badarg on a malformed spec/opts that slipped past the parse) → keep the
@@ -170,71 +239,9 @@ defmodule Fleet.Credentials.Shell do
     kind, reason -> {:error, {:exit, {:port_open, {kind, reason}}}}
   end
 
-  defp os_pid(port) do
-    case Port.info(port, :os_pid) do
-      {:os_pid, pid} -> pid
-      nil -> nil
-    end
-  end
-
-  # Find a direct child's group, needed when setsid forks a session leader. /proc reads
-  # race with process exits; nil also means unreadable data, not proof that no child exists.
-  # In the forked case, -os_pid alone cannot replace a failed child-group lookup.
-  defp child_pgid(parent_os_pid) do
-    with {:ok, entries} <- File.ls("/proc"),
-         child when is_binary(child) <- find_child(entries, parent_os_pid),
-         {:ok, pgid} <- read_pgrp(child) do
-      pgid
-    else
-      _ -> nil
-    end
-  end
-
-  defp find_child(entries, parent_os_pid) do
-    parent = to_string(parent_os_pid)
-
-    Enum.find_value(entries, fn entry ->
-      if pid_dir?(entry) and ppid_of(entry) == parent, do: entry, else: nil
-    end)
-  end
-
-  defp pid_dir?(entry), do: Regex.match?(~r/^\d+$/, entry)
-
-  defp ppid_of(pid), do: stat_field(pid, 1)
-
-  defp read_pgrp(pid) do
-    case stat_field(pid, 2) do
-      nil ->
-        :error
-
-      s ->
-        case Integer.parse(s) do
-          {n, _} -> {:ok, n}
-          :error -> :error
-        end
-    end
-  end
-
-  # Linux stat fields after the last ')' are state, ppid, pgrp, ...; comm may contain
-  # spaces and parentheses, so splitting earlier would read the wrong process group.
-  defp stat_field(pid, index) do
-    case File.read("/proc/#{pid}/stat") do
-      {:ok, stat} ->
-        stat
-        |> String.split(")")
-        |> List.last()
-        |> String.trim()
-        |> String.split(" ")
-        |> Enum.at(index)
-
-      _ ->
-        nil
-    end
-  end
-
   # Absolute remaining wait, not a fresh idle interval. Even after 0, receive handles matching
   # queued messages first, so a busy mailbox can delay timeout or deliver a late exit_status.
-  defp collect(port, os_pid, timeout_ms, deadline, acc, bytes, max_bytes) do
+  defp collect(port, timeout_ms, deadline, acc, bytes, max_bytes) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
@@ -243,62 +250,37 @@ defmodule Fleet.Credentials.Shell do
         bytes = bytes + byte_size(data)
 
         if bytes > max_bytes do
-          terminate(port, os_pid)
+          safe_close(port)
           {:error, {:output_overflow, bytes, max_bytes}}
         else
-          collect(port, os_pid, timeout_ms, deadline, [data | acc], bytes, max_bytes)
+          collect(port, timeout_ms, deadline, [data | acc], bytes, max_bytes)
         end
 
       {^port, {:exit_status, code}} ->
         {:ok, {acc |> Enum.reverse() |> IO.iodata_to_binary(), code}}
     after
       remaining ->
-        terminate(port, os_pid)
+        safe_close(port)
         {:error, {:timeout, timeout_ms}}
     end
   end
 
-  # Try group/PID signals then close the port, without waiting for proof of death. Command
-  # return statuses are ignored; a failure to launch kill can raise before safe_close is reached.
-  defp terminate(port, os_pid) do
-    _ = kill_scope(os_pid)
-    safe_close(port)
-  end
-
-  # Cover both setsid shapes: child session group when forked, os_pid group when exec'd
-  # in place, then the wrapper PID. In the exec case the command may also have children;
-  # their discovery does not remove the need to signal -os_pid. Nil means no known PID to signal.
-  defp kill_scope(nil), do: :ok
-
-  defp kill_scope(os_pid) do
-    _ =
-      case child_pgid(os_pid) do
-        pgid when is_integer(pgid) -> kill_group(pgid)
-        nil -> :ok
-      end
-
-    _ = kill_group(os_pid)
-    kill_pid(os_pid)
-  end
-
-  # -- makes the negative PGID a target rather than a kill option.
-  defp kill_group(pgid) do
-    System.cmd("kill", ["-s", "KILL", "--", "-#{pgid}"], stderr_to_stdout: true)
-  end
-
-  defp kill_pid(pid) do
-    System.cmd("kill", ["-s", "KILL", "--", to_string(pid)], stderr_to_stdout: true)
-  end
-
+  # Closing the port is the teardown: the guard's watcher sees end of file and ends the group,
+  # TERM then KILL, without the caller waiting for proof of death. No pid is signalled from
+  # here, so none that the system may have reused since.
   defp safe_close(port) do
     if Port.info(port), do: Port.close(port)
   rescue
     ArgumentError -> :ok
   end
 
-  # Port env pairs use charlists; the public API accepts binaries.
+  # Port env pairs use charlists; the public API accepts binaries. false stays false: the port
+  # removes that variable.
   defp to_charlist_env(env) do
-    Enum.map(env, fn {k, v} -> {to_charlist(k), to_charlist(v)} end)
+    Enum.map(env, fn
+      {k, false} -> {to_charlist(k), false}
+      {k, v} -> {to_charlist(k), to_charlist(v)}
+    end)
   end
 
   defp maybe_put_cd(opts, nil), do: opts

@@ -18,7 +18,7 @@ defmodule Fleet.Project.IncidentsTest do
   test "op \"card\" → project.card_failed, source :project, le dépôt en sujet" do
     assert :ok =
              Incidents.emit("card", "fleet/demo", :declared_card_unloadable,
-               reason_detail: "standard-qa: not found"
+               reason_detail: "carte-disparue: not found"
              )
 
     assert_receive %Fleet.Event{
@@ -28,7 +28,7 @@ defmodule Fleet.Project.IncidentsTest do
       payload: %{
         "repo" => "fleet/demo",
         "reason" => "declared_card_unloadable",
-        "reason_detail" => "standard-qa: not found"
+        "reason_detail" => "carte-disparue: not found"
       }
     }
   end

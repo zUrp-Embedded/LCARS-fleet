@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-# SOURCE: runtime/services/lcars_socket.py
-# AUTHOR: bob
-# STARDATE: 2026-08-25
-# STATUS: PROTO-V2 — le cycle de vie d'une socket unix de service, ecrit UNE fois
+# PROTO-V2 — le cycle de vie d'une socket unix de service, ecrit UNE fois
 #
 # Un process UNIQUE qui ecouterait toutes les sockets retomberait sur un seul uid, donc une seule
 # CLASSE DE CONFIANCE : c'est le CYCLE DE VIE qui se partage, pas le process.
@@ -26,8 +23,10 @@ def bind(path, group, mode=0o660, backlog=8, prefix="lcars"):
     Une socket unix qui ecoute, prete a `accept()`.
 
     ⚠ L'ACL DE LA SOCKET NE PORTE AUCUNE AUTORISATION. Elle borne qui peut FRAPPER ; qui a le droit
-    se decide par `SO_PEERCRED` puis par une question a la forge. Confondre les deux serait refaire
-    exactement le defaut que cette regle retire — une decision prise en lisant une projection.
+    se decide par `SO_PEERCRED` puis par la regle de la porte — une question a la forge pour
+    l'adminite, l'appartenance au groupe (relue dans la base, au login que le noyau nomme) pour les
+    portes d'un humain de la fleet. Le mode d'un fichier n'en decide jamais : on ne prend pas une
+    decision en lisant une ACL.
 
     Le `chown` n'est PAS conditionne sur root : le service POSSEDE la socket qu'il vient de creer,
     et POSIX laisse un proprietaire donner son fichier a un groupe DONT IL EST MEMBRE. Un temoin,

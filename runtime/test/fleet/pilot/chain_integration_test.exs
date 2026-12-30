@@ -212,7 +212,7 @@ defmodule Fleet.Pilot.ChainIntegrationTest do
 
   # Wrapper (modules call ForgeClient.f/arity; the sim pid lives in the pdict).
   defmodule SimForge do
-    # A0 — clean PR by default: the seal reads the conflict signal, 0 marks -> method "rebase".
+    # No conflict-round marker on any PR of this chain.
     def count_comments_marked(_repo, _n, _prefix, _opts), do: {:ok, 0}
 
     def put(pid), do: Process.put(:sim, pid)
@@ -225,6 +225,8 @@ defmodule Fleet.Pilot.ChainIntegrationTest do
     def post_comment(r, n, b, o), do: Sim.post_comment(p(), r, n, b, o)
     def post_route(r, n, pi, st, o), do: Sim.post_route(p(), r, n, pi, st, o)
     def get_route(r, n, o), do: Sim.get_route(p(), r, n, o)
+    # The fleet writes every label of this simulation.
+    def system_route(r, n, o), do: Sim.get_route(p(), r, n, o)
     def set_stage(r, n, st, o), do: Sim.set_stage(p(), r, n, st, o)
     def close_issue(r, n, o), do: Sim.close_issue(p(), r, n, o)
     def get_predecessor_result(r, n, o), do: Sim.get_predecessor_result(p(), r, n, o)

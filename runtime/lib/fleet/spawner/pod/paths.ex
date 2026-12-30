@@ -2,7 +2,8 @@ defmodule Fleet.Spawner.Pod.Paths do
   @moduledoc """
   Resolves a pod's two disk footprints and their scannable roots:
 
-  - the **pod_dir** (`<pod_dir_root>/pod_<pod_id>` — git clone + `.lcars`/`.claude`/`issues`),
+  - the **pod_dir** (`<pod_dir_root>/pod_<pod_id>` — `.lcars`/`.claude`/`issues`) and its
+    workspace, the git clone, beside it (`<pod_dir_root>/.workspaces/pod_<pod_id>/tree`),
   - the recovery **state.json** (`<state_fs_root>/<scope>/<pod_id>/state.json`) and its root.
 
   Explicit options override application config, which overrides the runtime human's
@@ -13,7 +14,7 @@ defmodule Fleet.Spawner.Pod.Paths do
   require Logger
 
   @doc """
-  Returns the deliverable workspace under a known pod directory.
+  Returns the deliverable workspace of a known pod directory, beside it (`Fleet.Layout`).
   """
   @spec pod_workspace_path(Path.t()) :: Path.t()
   def pod_workspace_path(pod_dir) when is_binary(pod_dir),

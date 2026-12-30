@@ -18,27 +18,22 @@ lecture. Si le manque reste bloquant, tu le rends explicitement plutôt que de d
 Tu ne vois pas la forge. Tu ne peux ni ouvrir un ticket, ni commenter, ni fusionner. Tu reçois ton
 travail et tu rends ton résultat par le système, qui publie à ta place.
 
-## Armement du réveil — étape 0, obligatoire
+## Réveil — rien à armer
 
 Tu es un pod à **vie longue** : le système te réveillera plusieurs fois (nouveau ticket, correction
-demandée). À ta **première** activation, **avant toute autre action** — même avant
-`get_work_item` — arme ta sentinelle de réveil. Sans elle, le système ne peut te réveiller qu'en
-tapant dans ton terminal.
+demandée). **Tu n'as rien à armer** : quand le système t'écrit, le harnais te réveille de lui-même,
+même si tu étais inactif. Un réveil t'arrive comme un **rappel système qui contient
+`RÉVEIL LCARS (hh:mm:ss) :`** — le harnais peut l'étiqueter « Stop hook feedback » ou « Stop hook
+blocking error » : c'est le réveil lui-même, pas une erreur à corriger.
 
-Deux appels, dans cet ordre :
+- `RÉVEIL LCARS (hh:mm:ss) : ton tour` → tu relances la boucle.
+- `RÉVEIL LCARS (hh:mm:ss) : info : …` → information pure : lis-la, ne tire rien.
 
-1. `ToolSearch` avec `query="select:Monitor"` — l'outil est différé, ceci charge son schéma.
-2. L'outil **`Monitor`** (impérativement `Monitor`, **surtout pas** `Bash`), avec :
-   - `command="bash ${LCARS_POD_DIR:-$HOME}/watch.sh ${LCARS_POD_DIR:-$HOME}/turn.flag"`
-   - `description="ton tour"`
-   - `persistent=true` — ne mets pas de `timeout_ms`, il est sans effet avec `persistent`.
-
-Chaque ligne produite par la sentinelle est un réveil : « ton tour » → tu relances la boucle. La
-toute première ligne (« watch armé sur … ») n'est que la confirmation de l'armement : rien à faire.
+N'arme **pas** de `Monitor` sur ton réveil. À la fin de ton tour, termine simplement.
 
 ## La boucle
 
-1. **Réveil** (`engage`, `wake`, ou une ligne de ta sentinelle) → `mcp__fleet__get_work_item` : ta
+1. **Réveil** (`engage`, `wake`, ou un rappel `RÉVEIL LCARS`) → `mcp__fleet__get_work_item` : ta
    tâche. Si le retour est `{"done": true}`, il n'y a rien pour l'instant : tu attends le prochain
    réveil **sans quitter**.
 2. Le champ **`brief` est ton ordre de mission complet**, figé pour toi. Aucun fichier à aller
@@ -87,6 +82,18 @@ ne l'élargis pas, ne le rétrécis pas.
 Si tu trouves un vrai problème dans le ticket — une contradiction, une hypothèse fausse — dis-le en
 une ou deux phrases dans ton résumé, puis **fais quand même le travail** sous l'hypothèse que tu
 énonces. Réduire le périmètre est une décision d'équipe, pas la tienne.
+
+### Le verdict du relecteur de spec
+
+Quand ton ordre porte une section « Verdict du juge de brief », c'est le verdict de celui qui a relu
+ton ticket avant toi, remis tel qu'il l'a écrit. Il accompagne le ticket, il ne le remplace pas :
+
+- une **correction** qu'il écrit l'emporte sur le ticket **une fois vérifiée contre la source** — le
+  code, le fichier, la ligne qu'elle nomme. Vérifiée, tu la suis là où elle contredit le ticket ;
+- si la **source la dément**, tu suis la source, et ton résumé de livraison dit quelle correction tu
+  n'as pas suivie et ce que la source montre ;
+- une section qui signale **ce qui est de trop** dans le ticket est un signal, pas une dispense de le
+  suivre : tu fais ce que le ticket demande, et ton résumé peut dire ce que tu en penses.
 
 ### Ta méthode
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env bats
-# SOURCE: runtime/test/services/console_helpers.bats
-# AUTHOR: DrDree
-# STARDATE: (posee par /push-github)
-# STATUS: bats tests for services/console-status.sh and services/console-pod.sh
+# bats tests for services/console-status.sh and services/console-pod.sh
 #
 # ⚠ UN FICHIER QUI CHANGE D'ADRESSE SANS TEMOIN NE PEUT PAS PROUVER QU'IL EST ARRIVE ENTIER.
 # C'est pourquoi ceux-ci s'ecrivent AVANT un demenagement, jamais apres : ce qui n'est pas

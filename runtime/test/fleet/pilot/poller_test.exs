@@ -4,8 +4,10 @@ defmodule Fleet.Pilot.PollerTest do
   # Serialized because this file changes global onboarding, lease and fixture settings.
   # Restoring them after a test does not isolate readers during it.
 
+  alias Fleet.CapProfile.Image
   alias Fleet.Forge.PayloadFixture
   alias Fleet.Pilot.Poller
+  alias Fleet.Test.Barrier
 
   import Fleet.Pilot.PollerBench
 
@@ -17,6 +19,14 @@ defmodule Fleet.Pilot.PollerTest do
     StepStubSpawner,
     StepStubWorkflowMapLoader
   }
+
+  # Every tick resolves roles by capability; without a published image each resolution reparses
+  # the whole profile catalogue, which production never does. The disk regime is restored even
+  # when a test fails: the withdrawal is registered before the publication.
+  setup_all do
+    on_exit(&Image.unpublish/0)
+    Image.publish!()
+  end
 
   defmodule RaisingWorkflowMapLoader do
     def load!(name), do: raise("workflow_map #{name} not found (removed from the catalog)")
@@ -258,6 +268,30 @@ defmodule Fleet.Pilot.PollerTest do
       # Observe the queue call as well as its log.
       assert_received {:arch_enqueue, _pod_id, _attrs}
       assert log =~ "mandate lordzurp/lcars-test#42 enqueued (arch was free)"
+
+      GenServer.stop(pid)
+    end
+
+    # The net reads the wait's kind on the same listing: a brief sent back is offered as a rewrite.
+    test "awaits-arch + its redirect kind → the net offers a REWRITE mandate, not an arbitration" do
+      issue =
+        PayloadFixture.issue(
+          number: 42,
+          body: "x",
+          label_names: ["lcars-awaits-arch", "lcars-awaits-arch-redirect"],
+          assignee_logins: ["lordzurp"]
+        )
+
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :_test_arch_pid, self())
+      {name, pid} = start_entry_poller({:ok, [issue]}, %{}, task_queue: ArchFreeTQ)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        for _ <- 1..2, do: Poller.force_poll(name)
+      end)
+
+      assert_received {:arch_enqueue, _pod_id, attrs}
+      assert attrs.brief =~ "Le juge du brief renvoie l'issue `#42`"
+      refute attrs.brief =~ "Arbitrage requis"
 
       GenServer.stop(pid)
     end
@@ -660,6 +694,7 @@ defmodule Fleet.Pilot.PollerTest do
         )
 
       send(pid, :poll)
+      Barrier.settle(pid)
       stats = Poller.stats(pid)
       assert stats.err_streak >= 1, "une org illisible doit compter comme un echec de tick"
       assert stats.orgs == ["bonne", "cassee"]
@@ -690,7 +725,7 @@ defmodule Fleet.Pilot.PollerTest do
       _ =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       stats = Poller.stats(pid)
@@ -707,13 +742,13 @@ defmodule Fleet.Pilot.PollerTest do
       premier =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       second =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       assert premier =~ "does NOT exist on the forge"
@@ -1454,7 +1489,7 @@ defmodule Fleet.Pilot.PollerTest do
       gone =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       assert gone =~ "does NOT exist on the forge"
@@ -1465,7 +1500,7 @@ defmodule Fleet.Pilot.PollerTest do
       back =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       assert back =~ "now exists on the forge"
@@ -1475,7 +1510,7 @@ defmodule Fleet.Pilot.PollerTest do
       again =
         ExUnit.CaptureLog.capture_log(fn ->
           send(pid, :poll)
-          Poller.stats(pid)
+          Barrier.settle(pid)
         end)
 
       refute again =~ "now exists on the forge", "a return is said once, like an absence"
@@ -1529,6 +1564,58 @@ defmodule Fleet.Pilot.PollerTest do
       orgs = orgs_of([])
       assert orgs == Fleet.Catalogue.installed_names()
       refute orgs == [], "a catalogue whose manifest lost its name would empty BOTH sides"
+    end
+
+    # Bench 2004: the fleet booted 25 s before `lcars catalogue install web-demo` laid its material;
+    # the poller kept its boot-time list and never scanned web-demo, so the first ticket never left.
+    @tag :tmp_dir
+    test "without an explicit scope, a catalogue installed after boot is scanned at the next cycle",
+         %{tmp_dir: dir} do
+      Fleet.TestEnv.restore_env_on_exit(:lcars_fleet, :pilot_fleet_org)
+      Application.delete_env(:lcars_fleet, :pilot_fleet_org)
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :catalogue_install_dirs, [dir])
+
+      {:ok, pid} =
+        Poller.start_link(
+          name: :"P_late_#{System.unique_integer([:positive])}",
+          human: "h",
+          interval_ms: 60_000,
+          forge_client: QuietForge,
+          loader: fn -> %{} end
+        )
+
+      refute "tard" in Poller.stats(pid).orgs
+
+      File.mkdir_p!(Path.join(dir, "tard"))
+      File.write!(Path.join([dir, "tard", "catalogue.yaml"]), "api_version: 1\nname: tard\n")
+
+      log = ExUnit.CaptureLog.capture_log(fn -> Poller.force_poll(pid) end)
+
+      assert "tard" in Poller.stats(pid).orgs
+      assert log =~ ~s(catalogue "tard" installed)
+      GenServer.stop(pid)
+    end
+
+    @tag :tmp_dir
+    test "an explicit scope stays fixed when a catalogue is installed", %{tmp_dir: dir} do
+      Fleet.TestEnv.put_env_restoring(:lcars_fleet, :catalogue_install_dirs, [dir])
+
+      {:ok, pid} =
+        Poller.start_link(
+          name: :"P_fixed_#{System.unique_integer([:positive])}",
+          human: "h",
+          interval_ms: 60_000,
+          forge_client: QuietForge,
+          loader: fn -> %{} end,
+          orgs: ["a"]
+        )
+
+      File.mkdir_p!(Path.join(dir, "tard"))
+      File.write!(Path.join([dir, "tard", "catalogue.yaml"]), "api_version: 1\nname: tard\n")
+      Poller.force_poll(pid)
+
+      assert Poller.stats(pid).orgs == ["a"]
+      GenServer.stop(pid)
     end
   end
 end
