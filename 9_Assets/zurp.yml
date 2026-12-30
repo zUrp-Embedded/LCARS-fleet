@@ -3,12 +3,7 @@ section: tools
 status: released
 kinds: [software]
 
-tagline:
-  en: Runs Claude Code agents on your machine and checks their work before merging it.
-  fr: Fait travailler des agents Claude Code sur votre machine, et contrôle leur travail avant de le fusionner.
-slogan:
-  en: Firmware-as-a-Service
-  fr: Firmware-as-a-Service
+tagline: Firmware-as-a-Service
 category:
   en: Coding agent fleet controller
   fr: Contrôleur de flotte d'agents de codage
