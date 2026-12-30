@@ -32,31 +32,27 @@ Une demande utile contient quatre choses.
 
 | Élément | Exemple |
 |---|---|
-| Résultat | « La commande `export` produit un fichier CSV. » |
-| Raison | « Le tableur du client ne lit pas le JSON. » |
-| Critère de fin | « Un fichier de 10 000 lignes s'ouvre sans erreur. » |
-| Limite | « On ne touche pas au format JSON existant. » |
+| Résultat | « Le ventilateur démarre quand le radiateur dépasse 45 °C. » |
+| Raison | « Le régulateur chauffe trop dans son boîtier. » |
+| Critère de fin | « Il démarre à 45 °C et s'arrête sous 38 °C, sans oscillation. » |
+| Limite | « On garde le brochage et la carte électronique. » |
 
 Un ticket porte un seul résultat. L'architecte écrit le ticket et vous dit son numéro.
 
 ## 5. États d'un ticket
 
-L'état se lit dans les labels de l'issue, sur la forge.
+L'état se lit dans les étiquettes du ticket, sur la forge. Trois demandent une action.
 
-| Label | Signification | À faire |
+| Étiquette | Signification | À faire |
 |---|---|---|
-| `lcars-in-flight` | un agent travaille | rien |
-| `wait/ci` | la CI tourne | rien |
-| `wait/depends` | un autre ticket doit finir avant | rien |
-| `wait/capacity`, `wait/role` | trop de tickets, ou agent occupé | rien |
-| `stage/review` | les juges examinent | rien |
 | `lcars-awaits-arch` | une décision est attendue | parler à l'architecte |
 | `lcars-awaits-toolchain` | un outil est à installer | approuver ou refuser la demande |
-| `stage/merged` | livré | relire si vous voulez |
-| `stage/explored` | exploration finie, gardée sur sa branche | lire la note de résultat |
-| `stage/retired` | abandonné ou remplacé | rien |
+| `stage/explored` | un essai est terminé | lire la note de résultat |
 
-Les avis des juges sont des reviews de la pull request. Vous pouvez y ajouter la vôtre.
+Toutes les autres suivent l'avancement : il n'y a rien à faire. Leur liste :
+[architecture](../../docs/architecture.fr.md), § 5.
+
+Les avis des juges sont dans la pull request. Vous pouvez y ajouter le vôtre.
 
 ## 6. Quand la fleet s'arrête sur un ticket
 

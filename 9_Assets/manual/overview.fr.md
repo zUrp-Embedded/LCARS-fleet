@@ -10,7 +10,34 @@ le fusionner.
 | Lieu | votre machine, votre forge Gitea |
 | Agents | Claude Code, sur votre compte Anthropic |
 
-## 2. Schéma fonctionnel
+## 2. Différence avec un agent seul
+
+| Un agent seul peut | Ici | Limite |
+|---|---|---|
+| casser une fonction qui marchait | la CI rejoue les tests du projet avant la fusion | il faut des tests |
+| annoncer un test qu'il n'a pas joué | un juge vérifie les preuves, et peut faire rejouer les tests sans le changement | il faut des tests |
+| modifier ce qu'on ne lui a pas demandé | un juge compare le résultat à la demande | c'est un jugement, pas un verrou |
+| oublier une décision d'une session passée | les décisions sont écrites dans les tickets et les notes du projet | ce qui n'est pas dit n'est pas écrit |
+
+En contrepartie, un ticket demande plus de temps et plus de jetons qu'un agent seul.
+
+## 3. Vocabulaire
+
+Ces mots suffisent pour se servir de LCARS-fleet.
+
+| Mot | Sens |
+|---|---|
+| Forge | le site web, installé chez vous, qui garde le code et l'historique ; l'équivalent de GitHub |
+| Ticket | un travail à faire, écrit par l'architecte d'après votre demande |
+| Pull request | le travail terminé, présenté pour contrôle avant d'entrer dans le projet |
+| CI | la compilation et les tests, lancés automatiquement |
+| Runner | le programme qui exécute la CI sur votre machine |
+| Carte | la liste des contrôles que suit un ticket |
+| Architecte | l'agent à qui vous parlez |
+
+Le reste se lit dans [la documentation du code](../../docs/architecture.fr.md), sans obligation.
+
+## 4. Schéma fonctionnel
 
 ```
           demande                 ticket
@@ -40,7 +67,7 @@ Ce parcours est celui d'une carte. Une carte fixe les étapes, les juges et la C
 documentation, exploration, notes de travail. Elles n'ont pas de juge. Vous choisissez la carte du projet à
 sa création.
 
-## 3. Caractéristiques de fonctionnement
+## 5. Caractéristiques de fonctionnement
 
 | Paramètre | Min | Typ | Max | Unité |
 |---|---:|---:|---:|---|
@@ -54,7 +81,7 @@ projets, relevés le 30/12/2026 sur une machine.
 
 n.c. : non caractérisé. La consommation est imputée à votre compte Anthropic.
 
-## 4. Garanties
+## 6. Garanties
 
 | Propriété | Mécanisme |
 |---|---|
@@ -66,7 +93,7 @@ n.c. : non caractérisé. La consommation est imputée à votre compte Anthropic
 
 (1) Sauf l'architecte du projet `lcars-fleet`, le code de la fleet elle-même : [isolation](../../docs/isolation.fr.md).
 
-## 5. Valeurs limites
+## 7. Valeurs limites
 
 Au-delà, le comportement n'est pas garanti.
 
@@ -79,14 +106,15 @@ Au-delà, le comportement n'est pas garanti.
 
 Les agents peuvent joindre internet et votre réseau local, et lire le login Claude qu'ils utilisent.
 
-## 6. Ce qu'il ne fait pas
+## 8. Ce qu'il ne fait pas
 
 - Il ne garantit pas un code sans défaut. Sur une carte avec juges, d'autres agents que l'auteur l'ont jugé.
 - Il ne fonctionne qu'avec Claude Code et Gitea.
 - Il ne s'installe pas directement sous Windows ou macOS. Windows passe par WSL 2.
 
-## 7. Suite
+## 9. Suite
 
+- [Exemple : un ticket réel, du début à la fin](example.fr.md)
 - [Installation](setup.fr.md)
 - [Utilisation](usage.fr.md)
 - [Le code et sa documentation](../../README.fr.md)

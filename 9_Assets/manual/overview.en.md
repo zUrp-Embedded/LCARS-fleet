@@ -9,7 +9,34 @@ LCARS-fleet puts Claude Code agents to work on your projects, and checks their w
 | Place | your machine, your Gitea forge |
 | Agents | Claude Code, on your Anthropic account |
 
-## 2. Functional diagram
+## 2. Difference with a single agent
+
+| A single agent may | Here | Limit |
+|---|---|---|
+| break a function that worked | the CI runs the tests of the project again before the merge | tests are needed |
+| announce a test it did not run | a judge checks the evidence, and can have the tests run again without the change | tests are needed |
+| modify what it was not asked to | a judge compares the result with the request | it is a judgement, not a lock |
+| forget a decision of a past session | decisions are written in the tickets and the notes of the project | what is not said is not written |
+
+In return, a ticket takes more time and more tokens than a single agent.
+
+## 3. Vocabulary
+
+These words are enough to use LCARS-fleet.
+
+| Word | Meaning |
+|---|---|
+| Forge | the website, installed at your place, that keeps the code and its history; the equivalent of GitHub |
+| Ticket | a piece of work to do, written by the architect from your request |
+| Pull request | the finished work, presented for checking before it enters the project |
+| CI | the build and the tests, started automatically |
+| Runner | the program that runs the CI on your machine |
+| Card | the list of checks a ticket goes through |
+| Architect | the agent you talk to |
+
+The rest is in [the documentation of the code](../../docs/architecture.md), with no obligation.
+
+## 4. Functional diagram
 
 ```
           request                 ticket
@@ -39,7 +66,7 @@ This path is that of one card. A card sets the steps, the judges and the CI. Oth
 documentation, exploration, working notes. They have no judge. You choose the project's card when it is
 created.
 
-## 3. Operating characteristics
+## 5. Operating characteristics
 
 | Parameter | Min | Typ | Max | Unit |
 |---|---:|---:|---:|---|
@@ -53,7 +80,7 @@ read on 2026-12-30 on one machine.
 
 n.c.: not characterized. The consumption is charged to your Anthropic account.
 
-## 4. Guarantees
+## 6. Guarantees
 
 | Property | Mechanism |
 |---|---|
@@ -65,7 +92,7 @@ n.c.: not characterized. The consumption is charged to your Anthropic account.
 
 (1) Except the architect of the `lcars-fleet` project, the code of the fleet itself: [isolation](../../docs/isolation.md).
 
-## 5. Limiting values
+## 7. Limiting values
 
 Beyond these, behaviour is not guaranteed.
 
@@ -78,14 +105,15 @@ Beyond these, behaviour is not guaranteed.
 
 The agents can reach the internet and your local network, and read the Claude login they use.
 
-## 6. What it does not do
+## 8. What it does not do
 
 - It does not guarantee code without defects. On a card with judges, agents other than the author judged it.
 - It works only with Claude Code and Gitea.
 - It does not install directly on Windows or macOS. Windows goes through WSL 2.
 
-## 7. Next
+## 9. Next
 
+- [Example: a real ticket, from start to finish](example.en.md)
 - [Installation](setup.en.md)
 - [Use](usage.en.md)
 - [The code and its documentation](../../README.md)

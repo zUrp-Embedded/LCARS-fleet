@@ -32,31 +32,27 @@ A useful request contains four things.
 
 | Item | Example |
 |---|---|
-| Result | "The `export` command produces a CSV file." |
-| Reason | "The customer's spreadsheet does not read JSON." |
-| Completion criterion | "A file of 10,000 lines opens without error." |
-| Limit | "The existing JSON format is not touched." |
+| Result | "The fan starts when the heatsink exceeds 45 °C." |
+| Reason | "The regulator overheats in its enclosure." |
+| Completion criterion | "It starts at 45 °C and stops below 38 °C, without oscillation." |
+| Limit | "We keep the pinout and the circuit board." |
 
 A ticket carries a single result. The architect writes the ticket and tells you its number.
 
 ## 5. States of a ticket
 
-The state is read in the labels of the issue, on the forge.
+The state is read in the labels of the ticket, on the forge. Three require an action.
 
 | Label | Meaning | To do |
 |---|---|---|
-| `lcars-in-flight` | an agent is working | nothing |
-| `wait/ci` | the CI is running | nothing |
-| `wait/depends` | another ticket must finish first | nothing |
-| `wait/capacity`, `wait/role` | too many tickets, or agent busy | nothing |
-| `stage/review` | the judges are examining | nothing |
 | `lcars-awaits-arch` | a decision is expected | talk to the architect |
 | `lcars-awaits-toolchain` | a tool is to be installed | approve or refuse the request |
-| `stage/merged` | delivered | review it if you wish |
-| `stage/explored` | exploration finished, kept on its branch | read the result note |
-| `stage/retired` | abandoned or replaced | nothing |
+| `stage/explored` | a trial is finished | read the result note |
 
-The judges' opinions are reviews of the pull request. You can add your own.
+All the others follow the progress: there is nothing to do. Their list:
+[architecture](../../docs/architecture.md), § 5.
+
+The opinions of the judges are in the pull request. You can add yours.
 
 ## 6. When the fleet stops on a ticket
 
