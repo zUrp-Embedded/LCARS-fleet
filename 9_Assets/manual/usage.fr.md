@@ -91,8 +91,7 @@ Les commandes `deploy/…` se lancent depuis le dossier d'[installation](setup.f
 
 | Réf. | Défaut | Contournement |
 |---|---|---|
-| E1 | v0.9-beta8 : `lcars catalogue install` échoue | corrigé dans le code du dépôt ; les catalogues livrés n'en dépendent pas |
-| E2 | les agents peuvent joindre internet et le réseau local | réseau de confiance, machine dédiée |
+| E1 | les agents peuvent joindre internet et le réseau local | réseau de confiance, machine dédiée |
 
 La liste complète est au paragraphe « Errata » du [README](../../README.fr.md).
 

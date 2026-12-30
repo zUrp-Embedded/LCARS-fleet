@@ -6,7 +6,7 @@ Bureau des mesures, zUrp Embedded. Certificat délivré le 30/12/2026 à 01:28 U
 
 ## 1. Objet
 
-| | |
+| Élément | Valeur |
 |---|---|
 | Instrument | LCARS-fleet, commit `8dceb81ac` |
 | Grandeur certifiée | chauffage d'un bureau individuel |

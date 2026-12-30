@@ -4,7 +4,7 @@
 
 English · [Français](README.fr.md)
 
-`Rev. 0.9-beta` · `Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
+`Rev. 0.99-beta` · `Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
 
 ## 1. Description
 
@@ -118,7 +118,7 @@ mix test
 |---|---|---|
 | E1 | The proxy filters nothing for the shipped roles: their profile declares `network: open`. An agent can reach the internet, the local network and the ports of the machine. | Declare `network: egress` and `egress_hosts` in the role's profile: [docs/isolation.md](docs/isolation.md). |
 | E2 | The bench (`--bench`) uses fixed, public passwords. | Do not expose it outside the local network. |
-| E3 | The latest packaged version, v0.9-beta8, is older than this code, and exists for x86_64 only. | Install from a clone: [docs/building.md](docs/building.md). |
+| E3 | The published installer exists for x86_64 only. | On aarch64, install from a clone: [docs/building.md](docs/building.md). |
 | E4 | The architect of the `lcars-fleet` project, which the installer creates, runs outside the sandbox, with the rights of the account. | Install on a dedicated machine: [docs/isolation.md](docs/isolation.md). |
 
 ## 9. Related documents

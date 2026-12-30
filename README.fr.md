@@ -4,7 +4,7 @@
 
 [English](README.md) · Français
 
-`Rév. 0.9-beta` · `Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
+`Rév. 0.99-beta` · `Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
 
 ## 1. Description
 
@@ -118,7 +118,7 @@ mix test
 |---|---|---|
 | E1 | Le proxy ne filtre rien pour les rôles livrés : leur profil déclare `network: open`. Un agent peut joindre internet, le réseau local et les ports de la machine. | Déclarer `network: egress` et `egress_hosts` dans le profil du rôle : [docs/isolation.fr.md](docs/isolation.fr.md). |
 | E2 | Le banc (`--bench`) utilise des mots de passe fixes et publics. | Ne pas l'exposer hors du réseau local. |
-| E3 | La dernière version empaquetée, v0.9-beta8, est antérieure à ce code, et n'existe qu'en x86_64. | Installer depuis un clone : [docs/building.fr.md](docs/building.fr.md). |
+| E3 | L'installeur publié n'existe qu'en x86_64. | Sur aarch64, installer depuis un clone : [docs/building.fr.md](docs/building.fr.md). |
 | E4 | L'architecte du projet `lcars-fleet`, que l'installeur crée, tourne hors du bac à sable, avec les droits du compte. | Installer sur une machine dédiée : [docs/isolation.fr.md](docs/isolation.fr.md). |
 
 ## 9. Documents associés

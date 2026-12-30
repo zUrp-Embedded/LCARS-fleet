@@ -69,8 +69,8 @@ In the system, running the installer again resumes from the measurement. Under W
 installation ends as follows: `wsl --shutdown` from PowerShell, reopen the distribution, run the installer
 again.
 
-The latest packaged version is v0.9-beta8. This manual describes the code of the repository, which is more
-recent: a detail may differ. The difference is in the [history](../../CHANGELOG.md).
+This manual describes version v0.99-beta. The versions and their changes:
+[history](../../CHANGELOG.md).
 
 ## 4. Options
 

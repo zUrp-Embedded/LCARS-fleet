@@ -9,13 +9,14 @@
 
 | Version | Date | Architecture | Purpose |
 |---|---|---|---|
-| v0.9-beta8 | 2026-09-24 | x86_64 | latest version with an installer |
+| v0.99-beta | 2026-12-30 | x86_64 | see § 2 |
+| v0.9-beta8 | 2026-09-24 | x86_64 | installer adjustments |
 | v0.9-beta2 to beta7 | 2026-09-14 and 15 | x86_64 | installer adjustments |
 | v0.9-beta | 2026-09-13 | x86_64 | first publication |
 
 The archives are on the [Releases](https://github.com/zUrp-Embedded/LCARS-fleet/releases) page.
 
-## 2. Repository code, since v0.9-beta8
+## 2. v0.99-beta, changes since v0.9-beta8
 
 | Area | Change |
 |---|---|

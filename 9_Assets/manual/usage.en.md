@@ -91,8 +91,7 @@ The `deploy/…` commands are run from the [installation](setup.en.md) directory
 
 | Ref. | Defect | Workaround |
 |---|---|---|
-| E1 | v0.9-beta8: `lcars catalogue install` fails | fixed in the repository code; the shipped catalogues do not depend on it |
-| E2 | the agents can reach the internet and the local network | trusted network, dedicated machine |
+| E1 | the agents can reach the internet and the local network | trusted network, dedicated machine |
 
 The full list is in the "Errata" section of the [README](../../README.md).
 

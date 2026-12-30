@@ -2,7 +2,7 @@
 
 LCARS-fleet puts Claude Code agents to work on your projects, and checks their work before merging it.
 
-| | |
+| Item | Value |
 |---|---|
 | Input | a request, dictated in plain language |
 | Output | a merged pull request, or a question put to you |

@@ -68,7 +68,7 @@ The exact list is the `allowedTools` key of the profile. The tools are described
 ## 6. Identity on the forge
 
 Each role that signs has its own account on the forge: `system_<role>` or `<catalogue>_<role>`.
-`starfleet` and `admiral` have none. The controller merges under the `chief` account and closes the ticket
+`starfleet` and `admiral` have none. The controller writes under a system account, `system_starfleet`. It merges under the `chief` account and closes the ticket
 under the `gatekeeper` account, without starting a pod.
 
 A producer's commits carry the human as author, and the role in `Co-authored-by`.

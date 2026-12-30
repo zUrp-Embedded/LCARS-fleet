@@ -3,7 +3,7 @@
 LCARS-fleet fait travailler des agents Claude Code sur vos projets, et contrôle leur travail avant de
 le fusionner.
 
-| | |
+| Élément | Valeur |
 |---|---|
 | Entrée | une demande, dictée en langage courant |
 | Sortie | une pull request fusionnée, ou une question qui vous est posée |

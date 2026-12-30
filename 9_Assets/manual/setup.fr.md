@@ -68,8 +68,8 @@ L'installeur refuse une instance déjà présente, et donne la commande de mise 
 Dans le système, relancer l'installeur reprend depuis la mesure. Sous WSL 2, la première installation se
 termine ainsi : `wsl --shutdown` depuis PowerShell, rouvrir la distribution, relancer l'installeur.
 
-La dernière version empaquetée est la v0.9-beta8. Ce manuel décrit le code du dépôt, plus récent : un
-détail peut différer. L'écart est dans l'[historique](../../CHANGELOG.md).
+Ce manuel décrit la version v0.99-beta. Les versions et leurs changements :
+[historique](../../CHANGELOG.md).
 
 ## 4. Options
 

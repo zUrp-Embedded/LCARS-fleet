@@ -6,7 +6,7 @@ Bureau of Measures, zUrp Embedded. Certificate issued on 2026-12-30 at 01:28 UTC
 
 ## 1. Subject
 
-| | |
+| Item | Value |
 |---|---|
 | Instrument | LCARS-fleet, commit `8dceb81ac` |
 | Certified quantity | heating of a single-person office |
