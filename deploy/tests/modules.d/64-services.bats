@@ -69,6 +69,11 @@ EOF
   # systemd est l'init du décor : /run/systemd/system existe
   SYSTEMD_RUN="$LCARS_DECOR_ROOT/run/systemd/system"; mkdir -p "$SYSTEMD_RUN"
   chmod 0755 "$BINDIR/systemctl"
+  # l'apply envoie un signal aux ttyd que pgrep lui rend : la liste est celle du cas (TTYDS, un pid par
+  # ligne, vide par défaut), jamais celle de la machine, dont les consoles web seraient coupées
+  TTYDS="$BATS_TEST_TMPDIR/ttyds"; : > "$TTYDS"
+  printf '#!/usr/bin/env bash\n[[ "$*" == "-x ttyd" && -s %q ]] && exec cat %q\nexit 1\n' "$TTYDS" "$TTYDS" > "$BINDIR/pgrep"
+  chmod 0755 "$BINDIR/pgrep"
   SANS_SOMMEIL="$BATS_TEST_TMPDIR/sans-sommeil"; mkdir -p "$SANS_SOMMEIL"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$SANS_SOMMEIL/sleep"; chmod 0755 "$SANS_SOMMEIL/sleep"
   MOD62="$BATS_TEST_DIRNAME/../../modules.d/50-runtime-helpers.sh"
@@ -760,7 +765,7 @@ container_services_present() { # le superviseur et les programmes qu'il tient, s
   mkdir -p "$LCARS_DECOR_ROOT/proc/$sans" "$LCARS_DECOR_ROOT/proc/$avec"
   printf 'HOME=/home/x\0PATH=/usr/bin\0' > "$LCARS_DECOR_ROOT/proc/$sans/environ"
   printf 'HOME=/home/x\0LANG=C.UTF-8\0' > "$LCARS_DECOR_ROOT/proc/$avec/environ"
-  printf '#!/usr/bin/env bash\n[[ "$*" == "-x ttyd" ]] && printf "%%s\\n" %s %s\n' "$sans" "$avec" > "$BINDIR/pgrep"; chmod 0755 "$BINDIR/pgrep"
+  printf '%s\n' "$sans" "$avec" > "$TTYDS"
   mod apply
   local vivant_sans=0 vivant_avec=0
   kill -0 "$sans" 2>/dev/null && vivant_sans=1

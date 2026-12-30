@@ -21,9 +21,10 @@ defmodule Fleet.Credentials.ForgeIdentityFallbackTest do
       assert {:ok, id} =
                ForgeIdentity.for_role("engineer", human: "captain", git_config: fn _ -> nil end)
 
+      # Strict equality excludes login@hostname on any host. The installer names a WSL host `lcars`,
+      # which the forge address contains: searching the address for the hostname would prove nothing.
       assert id.author_email == "captain@lcars.local"
       assert id.committer_email == "captain@lcars.local"
-      refute id.author_email =~ elem(:inet.gethostname(), 1) |> List.to_string()
     end
 
     test "a declared global email still wins — the human's file is theirs" do

@@ -1,10 +1,23 @@
+<!-- zurp-readme-header:begin — paste this block once, never again: the poster and the badges update themselves at each build of the site — do not edit it -->
+<div align="center">
+
+<a href="https://zurp-embedded.github.io/lcars-fleet/"><img src="9_Assets/deck.png" alt="zUrp Embedded product preview" width="800"></a>
+
+![status](https://img.shields.io/endpoint?url=https%3A%2F%2Fzurp-embedded.github.io%2Fbrand%2Fstatus%2Flcars-fleet.json)
+![software licence](https://zurp-embedded.github.io/brand/badges/lcars-fleet/software.svg)
+![hardware licence](https://zurp-embedded.github.io/brand/badges/lcars-fleet/hardware.svg)
+
+</div>
+
+<!-- zurp-readme-header:end -->
+
 # LCARS-fleet
 
 **Fleet controller for coding agents, single machine, external state**
 
 English · [Français](README.fr.md)
 
-`Rev. 0.99-beta` · `Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
+`Elixir 1.20 / OTP 27` · `x86_64, aarch64` · `AGPL-3.0`
 
 ## 1. Description
 

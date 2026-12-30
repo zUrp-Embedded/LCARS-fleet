@@ -35,7 +35,10 @@ setup() {
   export LCARS_MODULE_TAG=62-catalogues
   export LCARS_CATALOGUES_DIR="$BATS_TEST_TMPDIR/catalogues"
   export FORGE_BASE_URL="http://forge.invalid"
-  mkdir -p "$LCARS_CATALOGUES_DIR" "$BATS_TEST_TMPDIR/bin"
+  # sans FORGE_BASE_URL, le protocole lit forge.url sous LCARS_PRIVATE_DIR : celui du decor, jamais
+  # celui de la machine, qui rendrait la forge « connue » aux cas qui la veulent inconnue
+  export LCARS_PRIVATE_DIR="$BATS_TEST_TMPDIR/tokens"
+  mkdir -p "$LCARS_CATALOGUES_DIR" "$BATS_TEST_TMPDIR/bin" "$LCARS_PRIVATE_DIR"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
   export CALLS="$BATS_TEST_TMPDIR/calls"; : > "$CALLS"
   export LCARS_CLI="$BATS_TEST_TMPDIR/bin/lcars"

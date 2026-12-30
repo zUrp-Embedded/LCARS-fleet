@@ -279,7 +279,9 @@ wait_for() {
 #                          joue ce que le LaunchAgent posé déclare, comme launchd : son
 #                          ProgramArguments, sous `env -i` avec ses seules EnvironmentVariables
 #                          (et USER), dans son WorkingDirectory ; les doublures en tête de son PATH,
-#                          et la cible du réseau du témoin (LCARS_PROBE_RESEAU_*) ajoutée
+#                          et la cible du réseau du témoin (LCARS_PROBE_RESEAU_*) ajoutée. Le pid du
+#                          lanceur est écrit dans $LANCEUR_PID : un témoin signale le sien, jamais un
+#                          lanceur cherché par son nom parmi les process de la machine
 #   mac_livre <hook> [évènement]
 #                          joue le hook du réveil de ~/.lcars/settings.json de l'agent ; le fichier
 #                          d'évènement sur son entrée (sans lui, une entrée vide)
@@ -497,6 +499,7 @@ probe_mac_decor() {
   printf '{"model": "celui de l humain"}\n' > "$HUMAIN_HOME/.claude/settings.json"
 
   export FAKE_ARGV="$BATS_TEST_TMPDIR/claude.argv" FAKE_PID="$BATS_TEST_TMPDIR/claude.pid"
+  LANCEUR_PID="$BATS_TEST_TMPDIR/lanceur.pid"
   FAKE_HOME="$BATS_TEST_TMPDIR/claude.home" AUTH_HOME="$BATS_TEST_TMPDIR/auth.home"
   FAKE_ENV="$BATS_TEST_TMPDIR/claude.env"
   FAKE_HOLD_FILE="$BATS_TEST_TMPDIR/claude.hold" FAKE_LOGIN="$BATS_TEST_TMPDIR/claude.login"
@@ -576,7 +579,8 @@ print("cwd\t%s" % p.get("WorkingDirectory", "/"))
   for v in LCARS_PROBE_RESEAU_CIBLE LCARS_PROBE_RESEAU_PAS LCARS_PROBE_RESEAU_BORNE; do
     [[ -z "${!v:-}" ]] || temoin+=("$v=${!v}")
   done
-  ( cd "$cwd" && exec env -i USER="$(id -un)" "${envs[@]}" "${temoin[@]}" "$@" "${argv[@]}" )
+  # l'exec garde le pid du sous-shell : c'est celui du lanceur
+  ( cd "$cwd" && echo "$BASHPID" > "$LANCEUR_PID" && exec env -i USER="$(id -un)" "${envs[@]}" "${temoin[@]}" "$@" "${argv[@]}" )
 }
 
 mac_livre() {

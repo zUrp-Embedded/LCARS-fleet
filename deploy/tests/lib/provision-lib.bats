@@ -1078,7 +1078,7 @@ uid_decor() { # login.defs, passwd et siège sous le décor
   rm -f "$f"; unset LCARS_SYSADMIN_UID
   run bash -c '. "$LIB" >/dev/null 2>&1; PROV_SEAT_UID_FILE="'"$f"'"; prov_seat_uid'
   [ "$status" -eq 1 ]
-  run bash -c ". '$proto' >/dev/null 2>&1; seat_uid" 
+  run env LCARS_SEAT_UID_FILE="$f" LCARS_PRIVATE_DIR="$BATS_TEST_TMPDIR" bash -c '. "$1" >/dev/null 2>&1; seat_uid' _ "$proto"
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 

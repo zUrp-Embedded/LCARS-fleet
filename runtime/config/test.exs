@@ -8,6 +8,12 @@ config :lcars_fleet, mcp_boot_environment: :host
 config :lcars_fleet,
   mcp_sock_base: Path.join(System.tmp_dir!(), "lcars-fleet-mcp-test-#{System.pid()}")
 
+# Isolate the pods' tmux sockets: every launch reaps a live pod of the same id (`kill-server`, then
+# `pkill -9`), and some tests launch under real ids (`permanent-starfleet`). At the default base,
+# the account's own, the suite would kill the running fleet's pod.
+config :lcars_fleet,
+  spawner_tmux_sock_base: Path.join(System.tmp_dir!(), "lcars-tmux-test-#{System.pid()}")
+
 # Isolate the completion outbox so tests cannot replay a live fleet's pending forge writes.
 config :lcars_fleet,
   pilot_completion_outbox_root:

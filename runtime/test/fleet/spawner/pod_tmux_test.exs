@@ -1,5 +1,6 @@
 defmodule Fleet.Spawner.PodTmuxTest do
-  use ExUnit.Case, async: true
+  # async: false — the default socket base is read with the application-wide override removed.
+  use ExUnit.Case, async: false
 
   alias Fleet.Spawner.PodTmux
 
@@ -12,6 +13,23 @@ defmodule Fleet.Spawner.PodTmuxTest do
     test "sock_path = <base>/<pod_id>/pod.sock (filename constant)" do
       base = PodTmux.sock_base()
       assert PodTmux.sock_path("pod-42") == Path.join([base, "pod-42", "pod.sock"])
+    end
+
+    # Launching a pod reaps a live one of the same id, found under this base.
+    test "the suite's socket base is its own, never the account's where a running fleet's pods are" do
+      base = PodTmux.sock_base()
+
+      refute String.starts_with?(base, Fleet.Layout.state_dir()),
+             "la suite chercherait ses pods parmi ceux de la fleet du compte : #{base}"
+
+      assert String.contains?(base, System.pid()), "une base par VM de test : #{base}"
+    end
+  end
+
+  describe "default socket base (no :spawner_tmux_sock_base)" do
+    setup do
+      Fleet.TestEnv.restore_env_on_exit(:lcars_fleet, :spawner_tmux_sock_base)
+      Application.delete_env(:lcars_fleet, :spawner_tmux_sock_base)
     end
 
     test "sock_path fits under the sun_path limit (108 bytes) for a UUID pod_id (C3 regression)" do

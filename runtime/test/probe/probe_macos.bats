@@ -707,7 +707,7 @@ mac_reseau() {
   [ "$status" -eq 2 ]
   [[ "$output" == "RÉVEIL LCARS ("??:??:??") : info : courrier — 1 arrivé dans $dossier : 20261209T101500Z-als-app.md. "* ]]
   [ "$(LCARS_PROBE_ROOT="$R" python3 "$sv" courrier passe essai "$AGENT_DIR/turn.flag" 2>/dev/null | jq -r .passe)" = rien ]
-  launcher="$(pgrep -f -- "probe/bin/probe_launch.sh essai" | head -1)"
+  launcher="$(cat "$LANCEUR_PID")"
   [ -n "$launcher" ]
   kill -TERM "$launcher"
   rc=0; wait "$lpid" || rc=$?
@@ -723,8 +723,7 @@ mac_reseau() {
   lpid=$!
   wait_for 10 test -s "$FAKE_PID"
   wait_for 5 test -s "$CAFE_PID"
-  # le pid du lanceur : celui que lance_launchd a exec, sous son sous-shell
-  launcher="$(pgrep -f -- "probe/bin/probe_launch.sh essai" | head -1)"
+  launcher="$(cat "$LANCEUR_PID")"
   [ -n "$launcher" ]
   [ "$(grep '^caffeinate ' "$CALLS")" = "caffeinate -i -w $launcher" ]
   cafe="$(cat "$CAFE_PID")"

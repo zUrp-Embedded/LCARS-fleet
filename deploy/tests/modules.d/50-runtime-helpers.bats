@@ -90,10 +90,19 @@ mod_depuis() {
 }
 
 @test "check : ttyd absent du PATH se dit avec sa conséquence" {
-  local d sans=""
+  local d miroir n=0 sans=""
   rm -f "$BINDIR/ttyd"
-  # le PATH du décor garde tout sauf les dossiers qui portent un ttyd
-  while IFS= read -r d; do [[ -x "$d/ttyd" ]] || sans+="${sans:+:}$d"; done < <(tr ':' '\n' <<<"$PATH")
+  # un dossier du PATH qui porte un ttyd est remplacé par un miroir de liens sans lui : 10-packages pose
+  # ttyd dans /usr/bin, et le retirer du PATH emporterait bash
+  while IFS= read -r d; do
+    if [[ -x "$d/ttyd" ]]; then
+      miroir="$BATS_TEST_TMPDIR/path-sans-ttyd/$((n += 1))"
+      mkdir -p "$miroir"
+      find "$d/" -mindepth 1 -maxdepth 1 ! -name ttyd -exec ln -s -t "$miroir" -- {} +
+      d="$miroir"
+    fi
+    sans+="${sans:+:}$d"
+  done < <(tr ':' '\n' <<<"$PATH")
   PATH="$sans" mod check
   [[ "$output" == *"ttyd absent — la console web n'a aucun serveur derrière sa socket (page noire)"* ]]
 }

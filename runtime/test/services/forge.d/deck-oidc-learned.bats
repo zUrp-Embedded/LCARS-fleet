@@ -54,6 +54,10 @@ SH
   printf '{"client_id":"CID","public_url":"%s","internal_url":"%s"}\n' \
     "$FORGE_PUBLIC_URL" "$FORGE_BASE_URL" > "$LCARS_DECK_OIDC_FILE"
   chmod 0640 "$LCARS_DECK_OIDC_FILE"
+  # le groupe attendu est celui que porte ce fichier : le module le compare des que le groupe existe, et
+  # lcars-system n'existe que la ou LCARS est installe
+  LCARS_SYSTEM_GROUP="$(stat -c '%G' "$LCARS_DECK_OIDC_FILE")"
+  export LCARS_SYSTEM_GROUP
 }
 
 DECLARED=(http://127.0.0.1:20999/auth/callback http://localhost:20999/auth/callback http://10.0.0.5:20999/auth/callback)

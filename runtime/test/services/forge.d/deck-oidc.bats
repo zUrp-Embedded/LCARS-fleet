@@ -73,6 +73,10 @@ SH
   printf '{"client_id":"CID","public_url":"%s","internal_url":"%s"}\n' \
     "$FORGE_PUBLIC_URL" "$FORGE_BASE_URL" > "$LCARS_DECK_OIDC_FILE"
   chmod 0640 "$LCARS_DECK_OIDC_FILE"
+  # le groupe attendu est celui que porte ce fichier : le module le compare des que le groupe existe, et
+  # lcars-system n'existe que la ou LCARS est installe
+  LCARS_SYSTEM_GROUP="$(stat -c '%G' "$LCARS_DECK_OIDC_FILE")"
+  export LCARS_SYSTEM_GROUP
 }
 
 # Les retours que le module DOIT vouloir : la loopback dans ses DEUX ecritures, plus l'annoncee.
